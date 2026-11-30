@@ -366,3 +366,25 @@ def test_v_gate_tolerances_recorded_and_override_is_diagnostic(tmp_path):
     for opt, val in (("--speed-tol-mps", "0.10"), ("--line-tol-m", "1.0")):
         rc, out, _ = v_run(tmp_path, good, opt, val)
         assert rc == 2 and out["gate"]["status"] == "DIAGNOSTIC ONLY" and opt in out["gate"]["reasons"][0]
+
+
+def test_v_check_one_row_csv_uses_lateral_readings_and_absolute_bag(tmp_path):
+    """On-site check (checklist 2 Dec): a one-row CSV elsewhere, absolute bag path, the four tape readings."""
+    bag = sport_bag(tmp_path / "bags" / "w030_1", walk_s=5.0 / 0.30, v=0.30, hz=20.0, point_lio=1.0, cmd=0.30)
+
+    def one_row(name, a1, l1):
+        d = tmp_path / "check" / name
+        d.mkdir(parents=True)
+        (d / "run.csv").write_text("bag,tape_start_m,tape_end_m,note,lat_start_m,lat_end_m,leg\n"
+                                   f"{bag},0.00,{a1},{name},0.00,{l1},\n")
+        vc.main(["--runs-csv", str(d / "run.csv"), "--out", str(d / "v")])
+        return json.loads((d / "v" / "v_check.json").read_text())
+
+    r = one_row("lat", 4.8, 1.4)["runs"][0]  # hypot(4.8, 1.4) = 5.0
+    assert r["tape_lateral_m"] == pytest.approx(1.4) and r["tape_m"] == pytest.approx(5.0)
+    lio = r["sources"][vc.POINT_LIO]["ratio"]
+    r0 = one_row("nolat", 4.8, 0.0)["runs"][0]  # lateral ignored: tape 4.8 m, ratio 4 % higher
+    assert r0["tape_m"] == pytest.approx(4.8)
+    assert r0["sources"][vc.POINT_LIO]["ratio"] == pytest.approx(lio * 5.0 / 4.8)
+    out = one_row("far", 4.8, 3.0)  # hypot(4.8, 3.0) = 5.66 m: off the 5 +- 0.5 m line
+    assert any("tape 5.66 m, protocol line 5 m" in w for w in out["gate"]["reasons"])
