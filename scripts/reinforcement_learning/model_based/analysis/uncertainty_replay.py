@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""T15 (#15) short-horizon uncertainty replay: one runner, one rollout cache, every candidate scored on the same rows.
+CPU, numpy + torch only (no sklearn). Retrospective on saved pre-reset traces (ANYmal batches A and C).
+
+Rollouts (from the same 32-row recorded history, checkpoint, normalization, command and action rule):
+  P = 1 + heads paths are run together, 8 model steps each (steps 1, 4, 8 are read):
+  path 0   ensemble-mean path: all heads predict from the shared imagined state, their mean is fed forward; the
+           per-head predictions are kept (ang vel, gravity) for the per-component disagreement on this path;
+  path 1+h head-driven path: head h feeds its own prediction (RWM-U imagination, one driving head per path).
+  Step k (1-based) predicts the state of row t + k from rows t-31 .. t+k-1; t is the scoring row (last real row).
+Actions after the history (the action at row t is always the recorded one):
+  recorded  the recorded actions of rows t+1 .. t+7. NOT available at rollout time: diagnostic only. Always used for
+            the prediction-error readout (the true next states belong to the recorded actions).
+  policy    the frozen policy of the trace (policy_loop: checkpoint from the trace metadata or --policy, sha256 and
+            reproduction checks) acts on each path's own imagined state, the recorded command of that row and its
+            own previous action. Available at rollout time. Used for every warning score when --actions policy.
+  The warning scores use --actions (policy, or recorded flagged "diagnostic only"); the error readout uses recorded.
+Components: tilt (degrees, from the gravity vector) and angular velocity (rad/s, physical).
+  dis_mean/<c>/h<h>   disagreement of the heads on the mean path (tilt: std over heads of the predicted tilt; ang_vel:
+                      sum over the 3 dims of the std over heads), averaged over steps 1..h
+  dis_paths/<c>/h<h>  spread across the five head-driven paths' states at step h (same definitions)
+  stock/h<h>          stock disagreement as the policy-training penalty computes it (SystemDynamicsEnsemble.forward:
+                      sum over the 45 normalized dims of the std over heads, ddof 1) on each head-driven path, mean
+                      over the driving paths (= expectation over the random driving head) and over steps 1..h
+  vote/h<h>           instability rule per head-driven path at step h, fraction of heads that vote unstable (0..1)
+  mean_rule/h<h>      the same rule on the ensemble-mean path at step h (0 / 1)
+  cue/h<h>            fallback "predicted tilt + rotation": max over steps 1..h on the mean path of
+                      max(tilt / tilt_threshold, tilt rate / rate_threshold); >= 1 where the rule fires
+  probe               fallback short-horizon fall-risk probe: numpy logistic regression (L2) on imagination-available
+                      features only (current tilt and |ang vel|; mean-path tilt, tilt rate and |ang vel| at steps 1, 4,
+                      8); no disagreement inside. Label: a fall (terminated, not timed out) at lead 10..25 rows after t
+  tilt_now            current body tilt at row t (recorded; also the current imagined state) - baseline
+  stock+<X>           stock/h + scale x X (h = X's horizon; scale = sd(stock) / sd(X) on dev surviving rows)
+Instability rule (fixed on dev data): tilt > 30 deg OR tilt rate > r, tilt rate = d/dt of the tilt angle when the body
+  turns with the predicted angular velocity (g_dot = g x w, body frame), deg/s; r = the --rate-quantile (0.9) of the
+  mean-path tilt rate at step 1 on dev rows without a fall in the label window.
+Rows and splits:
+  episodes  per env, split by done; outcome fall (terminated, not timed out), timeout, or censored (trace end).
+  split     dev / cal / fresh fixed per episode by sha256(seed : trace sha256 : env : episode) (default 0.5 / 0.25 /
+            0.25); --fresh-trace makes every episode of a trace fresh. A dev run never builds, rolls out or reads a
+            fresh row.
+  grid      scoring rows every --stride rows counted back from the episode's last row, with 31 clean rows before.
+            Fall episodes: lead L = last row - t >= 10 (detection zone L = 10..25; L > 25 rows are probe negatives).
+            Other episodes: t <= last row - 25 (full follow-up; censored episodes are kept as surviving, flagged).
+  pairs     (window readouts, dev episodes only) the C0 fall windows of the trace and their matched non-fall windows
+            (c0_battery.fall_windows / match_nonfalls, seed 0, candidates restricted to dev episodes); scoring row
+            t = window start + 25 - L for L in 10, 15, 20, 25 (fall and non-fall at the same offset).
+Warning protocol (rollout horizon 1 / 4 / 8 model steps is kept apart from the lead time 10..25 rows before contact):
+  unit      a fall unit = the detection-zone rows of one fall episode (max score); a surviving unit = all grid rows of
+            a surviving episode (--unit episode, the episode-level false-alarm rate) or consecutive chunks of as many
+            rows as the zone holds (--unit segment, equal exposure).
+  threshold set on calibration surviving units of all sources pooled: alarm iff score > thr, thr = the
+            (floor(target x n) + 1)-th largest unit max, so the calibration false-alarm rate is <= target.
+  report    per source (batch A, batch C apart): realized false alarms on surviving units, pre-contact detection,
+            detection at each lead, median lead time of the earliest alarm in the zone, AUROC; 95 % intervals from an
+            episode-cluster bootstrap stratified by source.
+Freeze and one-shot confirmation:
+  freeze    writes a config JSON (candidate definitions with scale, rule, probe weights, horizon, thresholds from the
+            calibration units at the target false-alarm rate, the pass rule against both baselines) and prints its sha256.
+  fresh     run --split fresh needs --config and --config-sha256 equal to the file's sha256; the model, branch set and
+            rollout settings must match the config. The ledger entry (fresh episode keys) is written BEFORE scoring;
+            a second fresh read of any of the same episodes is refused. All frozen candidates are scored in one read;
+            one-sided paired bootstrap p-values for candidate - baseline (both baselines, every source) get a Holm
+            correction over all those hypotheses; a candidate passes only if all its hypotheses are rejected.
+Cache: rollouts are saved to <cache>/<key>.npz, key = sha256 of (model sha256, branch set, trace sha256, rows, horizon,
+  actions, policy sha256, cache version); a rerun loads them.
+Branch sets (#10 trunk comparison hook): load_branch_set(kind). "shared" (default) = the checkpoint as fitted (shared
+  trunk, its heads). "perturbed" (copies of the frozen trunk with fixed seeded weight perturbations) and
+  "independent" (independently fitted trunks) are follow-ups and raise NotImplementedError.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+for p in (str(HERE), str(HERE.parent)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import c0_battery as c0  # noqa: E402
+from pre_reset_transitions import gather, sha256, validate_trace  # noqa: E402
+
+CACHE_VERSION = 1
+HISTORY = c0.HISTORY
+H = 8
+STEPS = (1, 4, 8)
+LEADS = (10, 15, 20, 25)
+LEAD_MIN, LEAD_MAX = 10, 25
+COMPS = ("tilt", "ang_vel")
+TILT_THR = 30.0
+SPLIT_FRAC = (0.5, 0.25)            # dev, cal; the rest is fresh
+BASE_TILT = "tilt_now"
+
+
+# ---------------------------------------------------------------- branch sets (#10 hook)
+def load_branch_set(wm, kind="shared", seed=0, scale=0.0):
+    """-> model (forward_all-compatible: ensemble_size, reset, heads), contract, description (goes into the cache key)."""
+    if kind != "shared":
+        raise NotImplementedError(f"branch set {kind!r}: follow-up for the #10 trunk probe")
+    from analyse_transition_fidelity import load_model
+    model, contract = load_model(Path(wm))
+    return model, contract, dict(kind=kind, seed=seed, scale=scale)
+
+
+# ---------------------------------------------------------------- physics
+def tilt_deg(g):
+    """Tilt angle (deg) of a physical gravity vector [..., 3]: atan2(|g_xy|, -g_z) (as c0_battery.tilt_deg)."""
+    return np.degrees(np.arctan2(np.linalg.norm(g[..., :2], axis=-1), -g[..., 2]))
+
+
+def tilt_rate(g, w, dt=1e-3):
+    """d tilt / dt in deg/s when the body turns with angular velocity w (body frame): g_dot = g x w."""
+    return (tilt_deg(g + dt * np.cross(g, w)) - tilt_deg(g)) / dt
+
+
+# ---------------------------------------------------------------- rows
+def episodes(trace):
+    """[(env, k, first row, last row, outcome)]; outcome fall / timeout / censored."""
+    done, T = trace["done"], trace["done"].shape[0]
+    fall = done & trace["terminated"] & ~trace["time_out"]
+    out = []
+    for n in range(done.shape[1]):
+        ends = np.flatnonzero(done[:, n]).tolist()
+        if not ends or ends[-1] != T - 1:
+            ends.append(T - 1)
+        s = 0
+        for k, e in enumerate(ends):
+            out.append((n, k, s, e, "fall" if fall[e, n] else "timeout" if done[e, n] else "censored"))
+            s = e + 1
+    return out
+
+
+def split_of(trace_sha, n, k, seed=0, frac=SPLIT_FRAC):
+    u = int(hashlib.sha256(f"{seed}:{trace_sha}:{n}:{k}".encode()).hexdigest()[:12], 16) / 16 ** 12
+    return "dev" if u < frac[0] else "cal" if u < frac[0] + frac[1] else "fresh"
+
+
+def grid_rows(trace, name, trace_sha, splits, stride=5, seed=0, all_fresh=False):
+    """Scoring rows of the episodes whose split is in `splits`. Dict of arrays [R]."""
+    rec = []
+    for n, k, s, e, outcome in episodes(trace):
+        sp = "fresh" if all_fresh else split_of(trace_sha, n, k, seed)
+        if sp not in splits:
+            continue
+        first = e - LEAD_MIN if outcome == "fall" else e - LEAD_MAX
+        for t in range(first, s + HISTORY - 1 - 1, -stride):
+            lead = e - t if outcome == "fall" else -1
+            label = int(LEAD_MIN <= lead <= LEAD_MAX)
+            rec.append((t, n, f"{name}/{n}/{k}", f"{trace_sha[:16]}/{n}/{k}", outcome, lead, sp, label))
+    cols = list(zip(*rec)) if rec else [()] * 8
+    keys = ("t", "n", "episode", "episode_key", "outcome", "lead", "split", "label")
+    out = {k: np.asarray(v) for k, v in zip(keys, cols)}
+    out["t"], out["n"], out["lead"], out["label"] = (out[k].astype(int) for k in ("t", "n", "lead", "label"))
+    out["source"] = np.full(len(out["t"]), name)
+    return out
+
+
+def pair_rows(trace, name, trace_sha, seed=0, leads=LEADS):
+    """C0 fall windows of dev episodes and matched dev non-fall windows. {lead: (fall origins, nonfall origins)},
+    clusters (fall, nonfall)."""
+    ep = c0.episode_index(trace["done"])
+    is_dev = lambda o: np.array([split_of(trace_sha, n, ep[t, n], seed) == "dev" for t, n in o], bool)
+    falls, _ = c0.fall_windows(trace)
+    falls = falls[is_dev(falls)] if len(falls) else falls
+    cand = c0.nonfall_candidates(trace["done"])
+    cand = cand[is_dev(cand)] if len(cand) else cand
+    if not len(falls):
+        return {}, (np.array([]), np.array([]))
+    non, _ = c0.match_nonfalls(trace, falls, cand, seed)
+    out = {}
+    for L in leads:
+        off = np.array([c0.HORIZON - 1 - L, 0])
+        out[L] = (falls + off, non + off)
+    cl = lambda o: np.array([f"{name}/{n}/{ep[t, n]}" for t, n in o])
+    return out, (cl(falls), cl(non))
+
+
+# ---------------------------------------------------------------- rollouts
+def _norm(trace, origins, lo, hi, key, st):
+    return (torch.from_numpy(gather(trace[key], origins, lo, hi)).float() - st[f"{key}_mean"]) / st[f"{key}_std"]
+
+
+@torch.no_grad()
+def rollout(model, stats, trace, origins, actions="recorded", policy=None, builder=None, batch=512):
+    """origins [W, 2] (t, n). Returns numpy arrays:
+    fed [H, P, W, 45] fed (predicted) states, normalized; P = 1 + heads (0: mean path, 1 + h: head h drives);
+    u_sum [H, P, W] stock disagreement on each path; mean_heads [H, heads, W, 6] each head's ang vel + gravity
+    prediction on the mean path (normalized); now [W, 45] the recorded state at row t."""
+    heads = model.ensemble_size
+    P = heads + 1
+    parts = []
+    for b in range(0, len(origins), batch):
+        o = origins[b:b + batch]
+        W = len(o)
+        xs = _norm(trace, o, -31, 1, "state", stats)
+        xa = _norm(trace, o, -31, H, "action", stats)                     # rows t-31 .. t+H-1
+        if actions == "policy":
+            cmd = torch.from_numpy(gather(trace["command"], o, 1, H)).float().repeat(P, 1, 1)
+        model.reset()
+        x, a = xs.repeat(P, 1, 1), xa[:, :HISTORY].repeat(P, 1, 1)
+        last_a = xa[:, HISTORY - 1].repeat(P, 1)
+        fed_k, u_k, mh_k = [], [], []
+        for k in range(H):
+            m = c0.forward_all(model, x, a)[0].view(heads, P, W, 45)
+            spread = m.std(0)
+            spread[(m == m[:1]).all(0)] = 0                                 # identical heads: exactly 0
+            fed = torch.cat([m[:, 0].mean(0, keepdim=True), m[torch.arange(heads), 1 + torch.arange(heads)]])
+            fed_k.append(fed.numpy())
+            u_k.append(spread.sum(-1).numpy())
+            mh_k.append(m[:, 0, :, 3:9].numpy())
+            if k + 1 < H:
+                flat = fed.reshape(P * W, 45)
+                if actions == "policy":
+                    a_phys = policy(builder(flat, last_a, cmd[:, k]))
+                    last_a = (a_phys - stats["action_mean"]) / stats["action_std"]
+                else:
+                    last_a = xa[:, HISTORY + k].repeat(P, 1)
+                x, a = flat[:, None], last_a[:, None]
+        parts.append(dict(fed=np.stack(fed_k), u_sum=np.stack(u_k), mean_heads=np.stack(mh_k), now=xs[:, -1].numpy()))
+    model.reset()
+    if not parts:
+        return dict(fed=np.zeros((H, P, 0, 45), np.float32), u_sum=np.zeros((H, P, 0), np.float32),
+                    mean_heads=np.zeros((H, heads, 0, 6), np.float32), now=np.zeros((0, 45), np.float32))
+    return {k: np.concatenate([p[k] for p in parts], axis=0 if k == "now" else 2) for k in parts[0]}
+
+
+def cached_rollout(cache, key, fn):
+    """Load <cache>/<sha256(key)>.npz or compute fn() and save it. Returns (arrays, hit)."""
+    path = Path(cache) / (hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24] + ".npz")
+    if path.exists():
+        with np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files if k != "key"}, True
+    out = fn()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(tmp, key=np.array(json.dumps(key, sort_keys=True)), **out)
+    tmp.replace(path)
+    return out, False
+
+
+# ---------------------------------------------------------------- features and scores
+def derive(ro, stats, dt):
+    """Physical quantities of a rollout: tilt / rate / w per path and step, spreads, stock disagreement."""
+    sm, ss = (np.asarray(stats[k], np.float64) for k in ("state_mean", "state_std"))
+    phys = ro["fed"] * ss + sm                                         # [H, P, W, 45]
+    g, w = phys[..., 6:9], phys[..., 3:6]
+    mh = ro["mean_heads"] * ss[3:9] + sm[3:9]                          # [H, heads, W, 6]
+    now = ro["now"] * ss + sm
+    sd = _sd
+    return dict(tilt=tilt_deg(g), rate=tilt_rate(g, w), wn=np.linalg.norm(w, axis=-1), w=w,
+                tilt_now=tilt_deg(now[:, 6:9]), wn_now=np.linalg.norm(now[:, 3:6], axis=-1),
+                dis_mean={"tilt": sd(tilt_deg(mh[..., 3:6]), 1), "ang_vel": sd(mh[..., 0:3], 1).sum(-1)},
+                dis_paths={"tilt": sd(tilt_deg(g[:, 1:]), 1), "ang_vel": sd(w[:, 1:], 1).sum(-1)},
+                stock=ro["u_sum"][:, 1:].mean(1))
+
+
+def _sd(x, ax):
+    """std over heads / paths (ddof 1); exactly 0 where all are equal (not float noise ~1e-14)."""
+    s = x.std(ax, ddof=1)
+    s[(x == np.take(x, [0], ax)).all(ax)] = 0
+    return s
+
+
+def unstable(tilt, rate, rule):
+    return (tilt > rule["tilt_deg"]) | (rate > rule["rate_deg_s"])
+
+
+def probe_features(d):
+    cols = [d["tilt_now"], d["wn_now"]]
+    for h in STEPS:
+        cols += [d["tilt"][h - 1, 0], d["rate"][h - 1, 0], d["wn"][h - 1, 0]]
+    return np.column_stack(cols)
+
+
+PROBE_NAMES = ["tilt_now", "absw_now"] + [f"{q}_mean_s{h}" for h in STEPS for q in ("tilt", "tilt_rate", "absw")]
+
+
+def fit_logistic(X, y, l2=1e-2, iters=50):
+    """L2 logistic regression by Newton steps on standardized features (bias not penalized)."""
+    mu, sd = X.mean(0), X.std(0) + 1e-8
+    Z = np.column_stack([np.ones(len(X)), (X - mu) / sd])
+    w, R = np.zeros(Z.shape[1]), np.eye(Z.shape[1]) * l2
+    R[0, 0] = 0
+    for _ in range(iters):
+        p = 1 / (1 + np.exp(-Z @ w))
+        step = np.linalg.solve(Z.T @ (Z * (p * (1 - p))[:, None]) + R + 1e-9 * np.eye(len(w)), Z.T @ (p - y) + R @ w)
+        w -= step
+        if np.abs(step).max() < 1e-8:
+            break
+    return dict(mean=mu.tolist(), std=sd.tolist(), w=w.tolist(), l2=l2, features=PROBE_NAMES)
+
+
+def logistic(model, X):
+    Z = (X - np.asarray(model["mean"])) / np.asarray(model["std"])
+    w = np.asarray(model["w"])
+    return 1 / (1 + np.exp(-(w[0] + Z @ w[1:])))
+
+
+def additions(d, rule):
+    """Imagination-available additions (without probe) {name: [W]}."""
+    out = {}
+    for h in STEPS:
+        for c in COMPS:
+            out[f"dis_mean/{c}/h{h}"] = d["dis_mean"][c][:h].mean(0)
+            out[f"dis_paths/{c}/h{h}"] = d["dis_paths"][c][h - 1]
+        out[f"vote/h{h}"] = unstable(d["tilt"][h - 1, 1:], d["rate"][h - 1, 1:], rule).mean(0)
+        out[f"mean_rule/h{h}"] = unstable(d["tilt"][h - 1, 0], d["rate"][h - 1, 0], rule).astype(float)
+        out[f"cue/h{h}"] = np.maximum(d["tilt"][:h, 0] / rule["tilt_deg"], d["rate"][:h, 0] / rule["rate_deg_s"]).max(0)
+    return out
+
+
+def horizon_of(name):
+    return int(name.rsplit("/h", 1)[1]) if "/h" in name else H
+
+
+def all_scores(d, params):
+    """Every score {name: [W]} from derived quantities and the dev-fixed parameters (rule, scales, probe)."""
+    out = {BASE_TILT: d["tilt_now"]}
+    for h in STEPS:
+        out[f"stock/h{h}"] = d["stock"][:h].mean(0)
+    add = additions(d, params["rule"])
+    if params.get("probe"):
+        add["probe"] = logistic(params["probe"], probe_features(d))
+    out.update(add)
+    for name, x in add.items():
+        if name in params.get("scales", {}):
+            out[f"stock+{name}"] = out[f"stock/h{horizon_of(name)}"] + params["scales"][name] * x
+    return out
+
+
+def baselines_of(name):
+    return [f"stock/h{horizon_of(name.removeprefix('stock+'))}", BASE_TILT]
+
+
+# ---------------------------------------------------------------- statistics
+def auroc(pos, neg, wp=None, wn=None):
+    """P(pos > neg) + 0.5 P(tie), with optional weights (bootstrap multiplicities)."""
+    pos, neg = np.asarray(pos, float), np.asarray(neg, float)
+    if not len(pos) or not len(neg):
+        return float("nan")
+    wp = np.ones(len(pos)) if wp is None else wp
+    wn = np.ones(len(neg)) if wn is None else wn
+    order = np.argsort(neg)
+    ns, cw = neg[order], np.concatenate([[0.0], np.cumsum(wn[order])])
+    lo, hi = np.searchsorted(ns, pos, "left"), np.searchsorted(ns, pos, "right")
+    den = wp.sum() * wn.sum()
+    return float((wp * (cw[lo] + 0.5 * (cw[hi] - cw[lo]))).sum() / den) if den > 0 else float("nan")
+
+
+def threshold_at_fa(neg_max, target):
+    """Alarm iff score > thr; thr = the (floor(target n) + 1)-th largest value, so the false-alarm rate is <= target
+    (= target without ties)."""
+    s = np.sort(np.asarray(neg_max, float))[::-1]
+    k = int(np.floor(target * len(s) + 1e-9))
+    return float(s[k]) if k < len(s) else float("-inf")
+
+
+def holm(pvals, alpha=0.05):
+    """Holm step-down: reject[i] for the sorted p-values while p_(j) <= alpha / (m - j)."""
+    p = np.asarray(pvals, float)
+    rej = np.zeros(len(p), bool)
+    for j, i in enumerate(np.argsort(p)):
+        if p[i] > alpha / (len(p) - j):
+            break
+        rej[i] = True
+    return rej
+
+
+def units(rows, unit):
+    """Fall units (zone rows of each fall episode) and surviving units. -> dict(idx [U] index arrays, pos [U] bool,
+    episode [U], source [U], lead [U] per-row leads)."""
+    zone = (rows["outcome"] == "fall") & (rows["lead"] >= LEAD_MIN) & (rows["lead"] <= LEAD_MAX)
+    n_zone = len(range(LEAD_MIN, LEAD_MAX + 1, max(1, int(rows.get("stride", 5)))))
+    idx, pos, ep = [], [], []
+    for e in np.unique(rows["episode"]):
+        r = np.flatnonzero(rows["episode"] == e)
+        if rows["outcome"][r[0]] == "fall":
+            z = r[zone[r]]
+            if len(z):
+                idx.append(z), pos.append(True), ep.append(e)
+        else:
+            r = r[np.argsort(rows["t"][r])]
+            chunks = [r] if unit == "episode" else [r[i:i + n_zone] for i in range(0, len(r) - n_zone + 1, n_zone)]
+            for c in chunks:
+                idx.append(c), pos.append(False), ep.append(e)
+    src = np.array([rows["source"][i[0]] for i in idx]) if idx else np.array([])
+    return dict(idx=idx, pos=np.array(pos, bool), episode=np.array(ep), source=src)
+
+
+def unit_max(score, U):
+    if not U["idx"]:
+        return np.array([])
+    cat = np.concatenate(U["idx"])
+    off = np.cumsum([0] + [len(i) for i in U["idx"][:-1]])
+    return np.maximum.reduceat(score[cat], off)
+
+
+def protocol(score, rows, U, thr):
+    """Point metrics of one score: fa, det, auroc, det by lead, median lead of the earliest alarm in the zone."""
+    m = unit_max(score, U)
+    p, n = U["pos"], ~U["pos"]
+    mean = lambda x: float(np.mean(x)) if len(x) else float("nan")
+    out = dict(fa=mean(m[n] > thr), det=mean(m[p] > thr), auroc=auroc(m[p], m[n]))
+    leads = [rows["lead"][U["idx"][j]][score[U["idx"][j]] > thr] for j in np.flatnonzero(p)]
+    leads = np.array([x.max() for x in leads if len(x)], float)
+    out["lead_median"] = float(np.median(leads)) if len(leads) else float("nan")
+    for L in LEADS:
+        at = [score[i][rows["lead"][i] == L] for i in (U["idx"][j] for j in np.flatnonzero(p))]
+        out[f"det_L{L}"] = mean([bool((x > thr).any()) for x in at if len(x)])
+    return out
+
+
+def boot_metrics(m, pos, thr, W):
+    """fa, det, auroc of unit maxima m under bootstrap multiplicities W [n_boot, units]."""
+    a, neg = (m > thr).astype(float), ~pos
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fa = (W[:, neg] * a[neg]).sum(1) / W[:, neg].sum(1)
+        det = (W[:, pos] * a[pos]).sum(1) / W[:, pos].sum(1)
+    return dict(fa=fa, det=det, auroc=np.array([auroc(m[pos], m[neg], w[pos], w[neg]) for w in W]))
+
+
+def cluster_weights(U, n_boot, seed):
+    """Episode-cluster bootstrap stratified by source: [n_boot, units] multiplicities (shared by every score)."""
+    rng = np.random.default_rng(seed)
+    w = np.zeros((n_boot, len(U["pos"])))
+    for s in np.unique(U["source"]):
+        eps = np.unique(U["episode"][U["source"] == s])
+        inv = {e: i for i, e in enumerate(eps)}
+        cnt = np.stack([np.bincount(rng.integers(0, len(eps), len(eps)), minlength=len(eps)) for _ in range(n_boot)])
+        cols = np.flatnonzero(U["source"] == s)
+        w[:, cols] = cnt[:, [inv[e] for e in U["episode"][cols]]]
+    return w
+
+
+def ci(x):
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    return [float(np.percentile(x, 2.5)), float(np.percentile(x, 97.5))] if len(x) else [float("nan")] * 2
+
+
+def table(scores, rows, unit, thr, names, n_boot, seed):
+    """Per source: {name: metrics with intervals}, plus the bootstrap draws of det / auroc for the pass rule."""
+    res, draws = {}, {}
+    for src in np.unique(rows["source"]):
+        sel = rows["source"] == src
+        sub = {k: v[sel] for k, v in rows.items() if isinstance(v, np.ndarray) and len(v) == len(sel)}
+        U = units(dict(sub, stride=rows.get("stride", 5)), unit)
+        W = cluster_weights(U, n_boot, seed)
+        res[src] = dict(fall_units=int(U["pos"].sum()), surviving_units=int((~U["pos"]).sum()),
+                        surviving_episodes=int(len(np.unique(U["episode"][~U["pos"]]))))
+        for name in names:
+            s = scores[name][sel]
+            point = protocol(s, sub, U, thr[name])
+            draws[src, name] = boot_metrics(unit_max(s, U), U["pos"], thr[name], W)
+            res[src][name] = dict(point, threshold=thr[name], **{f"{k}_ci": ci(draws[src, name][k])
+                                                               for k in ("det", "auroc", "fa")})
+    return res, draws
+
+
+# ---------------------------------------------------------------- loading
+def load_inputs(wm, traces, branch="shared"):
+    model, contract, branch_desc = load_branch_set(wm.split(":")[0], branch)
+    stats = {k: v.float() for k, v in contract.statistics.items()}
+    data = {}
+    for name, path in traces:
+        with np.load(path, allow_pickle=False) as z:
+            meta = validate_trace(z)
+            data[name] = dict({k: z[k] for k in z.files if k != "metadata"}, _meta=meta, _sha=sha256(path))
+    return model, stats, branch_desc, data
+
+
+def eligible(traces_sha, manifest):
+    if not manifest:
+        return {n: True for n in traces_sha}
+    from c0_components import manifest_hashes
+    used = manifest_hashes(manifest)
+    return {n: s not in used for n, s in traces_sha.items()}
+
+
+def policy_for(name, tr, stats, overrides, seed=0):
+    import policy_loop
+    meta = tr["_meta"]
+    pol = policy_loop.resolve_policy(name, meta, overrides)
+    builder = policy_loop.ObservationBuilder(policy_loop.env_name_from_meta(meta), stats)
+    checks = policy_loop.policy_checks(name, tr, meta, pol, builder, stats, seed=seed)
+    return pol, builder, dict(pol.describe(), checks=checks)
+
+
+def rollouts(model, stats, tr, name, origins, mode, pol, cache, base_key):
+    key = dict(base_key, trace=tr["_sha"], rows=hashlib.sha256(np.ascontiguousarray(origins, np.int64).tobytes()).hexdigest(),
+               actions=mode, policy=pol[2]["sha256"] if (mode == "policy" and pol) else None)
+    fn = lambda: rollout(model, stats, tr, origins, mode, *(pol[:2] if mode == "policy" else (None, None)))
+    ro, hit = cached_rollout(cache, key, fn)
+    print(f"[t15] {name}: {len(origins)} rows, {mode} actions, cache {'hit' if hit else 'written'}", flush=True)
+    return ro
+
+
+def _cat_rows(parts):
+    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]} if parts else {}
+
+
+def _cat_derived(parts):
+    out = {}
+    for k in parts[0]:
+        if isinstance(parts[0][k], dict):
+            out[k] = {c: np.concatenate([p[k][c] for p in parts], -1) for c in parts[0][k]}
+        else:
+            out[k] = np.concatenate([p[k] for p in parts], 2 if k == "w" else -1)      # the window axis
+    return out
+
+
+def grid_scores(model, stats, data, splits, settings, pols, cache, base_key, fresh_traces=()):
+    rows, ds = [], []
+    for name, tr in data.items():
+        r = grid_rows(tr, name, tr["_sha"], splits, settings["stride"], settings["split_seed"], name in fresh_traces)
+        if not len(r["t"]):
+            continue
+        assert set(np.unique(r["split"])) <= set(splits), "row outside the requested splits"
+        o = np.column_stack([r["t"], r["n"]])
+        ro = rollouts(model, stats, tr, name, o, settings["actions"], pols.get(name), cache, base_key)
+        rows.append(r)
+        ds.append(derive(ro, stats, tr["_meta"]["step_dt"]))
+    return _cat_rows(rows), (_cat_derived(ds) if ds else None)
+
+
+# ---------------------------------------------------------------- window (pair) readouts, dev only
+def pair_readouts(model, stats, data, settings, params, pols, cache, base_key, n_boot, seed):
+    out = {}
+    for name, tr in data.items():
+        pr, (cf, cn) = pair_rows(tr, name, tr["_sha"], settings["split_seed"])
+        if not pr:
+            out[name] = dict(pairs=0)
+            continue
+        res = dict(pairs=int(len(cf)), leads={})
+        for L, (of, on) in pr.items():
+            o = np.concatenate([of, on])
+            W = len(of)
+            rec = derive(rollouts(model, stats, tr, f"{name} pairs L{L}", o, "recorded", None, cache, base_key),
+                         stats, tr["_meta"]["step_dt"])
+            warn = rec if settings["actions"] == "recorded" else derive(
+                rollouts(model, stats, tr, f"{name} pairs L{L}", o, settings["actions"], pols.get(name), cache, base_key),
+                stats, tr["_meta"]["step_dt"])
+            res["leads"][L] = lead_readout(rec, warn, tr, o, W, stats, params, cf, cn, n_boot, seed)
+        out[name] = res
+    return out
+
+
+def errors(d, tr, o, stats):
+    """Recorded-action prediction error of the ensemble-mean path vs the recorded next states, per step [H, W]."""
+    y = gather(tr["next_state"], o, 0, H).astype(np.float64)                       # [W, H, 45] physical
+    return dict(tilt=np.abs(d["tilt"][:, 0] - tilt_deg(y[..., 6:9]).T),
+                ang_vel=np.sqrt(((d["w"][:, 0] - y[..., 3:6].transpose(1, 0, 2)) ** 2).mean(-1)))
+
+
+def lead_readout(rec, warn, tr, o, W, stats, params, cf, cn, n_boot, seed):
+    rule = params["rule"]
+    f, n = slice(0, W), slice(W, 2 * W)
+    strata = np.zeros(W)
+    res = dict(votes={}, mean_rule_vs_vote={}, error_vs_disagreement={}, auroc={})
+    for h in STEPS:
+        v = unstable(warn["tilt"][h - 1, 1:], warn["rate"][h - 1, 1:], rule).sum(0)
+        mr = unstable(warn["tilt"][h - 1, 0], warn["rate"][h - 1, 0], rule)
+        heads = warn["tilt"].shape[1] - 1
+        res["votes"][f"h{h}"] = dict(fall=np.bincount(v[f], minlength=heads + 1).tolist(),
+                                     nonfall=np.bincount(v[n], minlength=heads + 1).tolist(),
+                                     confident_miss_falls=int((v[f] == 0).sum()), all_unstable_nonfalls=int((v[n] == heads).sum()))
+        res["mean_rule_vs_vote"][f"h{h}"] = dict(
+            mean_rule_fall=int(mr[f].sum()), mean_rule_nonfall=int(mr[n].sum()),
+            falls_mean_stable_majority_unstable=int((~mr[f] & (v[f] > heads / 2)).sum()),
+            falls_mean_unstable_majority_stable=int((mr[f] & (v[f] <= heads / 2)).sum()))
+    err = errors(rec, tr, o, stats)
+    for c in COMPS:
+        for h in STEPS:
+            e, u = err[c][:h].mean(0), rec["dis_mean"][c][:h].mean(0)
+            med_u, p90_e = np.median(u[n]), np.percentile(e[n], 90)
+            agree, wrong = u <= med_u, e > p90_e
+            cls = lambda s: dict(agree_accurate=float((agree[s] & ~wrong[s]).mean()), agree_wrong=float((agree[s] & wrong[s]).mean()),
+                                 disagree=float((~agree[s]).mean()))
+            bf, bn = c0.pair_bootstrap(np.column_stack([e[f], u[f]]), np.column_stack([e[n], u[n]]), strata, cf, cn,
+                                       n_boot, seed)
+            res["error_vs_disagreement"][f"{c}/h{h}"] = dict(
+                error_fall=float(e[f].mean()), error_nonfall=float(e[n].mean()), error_diff_ci=ci(bf[:, 0] - bn[:, 0]),
+                dis_fall=float(u[f].mean()), dis_nonfall=float(u[n].mean()), dis_diff_ci=ci(bf[:, 1] - bn[:, 1]),
+                spearman_fall=c0.spearman(u[f], e[f]), spearman_nonfall=c0.spearman(u[n], e[n]),
+                classes_fall=cls(f), classes_nonfall=cls(n), thresholds=dict(dis_nonfall_median=float(med_u),
+                                                                              error_nonfall_p90=float(p90_e)))
+    sc = all_scores(warn, params)
+    for name, s in sc.items():
+        res["auroc"][name] = auroc(s[f], s[n])
+    return res
+
+
+# ---------------------------------------------------------------- dev run
+def dev_params(rows, d, rate_q, probe_l2):
+    dev = rows["split"] == "dev"
+    neg = dev & (rows["label"] == 0)
+    rule = dict(tilt_deg=TILT_THR, rate_deg_s=float(np.quantile(d["rate"][0, 0][neg], rate_q)), rate_quantile=rate_q,
+                fixed_on="dev grid rows without a fall in the label window, mean path, step 1")
+    params = dict(rule=rule, scales={})
+    X, y = probe_features(d), rows["label"]
+    params["probe"] = fit_logistic(X[dev], y[dev], probe_l2) if len(np.unique(y[dev])) == 2 else None
+    add = additions(d, rule)
+    if params["probe"]:
+        add["probe"] = logistic(params["probe"], X)
+    for name, x in add.items():
+        if name == "probe":
+            continue
+        sx = x[neg].std()
+        params["scales"][name] = float(d["stock"][:horizon_of(name)].mean(0)[neg].std() / sx) if sx > 0 else 0.0
+    return params
+
+
+def thresholds(scores, rows, names, unit, target):
+    cal = rows["split"] == "cal"
+    sub = {k: v[cal] for k, v in rows.items() if isinstance(v, np.ndarray)}
+    U = units(dict(sub, stride=rows.get("stride", 5)), unit)
+    neg = ~U["pos"]
+    if not neg.any():
+        raise ValueError("no calibration surviving unit: thresholds cannot be set")
+    return {n: threshold_at_fa(unit_max(scores[n][cal], U)[neg], target) for n in names}, int(neg.sum())
+
+
+def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, unit="episode", target_fa=0.1,
+            n_boot=2000, seed=0, split_seed=0, rate_q=0.9, probe_l2=1e-2, branch="shared"):
+    t0 = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    wm_path, _, manifest = wm.partition(":")
+    model, stats, branch_desc, data = load_inputs(wm, traces, branch)
+    ok = eligible({n: d["_sha"] for n, d in data.items()}, manifest or None)
+    excluded = [n for n, v in ok.items() if not v]
+    data = {n: d for n, d in data.items() if ok[n]}
+    if not data:
+        raise ValueError("no eligible trace (all in the model's fit manifest)")
+    pols = {n: policy_for(n, tr, stats, policies or {}, seed) for n, tr in data.items()} if actions == "policy" else {}
+    settings = dict(stride=stride, split_seed=split_seed, actions=actions, horizon=H, leads=list(LEADS),
+                    lead_zone=[LEAD_MIN, LEAD_MAX], split_frac=list(SPLIT_FRAC))
+    base_key = dict(version=CACHE_VERSION, model=sha256(wm_path), branch=branch_desc, horizon=H, history=HISTORY)
+    rows, d = grid_scores(model, stats, data, ("dev", "cal"), settings, pols, cache, base_key)
+    rows["stride"] = stride
+    params = dev_params(rows, d, rate_q, probe_l2)
+    scores = all_scores(d, params)
+    names = sorted(scores)
+    thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
+    dev = rows["split"] == "dev"
+    dev_rows = {k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}
+    dev_rows["stride"] = stride
+    tab, _ = table({k: v[dev] for k, v in scores.items()}, dev_rows, unit, thr, names, n_boot, seed)
+    surv5 = {}
+    heads = d["tilt"].shape[1] - 1
+    for h in STEPS:
+        v = unstable(d["tilt"][h - 1, 1:], d["rate"][h - 1, 1:], params["rule"]).sum(0)
+        s = dev & (rows["outcome"] != "fall")
+        surv5[f"h{h}"] = {src: int(len(np.unique(rows["episode"][s & (v == heads) & (rows["source"] == src)])))
+                          for src in data}
+    cal = rows["split"] == "cal"
+    probe_cal = None
+    if params["probe"]:
+        p, y = scores["probe"][cal], rows["label"][cal]
+        bins = np.minimum((p * 5).astype(int), 4)
+        probe_cal = dict(brier=float(((p - y) ** 2).mean()), prevalence=float(y.mean()),
+                         bins=[dict(pred=float(p[bins == b].mean()), obs=float(y[bins == b].mean()), n=int((bins == b).sum()))
+                               for b in range(5) if (bins == b).any()])
+    pairs = pair_readouts(model, stats, data, settings, params, pols, cache, base_key, n_boot, seed)
+    counts = {src: {sp: {o: int(len(np.unique(rows["episode"][(rows["source"] == src) & (rows["split"] == sp) &
+                                                              (rows["outcome"] == o)])))
+                         for o in ("fall", "timeout", "censored")} for sp in ("dev", "cal")} for src in data}
+    rep = dict(kind="t15 dev", settings=settings, unit=unit, target_fa=target_fa, n_boot=n_boot, seed=seed,
+               model=dict(path=wm_path, sha256=base_key["model"], manifest=manifest or None, branch=branch_desc),
+               traces={n: dict(sha256=tr["_sha"]) for n, tr in data.items()}, excluded_by_manifest=excluded,
+               policies={n: p[2] for n, p in pols.items()} or None,
+               actions_note=("policy: available at rollout time" if actions == "policy" else
+                             "recorded: NOT available at rollout time, diagnostic only"),
+               params=params, episodes=counts, calibration_surviving_units=n_cal, thresholds=thr, table=tab,
+               surviving_episodes_all_heads_unstable=surv5, probe_calibration=probe_cal, pairs=pairs,
+               code_sha256=sha256(__file__), wall_s=round(time.time() - t0, 1))
+    np.savez(out / "dev_scores.npz", **{f"score/{k}": v for k, v in scores.items()},
+             **{f"row/{k}": v for k, v in rows.items() if isinstance(v, np.ndarray)})
+    (out / "replay_dev.json").write_text(json.dumps(_safe(rep), indent=1))
+    text = report_text(rep)
+    (out / "replay_dev.txt").write_text(text)
+    print(text, flush=True)
+    return rep
+
+
+# ---------------------------------------------------------------- freeze and fresh
+def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det", margin=0.0, alpha=0.05):
+    dev_dir = Path(dev_dir)
+    rep = json.loads((dev_dir / "replay_dev.json").read_text())
+    with np.load(dev_dir / "dev_scores.npz", allow_pickle=False) as z:
+        scores = {k[6:]: z[k] for k in z.files if k.startswith("score/")}
+        rows = {k[4:]: z[k] for k in z.files if k.startswith("row/")}
+    rows["stride"] = rep["settings"]["stride"]
+    bad = [c for c in candidates if c not in scores or c == BASE_TILT or c.startswith("stock/")]
+    if bad or not candidates:
+        raise ValueError(f"not a candidate: {bad or 'none given'}")
+    if metric not in ("det", "auroc"):
+        raise ValueError("pass metric: det or auroc")
+    names = sorted(set(candidates) | {b for c in candidates for b in baselines_of(c)})
+    thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
+    cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
+               model=rep["model"], settings=rep["settings"], params=rep["params"], unit=unit, target_fa=target_fa,
+               calibration_surviving_units=n_cal,
+               candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.removeprefix("stock+")),
+                                   scale=rep["params"]["scales"].get(c.removeprefix("stock+"))) for c in candidates},
+               thresholds=thr,
+               pass_rule=dict(metric=metric, margin=margin, alpha=alpha, correction="Holm over candidates x baselines x sources",
+                              test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot)",
+                              passes="every hypothesis of the candidate rejected (both baselines, every source)"),
+               n_boot=rep["n_boot"], seed=rep["seed"], code_sha256=sha256(__file__))
+    out = Path(out)
+    with out.open("x") as f:
+        json.dump(_safe(cfg), f, indent=1)
+    h = sha256(out)
+    print(f"[t15] frozen config {out}\nsha256 {h}", flush=True)
+    return h
+
+
+class Refused(RuntimeError):
+    """A fresh read is refused (hash mismatch, settings mismatch or a repeated read)."""
+
+
+def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None, fresh_traces=(), branch="shared"):
+    config = Path(config)
+    if sha256(config) != config_sha:
+        raise Refused(f"config sha256 {sha256(config)} != given {config_sha}: not the frozen config")
+    cfg = json.loads(config.read_text())
+    wm_path = wm.split(":")[0]
+    if sha256(wm_path) != cfg["model"]["sha256"] or branch != cfg["model"]["branch"]["kind"]:
+        raise Refused("model or branch set differs from the frozen config")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    model, stats, branch_desc, data = load_inputs(wm, traces, branch)
+    st = cfg["settings"]
+    keys = sorted({str(k) for name, tr in data.items()
+                   for k in grid_rows(tr, name, tr["_sha"], ("fresh",), st["stride"], st["split_seed"],
+                                      name in fresh_traces)["episode_key"]})
+    if not keys:
+        raise Refused("no fresh episode in these traces")
+    ledger = Path(ledger)
+    book = json.loads(ledger.read_text()) if ledger.exists() else []
+    seen = {k for e in book for k in e["episode_keys"]}
+    if seen & set(keys):
+        raise Refused(f"{len(seen & set(keys))} of these fresh episodes were already read (ledger {ledger})")
+    book.append(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), config_sha256=config_sha, out=str(out), episode_keys=keys))
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps(book, indent=1))                    # written before any score is computed
+    pols = {n: policy_for(n, tr, stats, policies or {}, cfg["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
+    base_key = dict(version=CACHE_VERSION, model=cfg["model"]["sha256"], branch=branch_desc, horizon=H, history=HISTORY)
+    rows, d = grid_scores(model, stats, data, ("fresh",), st, pols, cache, base_key, fresh_traces)
+    rows["stride"] = st["stride"]
+    scores = all_scores(d, cfg["params"])
+    names = sorted(cfg["thresholds"])
+    tab, draws = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
+    rule, hyp = cfg["pass_rule"], []
+    for c in cfg["candidates"]:
+        for b in cfg["candidates"][c]["baselines"]:
+            for src in tab:
+                diff = draws[src, c][rule["metric"]] - draws[src, b][rule["metric"]]
+                point = tab[src][c][rule["metric"]] - tab[src][b][rule["metric"]]
+                p = (1 + np.sum(~(diff > rule["margin"]))) / (1 + len(diff))
+                hyp.append(dict(candidate=c, baseline=b, source=src, diff=float(point), diff_ci=ci(diff), p=float(p)))
+    rej = holm([x["p"] for x in hyp], rule["alpha"])
+    for x, r in zip(hyp, rej):
+        x["rejected_holm"] = bool(r)
+    verdict = {c: all(x["rejected_holm"] and x["diff"] > rule["margin"] for x in hyp if x["candidate"] == c)
+               for c in cfg["candidates"]}
+    rep = dict(kind="t15 fresh", config=str(config), config_sha256=config_sha, traces={n: dict(sha256=tr["_sha"]) for n, tr in data.items()},
+               fresh_episodes=len(keys), table=tab, hypotheses=hyp, passed=verdict, settings=st, unit=cfg["unit"],
+               target_fa=cfg["target_fa"], thresholds=cfg["thresholds"], code_sha256=sha256(__file__))
+    (out / "replay_fresh.json").write_text(json.dumps(_safe(rep), indent=1))
+    text = report_text(rep)
+    (out / "replay_fresh.txt").write_text(text)
+    print(text, flush=True)
+    return rep
+
+
+# ---------------------------------------------------------------- output
+def _safe(o):
+    if isinstance(o, dict):
+        return {str(k): _safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_safe(v) for v in o]
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating, float)):
+        return None if not np.isfinite(o) else float(o)
+    if isinstance(o, np.ndarray):
+        return _safe(o.tolist())
+    if isinstance(o, (np.bool_,)):
+        return bool(o)
+    return o
+
+
+def _f(x, nd=3):
+    return "nan" if x is None or (isinstance(x, float) and not np.isfinite(x)) else f"{x:.{nd}f}"
+
+
+def report_text(rep):
+    L = [f"T15 {rep['kind']} | unit {rep['unit']} | target false-alarm rate {rep['target_fa']} | actions {rep['settings']['actions']}"
+         f" | stride {rep['settings']['stride']} | zone L {LEAD_MIN}-{LEAD_MAX}"]
+    if "actions_note" in rep:
+        L.append(f"actions: {rep['actions_note']}; error readout: recorded actions")
+        L.append(f"rule: tilt > {rep['params']['rule']['tilt_deg']} deg or tilt rate > "
+                 f"{_f(rep['params']['rule']['rate_deg_s'], 1)} deg/s ({rep['params']['rule']['fixed_on']})")
+        L.append(f"episodes {json.dumps(rep['episodes'])}; calibration surviving units {rep['calibration_surviving_units']}")
+        if rep["excluded_by_manifest"]:
+            L.append(f"excluded by the fit manifest: {rep['excluded_by_manifest']}")
+    for src, t in rep["table"].items():
+        L.append(f"EPISODES {src}: fall units {t['fall_units']}, surviving units {t['surviving_units']} "
+                 f"({t['surviving_episodes']} episodes)")
+        L.append(f"  {'score':34s} {'AUROC [95%]':22s} {'det [95%]':22s} {'FA [95%]':22s} lead  " +
+                 " ".join(f"L{x}" for x in LEADS))
+        for name in sorted(k for k in t if isinstance(t[k], dict)):
+            r = t[name]
+            L.append(f"  {name:34s} {_f(r['auroc'])} [{_f(r['auroc_ci'][0])}, {_f(r['auroc_ci'][1])}] "
+                     f"{_f(r['det'])} [{_f(r['det_ci'][0])}, {_f(r['det_ci'][1])}] {_f(r['fa'])} [{_f(r['fa_ci'][0])}, "
+                     f"{_f(r['fa_ci'][1])}] {_f(r['lead_median'], 0):>4s}  " + " ".join(_f(r[f'det_L{x}'], 2) for x in LEADS))
+    for src, p in (rep.get("pairs") or {}).items():
+        L.append(f"PAIRS {src} (dev): {p['pairs']} matched pairs")
+        for lead, r in p.get("leads", {}).items():
+            for h, v in r["votes"].items():
+                mv = r["mean_rule_vs_vote"][h]
+                L.append(f"  L{lead} {h} votes 0..5 fall {v['fall']} nonfall {v['nonfall']} | confident misses "
+                         f"{v['confident_miss_falls']} | nonfall 5/5 {v['all_unstable_nonfalls']} | mean rule fall/nonfall "
+                         f"{mv['mean_rule_fall']}/{mv['mean_rule_nonfall']} | falls mean-stable & majority-unstable "
+                         f"{mv['falls_mean_stable_majority_unstable']}, mean-unstable & majority-stable {mv['falls_mean_unstable_majority_stable']}")
+            for k, e in r["error_vs_disagreement"].items():
+                cf, cn = e["classes_fall"], e["classes_nonfall"]
+                L.append(f"  L{lead} {k:12s} error fall|non {_f(e['error_fall'])}|{_f(e['error_nonfall'])} diff CI "
+                         f"[{_f(e['error_diff_ci'][0])}, {_f(e['error_diff_ci'][1])}] dis {_f(e['dis_fall'])}|{_f(e['dis_nonfall'])} "
+                         f"diff CI [{_f(e['dis_diff_ci'][0])}, {_f(e['dis_diff_ci'][1])}] | agree-acc/agree-wrong/disagree fall "
+                         f"{_f(cf['agree_accurate'], 2)}/{_f(cf['agree_wrong'], 2)}/{_f(cf['disagree'], 2)} non "
+                         f"{_f(cn['agree_accurate'], 2)}/{_f(cn['agree_wrong'], 2)}/{_f(cn['disagree'], 2)} | rho fall/non "
+                         f"{_f(e['spearman_fall'], 2)}/{_f(e['spearman_nonfall'], 2)}")
+            top = sorted(r["auroc"].items(), key=lambda kv: -(kv[1] if kv[1] is not None else -1))[:8]
+            L.append(f"  L{lead} window AUROC (top 8): " + ", ".join(f"{k} {_f(v)}" for k, v in top))
+    if "surviving_episodes_all_heads_unstable" in rep:
+        L.append(f"surviving dev episodes with a 5/5 unstable vote: {json.dumps(rep['surviving_episodes_all_heads_unstable'])}")
+    if rep.get("probe_calibration"):
+        pc = rep["probe_calibration"]
+        L.append(f"probe calibration (cal rows): Brier {_f(pc['brier'])}, prevalence {_f(pc['prevalence'])}, bins " +
+                 ", ".join(f"{_f(b['pred'], 2)}->{_f(b['obs'], 2)} (n {b['n']})" for b in pc["bins"]))
+    if "hypotheses" in rep:
+        for x in rep["hypotheses"]:
+            L.append(f"HYP {x['candidate']} - {x['baseline']} [{x['source']}]: {_f(x['diff'])} "
+                     f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm {'REJECT' if x['rejected_holm'] else 'keep'}")
+        L += [f"PASS {c}: {v}" for c, v in rep["passed"].items()]
+    return "\n".join(L) + "\n"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--wm", required=True, help="checkpoint[:fit manifest]")
+    r.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
+    r.add_argument("--fresh-trace", action="append", default=[], metavar="NAME", help="every episode of NAME is fresh")
+    r.add_argument("--split", choices=("dev", "fresh"), required=True)
+    r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--cache", type=Path, required=True)
+    r.add_argument("--actions", choices=("policy", "recorded"), default="policy")
+    r.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
+    r.add_argument("--branch-set", default="shared")
+    r.add_argument("--stride", type=int, default=5)
+    r.add_argument("--unit", choices=("episode", "segment"), default="episode")
+    r.add_argument("--target-fa", type=float, default=0.1)
+    r.add_argument("--rate-quantile", type=float, default=0.9)
+    r.add_argument("--n-boot", type=int, default=2000)
+    r.add_argument("--config", type=Path)
+    r.add_argument("--config-sha256")
+    r.add_argument("--ledger", type=Path)
+    f = sub.add_parser("freeze")
+    f.add_argument("--dev", type=Path, required=True)
+    f.add_argument("--candidate", action="append", required=True)
+    f.add_argument("--out", type=Path, required=True)
+    f.add_argument("--target-fa", type=float, default=0.1)
+    f.add_argument("--unit", choices=("episode", "segment"), default="episode")
+    f.add_argument("--metric", choices=("det", "auroc"), default="det")
+    f.add_argument("--margin", type=float, default=0.0)
+    f.add_argument("--alpha", type=float, default=0.05)
+    a = p.parse_args(argv)
+    if a.cmd == "freeze":
+        freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha)
+        return 0
+    traces = [tuple(s.split("=", 1)) for s in a.trace]
+    pols = dict(s.split("=", 1) for s in a.policy)
+    if a.split == "dev":
+        if a.config or a.fresh_trace:
+            p.error("--config / --fresh-trace belong to --split fresh")
+        run_dev(a.wm, traces, a.out, a.cache, a.actions, pols, a.stride, a.unit, a.target_fa, a.n_boot,
+                rate_q=a.rate_quantile, branch=a.branch_set)
+        return 0
+    if not (a.config and a.config_sha256 and a.ledger):
+        p.error("--split fresh needs --config, --config-sha256 and --ledger")
+    try:
+        run_fresh(a.wm, traces, a.out, a.cache, a.config, a.config_sha256, a.ledger, pols, a.fresh_trace, a.branch_set)
+    except Refused as exc:
+        raise SystemExit(f"[t15] REFUSED: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
