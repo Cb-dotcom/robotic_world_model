@@ -122,3 +122,26 @@ def test_probe_counts_and_minimum():
     assert c["from_reset"] + c["censored_no_reset"] + c["censored_unfinished"] == c["episodes"]
     m = d8.probe_minimum(c)
     assert not m["ok"] and d8.probe_minimum(c, 1, 1)["ok"]
+
+
+def test_the_default_reset_row_is_not_a_leak(tmp_path):
+    # known answer: the key the workstation split check found shared by every group on 30 Nov
+    assert d8.DEFAULT_RESET_KEY.hex()[:12] == "a06901b57a29"
+    r0, sh, batch, probe = setup(tmp_path)
+    d8.prepare_d8(tmp_path / "d6b", batch, tmp_path / "d8", probe, "d6b", frac=0.2)
+    out, tp = tmp_path / "d8", d8.load(probe)
+    eps = d8.all_episodes(tp)
+    n, s, _ = eps[0]
+    tp["state"][s, n] = d8._DEFAULT_RESET[:prep.STATE]              # the probe's first episode resets to the default row
+    tp["previous_action"][s, n] = 0.0
+    if "torque" in tp:
+        tp["torque"][s, n] = 0.0
+    default = d8._DEFAULT_RESET.copy()[None]
+    np.savetxt(out / "segments" / "default.csv", np.pad(default, ((0, 0), (0, 9))), delimiter=",", fmt="%.9g")
+    chk = d8.verify_split(out, [("probe", tp, eps)])
+    assert chk["groups"]["probe"]["default_reset_row_shared"] == 1   # the reset row maps to the default row
+    assert chk["ok"] and chk["groups"]["probe"]["found_in_outputs"] == 0
+    # a real probe row is still caught next to it
+    np.savetxt(out / "segments" / "leak.csv", prep.rows_of(tp, 1, 0, 0), delimiter=",", fmt="%.9g")
+    chk = d8.verify_split(out, [("probe", tp, eps)])
+    assert not chk["ok"] and chk["groups"]["probe"]["found_in_outputs"] == 1

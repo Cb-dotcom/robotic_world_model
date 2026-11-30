@@ -109,6 +109,12 @@ def _keys(rows):
     return {hashlib.blake2b(r.tobytes(), digest_size=16).digest() for r in a}
 
 
+# The default standing reset row (zero velocities, joint offsets, command and previous action; projected gravity
+# z = -1) is the same for every episode that resets to it, so sharing it identifies no episode (D8 prepare, 30 Nov).
+_DEFAULT_RESET = np.zeros(KEY_DIMS, np.float32)
+_DEFAULT_RESET[8] = -1.0
+DEFAULT_RESET_KEY = next(iter(_keys(_DEFAULT_RESET[None])))
+
 def excluded_keys(trace, episodes, reset_torque="zero"):
     """Row keys of the given episodes [(env, first, last)]: every recorded row (next_state, action) and the reset
     row (pre-action state with the torque convention, previous action) the preparation would put in front."""
@@ -142,7 +148,9 @@ def verify_split(folder, held_out):
     res = dict(output_rows=rows, output_distinct=len(out_keys), groups={})
     for label, trace, eps in held_out:
         k = excluded_keys(trace, eps)
-        res["groups"][label] = dict(episodes=len(eps), rows_checked=len(k), found_in_outputs=len(k & out_keys))
+        shared = k & out_keys
+        res["groups"][label] = dict(episodes=len(eps), rows_checked=len(k), found_in_outputs=len(shared - {DEFAULT_RESET_KEY}),
+                                    default_reset_row_shared=int(DEFAULT_RESET_KEY in shared))
     res["ok"] = all(g["found_in_outputs"] == 0 for g in res["groups"].values())
     return res
 
