@@ -64,13 +64,32 @@ Freeze and one-shot confirmation:
             correction over all those hypotheses; a candidate passes only if all its hypotheses are rejected.
 Cache: rollouts are saved to <cache>/<key>.npz, key = sha256 of (model sha256, branch set, trace sha256, rows, horizon,
   actions, policy sha256, cache version); a rerun loads them.
-Branch sets (#10 trunk comparison hook): load_branch_set(kind). "shared" (default) = the checkpoint as fitted (shared
-  trunk, its heads). "perturbed" (copies of the frozen trunk with fixed seeded weight perturbations) and
-  "independent" (independently fitted trunks) are follow-ups and raise NotImplementedError.
+Branch sets (#10 trunk probe; --branch-set), all read with the same rows, histories, actions, rollout geometry (mean
+  path + one path per branch) and horizons:
+  shared       the checkpoint as fitted: one recurrent state trunk, its heads (default).
+  perturbed    member k = a copy of the frozen checkpoint whose recurrent STATE trunk weight matrices (state_base:
+               GRU/LSTM weight_ih / weight_hh; biases, heads, auxiliary trunk + heads and normalization unchanged) get
+               W += scale x std(W) x N(0, 1) drawn once from seed k (fixed for the whole branch, history warm-up
+               included), with head k of the checkpoint (same head assignment as shared). Each member keeps its own
+               memory. Scale 0 reproduces shared bit for bit. The scale comes from calibrate-scale (--scale-file).
+  independent  separately fitted trunks (C1c: --wm a.pt,b.pt,...; c0_battery.ModelSet, each keeps its own memory;
+               the normalizers must be equal).
+calibrate-scale  healthy dev rows only (grid rows of surviving dev episodes), recorded actions: drift of the
+  ensemble-mean path from the shared checkpoint's (tilt deg; ang vel RMS rad/s; mean over steps 1..8) relative to the
+  shared checkpoint's own error on the same rows. Chosen scale = the largest grid scale such that it and every smaller
+  grid scale keep max(relative drift over tilt, ang_vel) <= --cap (proposal 0.25). The file (and its sha256) goes
+  into the dev report and the freeze config; freeze refuses a perturbed set without it. Also written: the sensitivity
+  table (per scale: drift, error, stock and tilt / ang-vel spread on healthy and fall-zone dev rows, row AUROC of the
+  spread). A spread increase alone is never a pass: the frozen pass rule (detection or AUROC vs both baselines) holds.
+check-branches  can the independent fits be reused: load, heads, normalizer equal to the shared checkpoint's, trace
+  eligibility (trace sha256 in a fit manifest, the checkpoint provenance or a JSON next to it), forward cost per step.
+compare  side by side of several dev reports (one per branch set) on identical rows: error and disagreement by
+  component on the dev windows, AUROC / detection at the matched false-alarm rate.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -101,13 +120,59 @@ BASE_TILT = "tilt_now"
 
 
 # ---------------------------------------------------------------- branch sets (#10 hook)
-def load_branch_set(wm, kind="shared", seed=0, scale=0.0):
-    """-> model (forward_all-compatible: ensemble_size, reset, heads), contract, description (goes into the cache key)."""
-    if kind != "shared":
-        raise NotImplementedError(f"branch set {kind!r}: follow-up for the #10 trunk probe")
+BRANCH_SETS = ("shared", "perturbed", "independent")
+
+
+def model_sha(wm_path):
+    """sha256 of one checkpoint, or of the member hashes of a comma list."""
+    paths = [x for x in str(wm_path).split(",") if x]
+    return sha256(paths[0]) if len(paths) == 1 else hashlib.sha256(",".join(sha256(x) for x in paths).encode()).hexdigest()
+
+
+def perturb_trunk(model, scale, seed):
+    """W += scale x std(W) x N(0, 1) on the recurrent state trunk's weight matrices only, one generator per member."""
+    g = torch.Generator().manual_seed(int(seed))
+    with torch.no_grad():
+        for name, w in sorted(model.state_base.named_parameters()):
+            if "weight" in name:
+                w.add_(float(scale) * w.std() * torch.randn(w.shape, generator=g))
+    return model
+
+
+def perturbed_set(model, scale, seeds):
+    """Member k = copy of the checkpoint with a perturbed state trunk (seed seeds[k]) and head k."""
+    members = []
+    for k, seed in enumerate(seeds):
+        m = copy.deepcopy(model)
+        m.state_heads = torch.nn.ModuleList([m.state_heads[k]])
+        m.auxiliary_heads = torch.nn.ModuleList([m.auxiliary_heads[k]])
+        m.ensemble_size = 1
+        members.append(perturb_trunk(m, scale, seed))
+    return c0.ModelSet(members)
+
+
+def load_branch_set(wm, kind="shared", scale=0.0, seeds=None, calibration=None):
+    """-> model (forward_all-compatible: ensemble_size, reset), contract, description (goes into the cache key)."""
     from analyse_transition_fidelity import load_model
-    model, contract = load_model(Path(wm))
-    return model, contract, dict(kind=kind, seed=seed, scale=scale)
+    paths = [x for x in str(wm).split(",") if x]
+    if kind == "independent":
+        if len(paths) < 2:
+            raise ValueError("independent branch set: give two or more checkpoints, a.pt,b.pt,...")
+        model, contract, _ = c0.load_models(",".join(paths))
+        return model, contract, dict(kind=kind, members=[sha256(x) for x in paths])
+    if len(paths) != 1:
+        raise ValueError(f"branch set {kind!r} takes one checkpoint")
+    model, contract = load_model(Path(paths[0]))
+    if kind == "shared":
+        return model, contract, dict(kind=kind)
+    if kind != "perturbed":
+        raise ValueError(f"branch set must be one of {BRANCH_SETS}")
+    seeds = [int(x) for x in (range(model.ensemble_size) if seeds is None else seeds)]
+    if len(seeds) != model.ensemble_size:
+        raise ValueError(f"{len(seeds)} seeds for {model.ensemble_size} heads")
+    return perturbed_set(model, scale, seeds), contract, dict(
+        kind=kind, scale=float(scale), seeds=seeds, calibration=calibration,
+        perturbed="state trunk weight matrices, W += scale * std(W) * N(0,1); head k on member k")
 
 
 # ---------------------------------------------------------------- physics
@@ -466,8 +531,21 @@ def table(scores, rows, unit, thr, names, n_boot, seed):
 
 
 # ---------------------------------------------------------------- loading
+def branch_spec(branch, wm_path):
+    """"shared" | dict(kind, scale, seeds, scale_file) -> load_branch_set kwargs (a scale file sets scale + seeds)."""
+    spec = dict(kind=branch) if isinstance(branch, str) else dict(branch)
+    f = spec.pop("scale_file", None)
+    if f:
+        cal = json.loads(Path(f).read_text())
+        if cal.get("model_sha256") != model_sha(wm_path):
+            raise ValueError(f"{f} was calibrated on another checkpoint")
+        spec.update(scale=cal["scale"], seeds=cal["seeds"], calibration=dict(file=str(f), sha256=sha256(f), cap=cal["cap"]))
+    return spec
+
+
 def load_inputs(wm, traces, branch="shared"):
-    model, contract, branch_desc = load_branch_set(wm.split(":")[0], branch)
+    wm_path = wm.split(":")[0]
+    model, contract, branch_desc = load_branch_set(wm_path, **branch_spec(branch, wm_path))
     stats = {k: v.float() for k, v in contract.statistics.items()}
     data = {}
     for name, path in traces:
@@ -481,7 +559,7 @@ def eligible(traces_sha, manifest):
     if not manifest:
         return {n: True for n in traces_sha}
     from c0_components import manifest_hashes
-    used = manifest_hashes(manifest)
+    used = set().union(*(manifest_hashes(m) for m in str(manifest).split(",") if m))
     return {n: s not in used for n, s in traces_sha.items()}
 
 
@@ -643,9 +721,11 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
     pols = {n: policy_for(n, tr, stats, policies or {}, seed) for n, tr in data.items()} if actions == "policy" else {}
     settings = dict(stride=stride, split_seed=split_seed, actions=actions, horizon=H, leads=list(LEADS),
                     lead_zone=[LEAD_MIN, LEAD_MAX], split_frac=list(SPLIT_FRAC))
-    base_key = dict(version=CACHE_VERSION, model=sha256(wm_path), branch=branch_desc, horizon=H, history=HISTORY)
+    base_key = dict(version=CACHE_VERSION, model=model_sha(wm_path), branch=branch_desc, horizon=H, history=HISTORY)
     rows, d = grid_scores(model, stats, data, ("dev", "cal"), settings, pols, cache, base_key)
     rows["stride"] = stride
+    rows_sha = hashlib.sha256(np.ascontiguousarray(np.column_stack([rows["t"], rows["n"]]), np.int64).tobytes()
+                              + "".join(tr["_sha"] for tr in data.values()).encode()).hexdigest()
     params = dev_params(rows, d, rate_q, probe_l2)
     scores = all_scores(d, params)
     names = sorted(scores)
@@ -679,7 +759,7 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
                policies={n: p[2] for n, p in pols.items()} or None,
                actions_note=("policy: available at rollout time" if actions == "policy" else
                              "recorded: NOT available at rollout time, diagnostic only"),
-               params=params, episodes=counts, calibration_surviving_units=n_cal, thresholds=thr, table=tab,
+               params=params, episodes=counts, calibration_surviving_units=n_cal, thresholds=thr, table=tab, rows_sha256=rows_sha,
                surviving_episodes_all_heads_unstable=surv5, probe_calibration=probe_cal, pairs=pairs,
                code_sha256=sha256(__file__), wall_s=round(time.time() - t0, 1))
     np.savez(out / "dev_scores.npz", **{f"score/{k}": v for k, v in scores.items()},
@@ -704,6 +784,9 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
         raise ValueError(f"not a candidate: {bad or 'none given'}")
     if metric not in ("det", "auroc"):
         raise ValueError("pass metric: det or auroc")
+    b = rep["model"]["branch"]
+    if b["kind"] == "perturbed" and not b.get("calibration"):
+        raise ValueError("perturbed branch set without calibrate-scale (--scale-file): the scale is not frozen by rule")
     names = sorted(set(candidates) | {b for c in candidates for b in baselines_of(c)})
     thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
     cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
@@ -734,11 +817,15 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
         raise Refused(f"config sha256 {sha256(config)} != given {config_sha}: not the frozen config")
     cfg = json.loads(config.read_text())
     wm_path = wm.split(":")[0]
-    if sha256(wm_path) != cfg["model"]["sha256"] or branch != cfg["model"]["branch"]["kind"]:
+    fb = cfg["model"]["branch"]
+    if model_sha(wm_path) != cfg["model"]["sha256"] or branch != fb["kind"]:
         raise Refused("model or branch set differs from the frozen config")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
-    model, stats, branch_desc, data = load_inputs(wm, traces, branch)
+    spec = {k: fb[k] for k in ("kind", "scale", "seeds", "calibration") if k in fb}   # the frozen branch set, as frozen
+    model, stats, branch_desc, data = load_inputs(wm, traces, spec)
+    if _safe(branch_desc) != fb:
+        raise Refused("the rebuilt branch set differs from the frozen one")
     st = cfg["settings"]
     keys = sorted({str(k) for name, tr in data.items()
                    for k in grid_rows(tr, name, tr["_sha"], ("fresh",), st["stride"], st["split_seed"],
@@ -781,6 +868,179 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     (out / "replay_fresh.txt").write_text(text)
     print(text, flush=True)
     return rep
+
+
+# ---------------------------------------------------------------- #10 trunk probe: scale, branch check, comparison
+SCALE_GRID = (0.0, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2)
+DRIFT_CAP = 0.25
+
+
+def calibrate_scale(wm, traces, out, cache, grid=SCALE_GRID, cap=DRIFT_CAP, seeds=None, stride=5, split_seed=0):
+    """Pick the perturbation scale on healthy dev rows (see the module docstring). Writes `out` (JSON), returns it."""
+    out = Path(out)
+    if out.exists():
+        raise FileExistsError(out)
+    wm_path, _, manifest = wm.partition(":")
+    shared, stats, _, data = load_inputs(wm, traces, "shared")
+    ok = eligible({n: d["_sha"] for n, d in data.items()}, manifest or None)
+    data = {n: d for n, d in data.items() if ok[n]}
+    msha = model_sha(wm_path)
+    rows = {}
+    for name, tr in data.items():
+        r = grid_rows(tr, name, tr["_sha"], ("dev",), stride, split_seed)
+        keep = (r["outcome"] != "fall") | ((r["lead"] >= LEAD_MIN) & (r["lead"] <= LEAD_MAX))
+        rows[name] = {k: v[keep] for k, v in r.items()}
+    rows = {n: r for n, r in rows.items() if len(r["t"])}
+    healthy = np.concatenate([r["outcome"] != "fall" for r in rows.values()])
+    if not healthy.any():
+        raise ValueError("no healthy (surviving) dev row: the scale cannot be calibrated")
+
+    def run(model, desc):
+        key = dict(version=CACHE_VERSION, model=msha, branch=desc, horizon=H, history=HISTORY)
+        ds, es = [], []
+        for name, r in rows.items():
+            tr, o = data[name], np.column_stack([r["t"], r["n"]])
+            ds.append(derive(rollouts(model, stats, tr, name, o, "recorded", None, cache, key), stats, tr["_meta"]["step_dt"]))
+            es.append(errors(ds[-1], tr, o, stats))
+        return _cat_derived(ds), {c: np.concatenate([e[c] for e in es], -1) for c in COMPS}
+
+    d0, e0 = run(shared, dict(kind="shared"))
+    base_err = {c: float(e0[c][:, healthy].mean()) for c in COMPS}
+    grid = sorted({0.0, *map(float, grid)})
+    table_, chosen, still_ok = [], 0.0, True
+    for scale in grid:
+        model, _, desc = load_branch_set(wm_path, "perturbed", scale, seeds)
+        d, e = run(model, desc)
+        drift = dict(tilt=float(np.abs(d["tilt"][:, 0] - d0["tilt"][:, 0])[:, healthy].mean()),
+                     ang_vel=float(np.sqrt(((d["w"][:, 0] - d0["w"][:, 0]) ** 2).mean(-1))[:, healthy].mean()))
+        rel = {c: drift[c] / base_err[c] if base_err[c] > 0 else float("inf") for c in COMPS}
+        under = max(rel.values()) <= cap
+        still_ok = still_ok and under
+        if still_ok:
+            chosen = scale
+        spread = {"stock/h8": d["stock"].mean(0), "dis_mean/tilt/h8": d["dis_mean"]["tilt"].mean(0),
+                  "dis_mean/ang_vel/h8": d["dis_mean"]["ang_vel"].mean(0)}
+        table_.append(dict(scale=scale, drift=drift, relative_drift=rel, under_cap=under,
+                           error_healthy={c: float(e[c][:, healthy].mean()) for c in COMPS},
+                           error_fall_zone={c: float(e[c][:, ~healthy].mean()) if (~healthy).any() else None for c in COMPS},
+                           spread_healthy={k: float(v[healthy].mean()) for k, v in spread.items()},
+                           spread_fall_zone={k: float(v[~healthy].mean()) if (~healthy).any() else None for k, v in spread.items()},
+                           row_auroc_fall_zone_vs_healthy={k: auroc(v[~healthy], v[healthy]) for k, v in spread.items()}))
+    rep = dict(kind="t15 trunk-perturbation scale calibration", model_sha256=msha, seeds=desc["seeds"], cap=cap, grid=grid,
+               scale=chosen, rule="largest grid scale such that it and every smaller one keep max over (tilt, ang_vel) of "
+               "drift / shared error <= cap; drift = mean |perturbed - shared| ensemble-mean-path prediction, steps 1..8, "
+               "recorded actions, healthy dev rows (surviving dev episodes)", base_error_healthy=base_err,
+               rows=dict(healthy=int(healthy.sum()), fall_zone=int((~healthy).sum())),
+               traces={n: data[n]["_sha"] for n in rows}, stride=stride, split_seed=split_seed, table=table_,
+               note="sensitivity only; a larger spread is never a pass by itself", code_sha256=sha256(__file__))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("x") as f:
+        json.dump(_safe(rep), f, indent=1)
+    lines = [f"T15 scale calibration: chosen scale {chosen} (cap {cap} on drift / shared error; healthy dev rows "
+             f"{rep['rows']['healthy']}, fall-zone rows {rep['rows']['fall_zone']}); shared error tilt "
+             f"{_f(base_err['tilt'])} deg, ang_vel {_f(base_err['ang_vel'])} rad/s",
+             f"  {'scale':>6s} {'rel drift tilt/angv':>20s} {'err healthy tilt/angv':>22s} {'stock h8 healthy/fall':>22s} "
+             f"{'AUROC stock / dis tilt / dis angv':>34s}"]
+    for t in table_:
+        a = t["row_auroc_fall_zone_vs_healthy"]
+        lines.append(f"  {t['scale']:6.3f} {_f(t['relative_drift']['tilt'])}/{_f(t['relative_drift']['ang_vel'])}"
+                     f"{'' if t['under_cap'] else ' OVER':>5s}  {_f(t['error_healthy']['tilt'])}/{_f(t['error_healthy']['ang_vel'])}"
+                     f"  {_f(t['spread_healthy']['stock/h8'])}/{_f(t['spread_fall_zone']['stock/h8'])}  "
+                     f"{_f(a['stock/h8'])} / {_f(a['dis_mean/tilt/h8'])} / {_f(a['dis_mean/ang_vel/h8'])}")
+    print("\n".join(lines) + f"\nsha256 {sha256(out)}", flush=True)
+    return rep
+
+
+def forward_cost(model, batch=4096, steps=20):
+    """ms per imagination step (one recurrent step, every member) on this CPU."""
+    torch.manual_seed(0)
+    x, a = torch.randn(batch, 1, 45), torch.randn(batch, 1, 12)
+    model.reset()
+    c0.forward_all(model, x, a)
+    t0 = time.perf_counter()
+    for _ in range(steps):
+        c0.forward_all(model, x, a)
+    model.reset()
+    return 1e3 * (time.perf_counter() - t0) / steps
+
+
+def check_branches(wm, independent, traces, manifests=(), out=None):
+    """Can the independently fitted trunks be reused next to the shared checkpoint? (#10)"""
+    from analyse_transition_fidelity import load_model
+    from c0_components import HEX64, manifest_hashes, normalizer_id
+    shared, contract = load_model(Path(wm))
+    nid = lambda c: normalizer_id({k: v.numpy() for k, v in c.statistics.items()})
+    ref = nid(contract)
+    tsha = {n: sha256(p) for n, p in traces}
+    given = set().union(*(manifest_hashes(m) for m in manifests)) if manifests else set()
+    members = []
+    for path in [x for x in independent.split(",") if x]:
+        r = dict(path=path)
+        try:
+            m, c = load_model(Path(path))
+            prov = torch.load(path, map_location="cpu", weights_only=False).get("provenance") or {}
+        except Exception as exc:                       # report and go on: this is an inventory
+            members.append(dict(r, load_error=f"{type(exc).__name__}: {exc}"))
+            continue
+        side = sorted({f for d in (Path(path).parent, Path(path).parent.parent) for f in d.glob("*.json")})
+        hashes = given | set(HEX64.findall(json.dumps(prov, default=str))) | set().union(set(), *(manifest_hashes(f) for f in side))
+        members.append(dict(r, sha256=sha256(path), heads=m.ensemble_size, normalizer_matches_shared=nid(c) == ref,
+                            provenance={k: prov[k] for k in sorted(prov) if isinstance(prov[k], (int, float, str, bool))},
+                            hash_sources=[str(x) for x in (*manifests, *side)], eligibility_known=bool(hashes),
+                            trace_in_training={n: s in hashes for n, s in tsha.items()}))
+    loaded = [x for x in members if "load_error" not in x]
+    res = dict(kind="t15 branch check", shared=dict(path=str(wm), sha256=sha256(wm), heads=shared.ensemble_size),
+               members=members, traces=tsha,
+               reusable=bool(loaded) and len(loaded) == len(members) and all(x["normalizer_matches_shared"] for x in loaded),
+               eligible_traces=[n for n in tsha if loaded and all(x["eligibility_known"] and not x["trace_in_training"][n]
+                                                                   for x in loaded)])
+    cost = dict(shared_ms=forward_cost(shared))
+    if res["reusable"]:
+        indep, _, _ = c0.load_models(",".join(x["path"] for x in members))
+        cost["independent_ms"] = forward_cost(indep)
+        cost["ratio"] = cost["independent_ms"] / cost["shared_ms"]
+    res["forward_cost_cpu_batch4096"] = cost
+    text = json.dumps(_safe(res), indent=1)
+    if out:
+        Path(out).write_text(text)
+    print(text, flush=True)
+    return res
+
+
+COMPARE_SCORES = ("stock/h1", "stock/h8", "dis_mean/tilt/h8", "dis_paths/tilt/h8", "dis_mean/ang_vel/h8",
+                  "dis_paths/ang_vel/h8", "vote/h8", "tilt_now")
+
+
+def compare(dev_dirs, out=None):
+    """Side by side of dev reports (one per branch set) that read identical rows."""
+    reps = [json.loads((Path(d) / "replay_dev.json").read_text()) for d in dev_dirs]
+    for key in ("rows_sha256", "traces", "settings", "unit", "target_fa"):
+        if any(r.get(key) != reps[0].get(key) for r in reps):
+            raise ValueError(f"the dev reports differ in {key}: not the same rows / protocol")
+    label = lambda r: r["model"]["branch"]["kind"] + (f" s={r['model']['branch']['scale']}" if "scale" in r["model"]["branch"] else "")
+    L = [f"T15 branch comparison | unit {reps[0]['unit']} | target FA {reps[0]['target_fa']} | rows {reps[0]['rows_sha256'][:12]}",
+         "  sets: " + "; ".join(f"[{i}] {label(r)} ({Path(d).name})" for i, (r, d) in enumerate(zip(reps, dev_dirs)))]
+    for src in reps[0]["table"]:
+        L.append(f"WINDOWS {src}: recorded-action error | mean-path disagreement, fall / non-fall (dev pairs)")
+        for lead in ("10", "25"):
+            for k in ("tilt/h1", "tilt/h8", "ang_vel/h1", "ang_vel/h8"):
+                cells = []
+                for r in reps:
+                    e = r["pairs"][src].get("leads", {}).get(lead, {}).get("error_vs_disagreement", {}).get(k)
+                    cells.append("n/a" if not e else f"{_f(e['error_fall'])}/{_f(e['error_nonfall'])} | "
+                                                     f"{_f(e['dis_fall'])}/{_f(e['dis_nonfall'])}")
+                L.append(f"  L{lead} {k:11s} " + "   ".join(f"[{i}] {c}" for i, c in enumerate(cells)))
+        L.append(f"PROTOCOL {src}: AUROC [95%] | detection at the matched false-alarm rate (realized FA)")
+        for n in COMPARE_SCORES:
+            cells = [r["table"][src].get(n) for r in reps]
+            L.append(f"  {n:22s} " + "   ".join(
+                f"[{i}] " + ("n/a" if not c else f"{_f(c['auroc'])} [{_f(c['auroc_ci'][0])}, {_f(c['auroc_ci'][1])}] | "
+                                                 f"{_f(c['det'])} ({_f(c['fa'])})") for i, c in enumerate(cells)))
+    text = "\n".join(L) + "\n"
+    if out:
+        Path(out).write_text(text)
+    print(text, flush=True)
+    return text
 
 
 # ---------------------------------------------------------------- output
@@ -869,7 +1129,11 @@ def main(argv=None):
     r.add_argument("--cache", type=Path, required=True)
     r.add_argument("--actions", choices=("policy", "recorded"), default="policy")
     r.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
-    r.add_argument("--branch-set", default="shared")
+    r.add_argument("--branch-set", choices=BRANCH_SETS, default="shared",
+                   help="independent: --wm a.pt,b.pt,...[:manifest,...]")
+    r.add_argument("--branch-scale", type=float, default=0.0, help="perturbed, exploration only (freeze needs --scale-file)")
+    r.add_argument("--branch-seeds", default="", help="perturbed: one seed per head, e.g. 0,1,2,3,4 (default 0..heads-1)")
+    r.add_argument("--scale-file", type=Path, help="perturbed: calibrate-scale output (sets scale and seeds)")
     r.add_argument("--stride", type=int, default=5)
     r.add_argument("--unit", choices=("episode", "segment"), default="episode")
     r.add_argument("--target-fa", type=float, default=0.1)
@@ -887,7 +1151,36 @@ def main(argv=None):
     f.add_argument("--metric", choices=("det", "auroc"), default="det")
     f.add_argument("--margin", type=float, default=0.0)
     f.add_argument("--alpha", type=float, default=0.05)
+    c = sub.add_parser("calibrate-scale")
+    c.add_argument("--wm", required=True, help="the shared checkpoint[:fit manifest]")
+    c.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
+    c.add_argument("--cache", type=Path, required=True)
+    c.add_argument("--out", type=Path, required=True, help="scale file (JSON, never overwritten)")
+    c.add_argument("--grid", default=",".join(map(str, SCALE_GRID)))
+    c.add_argument("--cap", type=float, default=DRIFT_CAP)
+    c.add_argument("--branch-seeds", default="")
+    c.add_argument("--stride", type=int, default=5)
+    k = sub.add_parser("check-branches")
+    k.add_argument("--wm", required=True, help="the shared checkpoint")
+    k.add_argument("--independent", required=True, help="a.pt,b.pt,... (C1c fits)")
+    k.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
+    k.add_argument("--manifest", action="append", default=[], help="fit manifest(s) of the independent fits")
+    k.add_argument("--out", type=Path)
+    m = sub.add_parser("compare")
+    m.add_argument("--dev", action="append", required=True, type=Path)
+    m.add_argument("--out", type=Path)
     a = p.parse_args(argv)
+    seeds = lambda x: [int(v) for v in x.split(",") if v] or None
+    if a.cmd == "calibrate-scale":
+        calibrate_scale(a.wm, [tuple(x.split("=", 1)) for x in a.trace], a.out, a.cache,
+                        [float(v) for v in a.grid.split(",") if v], a.cap, seeds(a.branch_seeds), a.stride)
+        return 0
+    if a.cmd == "check-branches":
+        check_branches(a.wm, a.independent, [tuple(x.split("=", 1)) for x in a.trace], a.manifest, a.out)
+        return 0
+    if a.cmd == "compare":
+        compare(a.dev, a.out)
+        return 0
     if a.cmd == "freeze":
         freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha)
         return 0
@@ -896,8 +1189,13 @@ def main(argv=None):
     if a.split == "dev":
         if a.config or a.fresh_trace:
             p.error("--config / --fresh-trace belong to --split fresh")
+        branch = dict(kind=a.branch_set)
+        if a.branch_set == "perturbed":
+            branch.update(scale=a.branch_scale, seeds=seeds(a.branch_seeds), scale_file=a.scale_file)
+        elif a.scale_file or a.branch_scale or a.branch_seeds:
+            p.error("--branch-scale / --branch-seeds / --scale-file belong to --branch-set perturbed")
         run_dev(a.wm, traces, a.out, a.cache, a.actions, pols, a.stride, a.unit, a.target_fa, a.n_boot,
-                rate_q=a.rate_quantile, branch=a.branch_set)
+                rate_q=a.rate_quantile, branch=branch)
         return 0
     if not (a.config and a.config_sha256 and a.ledger):
         p.error("--split fresh needs --config, --config-sha256 and --ledger")

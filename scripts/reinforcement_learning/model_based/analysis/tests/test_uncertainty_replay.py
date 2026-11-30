@@ -1,5 +1,6 @@
 """T15 uncertainty replay: known answers (perfect model, identical heads), threshold at the target false-alarm rate,
 cache reuse, freeze hash and fresh-read ledger, dev runs never touch fresh episodes, policy actions."""
+import copy
 import json
 from pathlib import Path
 import sys
@@ -145,9 +146,9 @@ def test_holm_and_logistic():
     assert ur.auroc([2, 3], [1, 2]) == pytest.approx(0.875)
 
 
-def test_branch_set_hook():
-    with pytest.raises(NotImplementedError, match="#10"):
-        ur.load_branch_set("x.pt", "perturbed")
+def test_branch_set_rejects_unknown_kind():
+    with pytest.raises(ValueError, match="branch set"):
+        ur.load_branch_set("x.pt,y.pt", "perturbed")
 
 
 def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
@@ -198,3 +199,96 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f2", tmp_path / "cache", cfg, h, ledger)
     with pytest.raises(FileExistsError):                                       # the frozen config is never overwritten
         ur.freeze(tmp_path / "dev", ["cue/h8"], cfg)
+
+
+# ---------------------------------------------------------------- #10 trunk probe
+def _grid_origins(tr):
+    r = ur.grid_rows(tr, "s", "0" * 64, ("dev", "cal", "fresh"))
+    return np.column_stack([r["t"], r["n"]])
+
+
+def test_perturbed_scale_zero_reproduces_shared_bit_for_bit():
+    model = real_model()
+    tr = random_trace(T=300, N=4, falls=((200, 0), (250, 2)), timeouts=())
+    o = _grid_origins(tr)
+    a = ur.rollout(model, STATS, tr, o)
+    b = ur.rollout(ur.perturbed_set(model, 0.0, range(5)), STATS, tr, o)
+    assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
+    c = ur.rollout(ur.perturbed_set(model, 0.05, range(5)), STATS, tr, o)
+    assert not np.array_equal(a["fed"], c["fed"]) and (c["u_sum"][0] > 0).all()
+
+
+def test_perturbation_touches_only_trunk_weights_and_is_seeded():
+    model = real_model()
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    s1, s2 = ur.perturbed_set(model, 0.05, [3, 4, 5, 6, 7]), ur.perturbed_set(model, 0.05, [3, 4, 5, 6, 7])
+    s3 = ur.perturbed_set(model, 0.05, [9, 4, 5, 6, 7])
+    assert all(torch.equal(v, ref[k]) for k, v in model.state_dict().items())          # the checkpoint is untouched
+    trunk_w = {n for n in ref if n.startswith("state_base.") and "weight" in n}
+    assert trunk_w
+    for k, m in enumerate(s1.models):
+        sd = m.state_dict()
+        orig = lambda n: ref[n.replace("state_heads.0.", f"state_heads.{k}.").replace("auxiliary_heads.0.", f"auxiliary_heads.{k}.")]
+        assert {n for n in sd if not torch.equal(sd[n], orig(n))} == trunk_w          # only the state trunk's weights
+        assert all(torch.equal(sd[n], s2.models[k].state_dict()[n]) for n in sd)     # same seed, same weights
+    assert not torch.equal(s1.models[0].state_dict()[min(trunk_w)], s3.models[0].state_dict()[min(trunk_w)])
+    assert all(torch.equal(v, s3.models[1].state_dict()[n]) for n, v in s1.models[1].state_dict().items())
+
+
+def test_independent_identical_copies_give_zero_spread(tmp_path, monkeypatch):
+    import analyse_transition_fidelity as fidelity
+    single = real_model(heads=1)
+    monkeypatch.setattr(fidelity, "load_model", lambda path: (copy.deepcopy(single), identity_contract()))
+    paths = []
+    for i in range(5):
+        torch.save({"provenance": {"seed": i + 1, "ensemble_size": 1}}, tmp_path / f"m{i}.pt")
+        paths.append(str(tmp_path / f"m{i}.pt"))
+    model, _, desc = ur.load_branch_set(",".join(paths), "independent")
+    assert model.ensemble_size == 5 and desc == dict(kind="independent", members=[ur.sha256(x) for x in paths])
+    tr = random_trace(T=300, N=4, falls=((200, 0), (250, 2)), timeouts=())
+    d = ur.derive(ur.rollout(model, STATS, tr, _grid_origins(tr)), STATS, 0.02)
+    assert (d["stock"] == 0).all() and all((d["dis_mean"][c] == 0).all() for c in ur.COMPS)
+    assert all(np.abs(d["dis_paths"][c]).max() < 1e-4 for c in ur.COMPS)
+    tsha = ur.sha256(paths[0])                                    # any file works as a "trace" for the manifest scan
+    (tmp_path / "manifest.json").write_text(json.dumps({"sources": [{"sha256": tsha}]}))
+    chk = ur.check_branches(paths[0], ",".join(paths[1:3]), [("t", paths[0]), ("u", paths[4])], [str(tmp_path / "manifest.json")])
+    assert chk["reusable"] and chk["eligible_traces"] == ["u"] and chk["forward_cost_cpu_batch4096"]["ratio"] > 0
+
+
+def _saved(tmp_path, monkeypatch):
+    import analyse_transition_fidelity as fidelity
+    model = real_model()
+    monkeypatch.setattr(fidelity, "load_model", lambda path: (model, identity_contract()))
+    p = tmp_path / "t.npz"
+    np.savez(p, **e2e_trace())
+    wm = tmp_path / "wm.pt"
+    wm.write_bytes(b"x")
+    return str(wm), [("src", p)]
+
+
+def test_calibrate_scale_respects_the_cap(tmp_path, monkeypatch):
+    wm, traces = _saved(tmp_path, monkeypatch)
+    cap = 0.05                                       # random model: own error is large, so the cut falls at 0.1 / 1.0
+    rep = ur.calibrate_scale(wm, traces, tmp_path / "scale.json", tmp_path / "cache", grid=(0.001, 0.01, 0.1, 1.0), cap=cap)
+    tab = rep["table"]
+    assert [t["scale"] for t in tab] == [0.0, 0.001, 0.01, 0.1, 1.0] and tab[0]["drift"] == dict(tilt=0.0, ang_vel=0.0)
+    ok = [max(t["relative_drift"].values()) <= cap for t in tab]
+    first_bad = ok.index(False) if False in ok else len(ok)
+    assert not ok[-1] and 0 < rep["scale"] == tab[first_bad - 1]["scale"]               # largest scale before the first miss
+    assert ur.calibrate_scale(wm, traces, tmp_path / "s0.json", tmp_path / "cache", grid=(0.1,), cap=0.0)["scale"] == 0.0
+    with pytest.raises(FileExistsError):
+        ur.calibrate_scale(wm, traces, tmp_path / "scale.json", tmp_path / "cache")
+    # the scale reaches the freeze config only through the calibration file
+    kw = dict(actions="recorded", n_boot=20, target_fa=0.2)
+    ur.run_dev(wm, traces, tmp_path / "dev_sh", tmp_path / "cache", **kw)
+    ur.run_dev(wm, traces, tmp_path / "dev_man", tmp_path / "cache", branch=dict(kind="perturbed", scale=0.01), **kw)
+    with pytest.raises(ValueError, match="calibrate-scale"):
+        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json")
+    r = ur.run_dev(wm, traces, tmp_path / "dev_cal", tmp_path / "cache",
+                   branch=dict(kind="perturbed", scale_file=tmp_path / "scale.json"), **kw)
+    b = r["model"]["branch"]
+    assert b["scale"] == rep["scale"] and b["calibration"]["sha256"] == ur.sha256(tmp_path / "scale.json")
+    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json")
+    assert json.loads((tmp_path / "cfg.json").read_text())["model"]["branch"]["scale"] == rep["scale"]
+    text = ur.compare([tmp_path / "dev_sh", tmp_path / "dev_cal"])
+    assert "[1] perturbed" in text and "stock/h8" in text
