@@ -53,6 +53,13 @@ def e2e_trace(T=300, N=24, seed=0):
     return random_trace(T=T, N=N, falls=falls, timeouts=timeouts, seed=seed)
 
 
+def policy_trace(tmp_path, seed=0):
+    pl, stats, policy, builder, _, meta = _policy_setup(tmp_path)
+    tr = pl.consistent_policy_trace(e2e_trace(seed=seed), policy, builder, stats)
+    tr["metadata"] = np.array(json.dumps(dict(meta, verified_terminal_rows=int(tr["done"].sum()))))
+    return tr
+
+
 def test_tilt_rate_known_answer():
     g, w = np.array([0.0, 0.0, -9.81]), np.array([1.0, 0.0, 0.0])
     assert ur.tilt_deg(g) == pytest.approx(0.0)
@@ -153,9 +160,7 @@ def test_branch_set_rejects_unknown_kind():
 
 def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     import analyse_transition_fidelity as fidelity
-    pl, stats, policy, builder, _, meta = _policy_setup(tmp_path)
-    tr = pl.consistent_policy_trace(e2e_trace(), policy, builder, stats)
-    tr["metadata"] = np.array(json.dumps(dict(meta, verified_terminal_rows=int(tr["done"].sum()))))
+    tr = policy_trace(tmp_path)
     model = real_model()
     monkeypatch.setattr(fidelity, "load_model", lambda path: (model, identity_contract()))
     p = tmp_path / "t.npz"
@@ -184,10 +189,12 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
         json.loads((tmp_path / "dev" / "replay_dev.json").read_text())["table"]
 
     cfg = tmp_path / "frozen.json"
-    h = ur.freeze(tmp_path / "dev", ["stock+vote/h4", "cue/h8"], cfg, target_fa=0.2)
+    h = ur.freeze(tmp_path / "dev", ["stock+vote/h4", "cue/h8"], cfg, target_fa=0.2, fresh_sources=[f"src={tsha}"])
     assert h == ur.sha256(cfg)
     frozen = json.loads(cfg.read_text())
     assert set(frozen["thresholds"]) == {"stock+vote/h4", "cue/h8", "stock/h4", "stock/h8", "tilt_now"}
+    assert frozen["read_before_fresh"][tsha]["splits"] == ["cal", "dev"] and frozen["fa_tolerance"] == 0.02
+    assert frozen["planned_fresh_sources"]["src"]["kind"] == "fresh split of a dev trace"
     ledger = tmp_path / "ledger.json"
     with pytest.raises(ur.Refused, match="not the frozen config"):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f0", tmp_path / "cache", cfg, "0" * 64, ledger)
@@ -195,10 +202,96 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     res = ur.run_fresh(str(wm), [("src", p)], tmp_path / "f1", tmp_path / "cache", cfg, h, ledger)
     assert set(res["passed"]) == {"stock+vote/h4", "cue/h8"}
     assert len(res["hypotheses"]) == 4 and all("rejected_holm" in x for x in res["hypotheses"])
+    assert set(res["fa_check"]["cue/h8"]) == {"src"} and "FA LIMIT cue/h8 [src]" in (tmp_path / "f1" / "replay_fresh.txt").read_text()
     with pytest.raises(ur.Refused, match="already read"):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f2", tmp_path / "cache", cfg, h, ledger)
     with pytest.raises(FileExistsError):                                       # the frozen config is never overwritten
-        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg)
+        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg, fresh_sources=[f"src={tsha}"])
+    with pytest.raises(ValueError, match="planned fresh sources"):
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nofresh.json")
+
+
+def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_limit(tmp_path, monkeypatch):
+    import analyse_transition_fidelity as fidelity
+    tr = policy_trace(tmp_path)
+    model = real_model()
+    monkeypatch.setattr(fidelity, "load_model", lambda path: (model, identity_contract()))
+    p, wm, cache = tmp_path / "t.npz", tmp_path / "wm.pt", tmp_path / "cache"
+    np.savez(p, **tr)
+    wm.write_bytes(b"x")
+    copy_ = tmp_path / "copy.npz"                                # same episodes, other file (other metadata -> other sha256)
+    meta = json.loads(str(tr["metadata"]))
+    np.savez(copy_, **dict(tr, metadata=np.array(json.dumps(dict(meta, note="re-saved")))))
+    tsha, csha = ur.sha256(p), ur.sha256(copy_)
+    assert tsha != csha
+    ur.run_dev(str(wm), [("src", p)], tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)
+    fr = lambda cfg, h, traces, out, fresh=(), ledger="ledger.json": ur.run_fresh(
+        str(wm), traces, tmp_path / out, cache, cfg, h, tmp_path / ledger, fresh_traces=fresh)
+    # 1. a dev-read trace given whole as a fresh trace
+    c1 = tmp_path / "c1.json"
+    h1 = ur.freeze(tmp_path / "dev", ["cue/h8"], c1, target_fa=0.2, fresh_sources=[f"src={tsha}"])
+    with pytest.raises(ur.Refused, match="only its hashed fresh split"):
+        fr(c1, h1, [("src", p)], "o1", fresh=["src"])
+    # 2. an old trace planned as a new recording
+    c2 = tmp_path / "c2.json"
+    h2 = ur.freeze(tmp_path / "dev", ["cue/h8"], c2, target_fa=0.2, fresh_sources=["new=new:policy X, seed 7"])
+    with pytest.raises(ur.Refused, match="read by a dev run"):
+        fr(c2, h2, [("new", p)], "o2", fresh=["new"])
+    # 3. a "new" file that copies dev / calibration episodes
+    with pytest.raises(ur.Refused, match="same content"):
+        fr(c2, h2, [("new", copy_)], "o3", fresh=["new"])
+    # 4. a planned source left out, or an extra one given
+    c4 = tmp_path / "c4.json"
+    h4 = ur.freeze(tmp_path / "dev", ["cue/h8"], c4, target_fa=0.2, fresh_sources=[f"src={tsha}", "new=new:policy X, seed 7"])
+    with pytest.raises(ur.Refused, match=r"missing \['new'\]"):
+        fr(c4, h4, [("src", p)], "o4")
+    with pytest.raises(ur.Refused, match=r"extra \['other'\]"):
+        fr(c1, h1, [("src", p), ("other", copy_)], "o5", fresh=["other"])
+    assert not (tmp_path / "ledger.json").exists()                  # every refusal comes before the ledger entry
+    # 5. false-alarm limit: a candidate that alarms everywhere detects every fall and still fails
+    cfg = json.loads(c1.read_text())
+    cfg["thresholds"]["cue/h8"] = -1e30
+    c5 = tmp_path / "c5.json"
+    c5.write_text(json.dumps(cfg))
+    res = fr(c5, ur.sha256(c5), [("src", p)], "o6", ledger="ledger5.json")
+    v = res["fa_check"]["cue/h8"]["src"]
+    assert v["det"] == 1.0 and v["fa"] == 1.0 and not v["ok"] and res["passed"] == {"cue/h8": False}
+    matched = [x for x in res["hypotheses"] if "rethreshold" in x]
+    assert matched and all(x["fa_baseline"] < 1.0 for x in matched)      # compared at the baseline's realized FA
+
+
+def test_scores_use_scoring_time_information_only(tmp_path):
+    """Every row after the scoring row is NaN (states, next states, actions, commands): policy-mode scores stay
+    finite, and the policy sees the command of the scoring row at every step."""
+    pl, stats, policy, builder, tr, meta = _policy_setup(tmp_path)
+    o = c0.fall_windows(tr)[0] + np.array([10, 0])
+    assert len(np.unique(o[:, 1])) == len(o)                             # one window per env
+    clean = ur.rollout(real_model(), STATS, tr, o, "policy", policy, builder)
+    poisoned = {k: (v.astype(np.float32, copy=True) if k in ("state", "next_state", "action", "command",
+                                                             "previous_action") else v) for k, v in tr.items()}
+    for t, n in o:
+        for k in ("state", "next_state", "action", "command", "previous_action"):
+            poisoned[k][t + 1:, n] = np.nan
+    calls = []
+
+    def spy(state, last_a, command):
+        calls.append(command.clone())
+        return builder(state, last_a, command)
+
+    model = real_model()
+    ro = ur.rollout(model, STATS, poisoned, o, "policy", policy, spy)
+    for k in clean:
+        np.testing.assert_array_equal(ro[k], clean[k])                     # nothing after row t was used
+    held = torch.from_numpy(tr["command"][o[:, 0], o[:, 1]]).float().repeat(model.ensemble_size + 1, 1)
+    assert len(calls) == ur.H - 1 and all(torch.equal(c, held) for c in calls)
+    d = ur.derive(ro, STATS, 0.02)
+    rule = dict(tilt_deg=30.0, rate_deg_s=10.0)
+    add = ur.additions(d, rule)
+    X = ur.probe_features(d)
+    params = dict(rule=rule, scales={k: 1.0 for k in add},
+                  probe=ur.fit_logistic(np.vstack([X, X + 1]), np.r_[np.zeros(len(X)), np.ones(len(X))]))
+    sc = ur.all_scores(d, params)
+    assert {"probe", "tilt_now", "stock+cue/h8", "vote/h8"} <= set(sc) and all(np.isfinite(v).all() for v in sc.values())
 
 
 # ---------------------------------------------------------------- #10 trunk probe
@@ -260,7 +353,7 @@ def _saved(tmp_path, monkeypatch):
     model = real_model()
     monkeypatch.setattr(fidelity, "load_model", lambda path: (model, identity_contract()))
     p = tmp_path / "t.npz"
-    np.savez(p, **e2e_trace())
+    np.savez(p, **policy_trace(tmp_path))
     wm = tmp_path / "wm.pt"
     wm.write_bytes(b"x")
     return str(wm), [("src", p)]
@@ -279,16 +372,19 @@ def test_calibrate_scale_respects_the_cap(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         ur.calibrate_scale(wm, traces, tmp_path / "scale.json", tmp_path / "cache")
     # the scale reaches the freeze config only through the calibration file
-    kw = dict(actions="recorded", n_boot=20, target_fa=0.2)
+    kw = dict(actions="policy", n_boot=20, target_fa=0.2)
+    fresh = [f"src={ur.sha256(traces[0][1])}"]
     ur.run_dev(wm, traces, tmp_path / "dev_sh", tmp_path / "cache", **kw)
     ur.run_dev(wm, traces, tmp_path / "dev_man", tmp_path / "cache", branch=dict(kind="perturbed", scale=0.01), **kw)
     with pytest.raises(ValueError, match="calibrate-scale"):
-        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json")
+        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json", fresh_sources=fresh)
     r = ur.run_dev(wm, traces, tmp_path / "dev_cal", tmp_path / "cache",
                    branch=dict(kind="perturbed", scale_file=tmp_path / "scale.json"), **kw)
     b = r["model"]["branch"]
     assert b["scale"] == rep["scale"] and b["calibration"]["sha256"] == ur.sha256(tmp_path / "scale.json")
-    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json")
-    assert json.loads((tmp_path / "cfg.json").read_text())["model"]["branch"]["scale"] == rep["scale"]
+    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json", fresh_sources=fresh)
+    frozen = json.loads((tmp_path / "cfg.json").read_text())
+    assert frozen["model"]["branch"]["scale"] == rep["scale"]
+    assert frozen["read_before_fresh"][ur.sha256(traces[0][1])]["splits"] == ["cal", "dev"]   # dev run + calibration
     text = ur.compare([tmp_path / "dev_sh", tmp_path / "dev_cal"])
     assert "[1] perturbed" in text and "stock/h8" in text

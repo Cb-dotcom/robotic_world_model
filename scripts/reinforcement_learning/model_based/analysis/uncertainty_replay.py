@@ -12,8 +12,9 @@ Actions after the history (the action at row t is always the recorded one):
   recorded  the recorded actions of rows t+1 .. t+7. NOT available at rollout time: diagnostic only. Always used for
             the prediction-error readout (the true next states belong to the recorded actions).
   policy    the frozen policy of the trace (policy_loop: checkpoint from the trace metadata or --policy, sha256 and
-            reproduction checks) acts on each path's own imagined state, the recorded command of that row and its
-            own previous action. Available at rollout time. Used for every warning score when --actions policy.
+            reproduction checks) acts on each path's own imagined state, the recorded command of the scoring row t
+            HELD over the rollout (no later command is read) and its own previous action. Available at rollout time.
+            Used for every warning score when --actions policy.
   The warning scores use --actions (policy, or recorded flagged "diagnostic only"); the error readout uses recorded.
 Components: tilt (degrees, from the gravity vector) and angular velocity (rad/s, physical).
   dis_mean/<c>/h<h>   disagreement of the heads on the mean path (tilt: std over heads of the predicted tilt; ang_vel:
@@ -57,11 +58,24 @@ Warning protocol (rollout horizon 1 / 4 / 8 model steps is kept apart from the l
 Freeze and one-shot confirmation:
   freeze    writes a config JSON (candidate definitions with scale, rule, probe weights, horizon, thresholds from the
             calibration units at the target false-alarm rate, the pass rule against both baselines) and prints its sha256.
+            freeze also records every trace read before it (dev run and scale calibration: sha256, splits read,
+            per-episode content hashes of state / action / next_state), the planned fresh sources (--fresh-source
+            NAME=SHA256 for the fresh split of a dev trace or a known new file, NAME=new:NOTE for a recording still to
+            be made), the calibration unit maxima (for re-thresholding) and fa_tolerance (0.02 absolute). It refuses
+            recorded actions (they are future information).
   fresh     run --split fresh needs --config and --config-sha256 equal to the file's sha256; the model, branch set and
-            rollout settings must match the config. The ledger entry (fresh episode keys) is written BEFORE scoring;
-            a second fresh read of any of the same episodes is refused. All frozen candidates are scored in one read;
-            one-sided paired bootstrap p-values for candidate - baseline (both baselines, every source) get a Holm
-            correction over all those hypotheses; a candidate passes only if all its hypotheses are rejected.
+            rollout settings must match the config. The traces given must be exactly the planned fresh sources (none
+            missing, none extra). A trace read before (by sha256) is refused as --fresh-trace and as a new recording;
+            only its hashed fresh split, never rolled out, may be read. Any fresh episode whose content equals a dev /
+            cal episode is refused. The ledger entry (fresh episode keys) is written BEFORE scoring; a second fresh
+            read of any of the same episodes is refused. All frozen candidates are scored in one read.
+            False-alarm limit: at the frozen thresholds every candidate's realized false-alarm rate on fresh
+            surviving units must be <= target + fa_tolerance in every source, else it fails whatever its detection.
+            Matched comparison: when a baseline's realized false-alarm rate differs from the candidate's, the
+            candidate is re-thresholded on the calibration unit maxima to the baseline's realized rate and that
+            detection is compared. One-sided paired bootstrap p-values for candidate - baseline (both baselines, every
+            source) get a Holm correction over all those hypotheses; a candidate passes only if its false-alarm rate
+            is within the limit and all its hypotheses are rejected.
 Cache: rollouts are saved to <cache>/<key>.npz, key = sha256 of (model sha256, branch set, trace sha256, rows, horizon,
   actions, policy sha256, cache version); a rerun loads them.
 Branch sets (#10 trunk probe; --branch-set), all read with the same rows, histories, actions, rollout geometry (mean
@@ -93,6 +107,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -268,7 +283,7 @@ def rollout(model, stats, trace, origins, actions="recorded", policy=None, build
         xs = _norm(trace, o, -31, 1, "state", stats)
         xa = _norm(trace, o, -31, H, "action", stats)                     # rows t-31 .. t+H-1
         if actions == "policy":
-            cmd = torch.from_numpy(gather(trace["command"], o, 1, H)).float().repeat(P, 1, 1)
+            cmd = torch.from_numpy(trace["command"][o[:, 0], o[:, 1]]).float().repeat(P, 1)   # row t, held
         model.reset()
         x, a = xs.repeat(P, 1, 1), xa[:, :HISTORY].repeat(P, 1, 1)
         last_a = xa[:, HISTORY - 1].repeat(P, 1)
@@ -284,7 +299,7 @@ def rollout(model, stats, trace, origins, actions="recorded", policy=None, build
             if k + 1 < H:
                 flat = fed.reshape(P * W, 45)
                 if actions == "policy":
-                    a_phys = policy(builder(flat, last_a, cmd[:, k]))
+                    a_phys = policy(builder(flat, last_a, cmd))
                     last_a = (a_phys - stats["action_mean"]) / stats["action_std"]
                 else:
                     last_a = xa[:, HISTORY + k].repeat(P, 1)
@@ -512,13 +527,15 @@ def ci(x):
 
 
 def table(scores, rows, unit, thr, names, n_boot, seed):
-    """Per source: {name: metrics with intervals}, plus the bootstrap draws of det / auroc for the pass rule."""
-    res, draws = {}, {}
+    """Per source: {name: metrics with intervals}, the bootstrap draws of det / auroc / fa for the pass rule, and
+    {source: (row mask, units, bootstrap weights)}."""
+    res, draws, aux = {}, {}, {}
     for src in np.unique(rows["source"]):
         sel = rows["source"] == src
         sub = {k: v[sel] for k, v in rows.items() if isinstance(v, np.ndarray) and len(v) == len(sel)}
         U = units(dict(sub, stride=rows.get("stride", 5)), unit)
         W = cluster_weights(U, n_boot, seed)
+        aux[src] = (sel, U, W)
         res[src] = dict(fall_units=int(U["pos"].sum()), surviving_units=int((~U["pos"]).sum()),
                         surviving_episodes=int(len(np.unique(U["episode"][~U["pos"]]))))
         for name in names:
@@ -527,7 +544,7 @@ def table(scores, rows, unit, thr, names, n_boot, seed):
             draws[src, name] = boot_metrics(unit_max(s, U), U["pos"], thr[name], W)
             res[src][name] = dict(point, threshold=thr[name], **{f"{k}_ci": ci(draws[src, name][k])
                                                                for k in ("det", "auroc", "fa")})
-    return res, draws
+    return res, draws, aux
 
 
 # ---------------------------------------------------------------- loading
@@ -575,6 +592,8 @@ def policy_for(name, tr, stats, overrides, seed=0):
 def rollouts(model, stats, tr, name, origins, mode, pol, cache, base_key):
     key = dict(base_key, trace=tr["_sha"], rows=hashlib.sha256(np.ascontiguousarray(origins, np.int64).tobytes()).hexdigest(),
                actions=mode, policy=pol[2]["sha256"] if (mode == "policy" and pol) else None)
+    if mode == "policy":
+        key["command"] = "held at the scoring row"        # new key: policy rollouts before this fix are not reused
     fn = lambda: rollout(model, stats, tr, origins, mode, *(pol[:2] if mode == "policy" else (None, None)))
     ro, hit = cached_rollout(cache, key, fn)
     print(f"[t15] {name}: {len(origins)} rows, {mode} actions, cache {'hit' if hit else 'written'}", flush=True)
@@ -696,6 +715,28 @@ def dev_params(rows, d, rate_q, probe_l2):
     return params
 
 
+def episode_content(trace, n, s, e):
+    """sha256 of one episode's state, action and next_state rows: the same episode in another file has the same hash."""
+    h = hashlib.sha256()
+    for k in ("state", "action", "next_state"):
+        h.update(np.ascontiguousarray(trace[k][s:e + 1, n]).tobytes())
+    return h.hexdigest()
+
+
+def read_record(trace, name, splits, split_seed, all_fresh=False):
+    """What a run read from one trace: sha256, splits, content hashes of those episodes."""
+    eps = [(n, s, e) for n, k, s, e, _ in episodes(trace)
+           if ("fresh" if all_fresh else split_of(trace["_sha"], n, k, split_seed)) in splits]
+    return dict(name=name, sha256=trace["_sha"], splits=sorted(splits),
+                episode_content=sorted({episode_content(trace, n, s, e) for n, s, e in eps}))
+
+
+def cal_unit_max(scores, rows, names, unit):
+    cal = rows["split"] == "cal"
+    U = units(dict({k: v[cal] for k, v in rows.items() if isinstance(v, np.ndarray)}, stride=rows.get("stride", 5)), unit)
+    return {n: sorted(unit_max(scores[n][cal], U)[~U["pos"]].tolist()) for n in names}
+
+
 def thresholds(scores, rows, names, unit, target):
     cal = rows["split"] == "cal"
     sub = {k: v[cal] for k, v in rows.items() if isinstance(v, np.ndarray)}
@@ -733,7 +774,7 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
     dev = rows["split"] == "dev"
     dev_rows = {k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}
     dev_rows["stride"] = stride
-    tab, _ = table({k: v[dev] for k, v in scores.items()}, dev_rows, unit, thr, names, n_boot, seed)
+    tab, _, _ = table({k: v[dev] for k, v in scores.items()}, dev_rows, unit, thr, names, n_boot, seed)
     surv5 = {}
     heads = d["tilt"].shape[1] - 1
     for h in STEPS:
@@ -761,6 +802,7 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
                              "recorded: NOT available at rollout time, diagnostic only"),
                params=params, episodes=counts, calibration_surviving_units=n_cal, thresholds=thr, table=tab, rows_sha256=rows_sha,
                surviving_episodes_all_heads_unstable=surv5, probe_calibration=probe_cal, pairs=pairs,
+               read=[read_record(tr, n, ("dev", "cal"), split_seed) for n, tr in data.items()],
                code_sha256=sha256(__file__), wall_s=round(time.time() - t0, 1))
     np.savez(out / "dev_scores.npz", **{f"score/{k}": v for k, v in scores.items()},
              **{f"row/{k}": v for k, v in rows.items() if isinstance(v, np.ndarray)})
@@ -772,7 +814,37 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
 
 
 # ---------------------------------------------------------------- freeze and fresh
-def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det", margin=0.0, alpha=0.05):
+def merge_read(records):
+    """{trace sha256: {names, splits, episode_content}} over every run that read a trace before the fresh read."""
+    out = {}
+    for r in records:
+        e = out.setdefault(r["sha256"], dict(names=[], splits=[], episode_content=[]))
+        e["names"] = sorted({*e["names"], r["name"]})
+        e["splits"] = sorted({*e["splits"], *r["splits"]})
+        e["episode_content"] = sorted({*e["episode_content"], *r["episode_content"]})
+    return out
+
+
+def plan_fresh(sources, read):
+    """--fresh-source NAME=SHA256 | NAME=new:NOTE -> {name: kind, sha256, note}."""
+    plan = {}
+    for item in sources:
+        name, _, val = item.partition("=")
+        if not name or not val or name in plan:
+            raise ValueError(f"bad or repeated --fresh-source {item!r}: NAME=SHA256 or NAME=new:NOTE")
+        if val.startswith("new:"):
+            plan[name] = dict(kind="new recording", sha256=None, note=val[4:])
+        elif re.fullmatch(r"[0-9a-f]{64}", val):
+            plan[name] = dict(kind="fresh split of a dev trace" if val in read else "new recording", sha256=val, note="")
+        else:
+            raise ValueError(f"--fresh-source {item!r}: not a sha256 and not new:NOTE")
+    if not plan:
+        raise ValueError("freeze needs the planned fresh sources (--fresh-source)")
+    return plan
+
+
+def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det", margin=0.0, alpha=0.05,
+           fresh_sources=(), fa_tolerance=0.02):
     dev_dir = Path(dev_dir)
     rep = json.loads((dev_dir / "replay_dev.json").read_text())
     with np.load(dev_dir / "dev_scores.npz", allow_pickle=False) as z:
@@ -787,17 +859,31 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
     b = rep["model"]["branch"]
     if b["kind"] == "perturbed" and not b.get("calibration"):
         raise ValueError("perturbed branch set without calibrate-scale (--scale-file): the scale is not frozen by rule")
+    if rep["settings"]["actions"] != "policy":
+        raise ValueError("recorded actions are future information: freeze needs a dev run with --actions policy")
+    records = list(rep["read"])
+    if b.get("calibration"):
+        cal_file = Path(b["calibration"]["file"])
+        if sha256(cal_file) != b["calibration"]["sha256"]:
+            raise ValueError(f"{cal_file} changed after the dev run")
+        records += json.loads(cal_file.read_text())["read"]
+    read = merge_read(records)
+    plan = plan_fresh(fresh_sources, read)
     names = sorted(set(candidates) | {b for c in candidates for b in baselines_of(c)})
     thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
     cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
                model=rep["model"], settings=rep["settings"], params=rep["params"], unit=unit, target_fa=target_fa,
-               calibration_surviving_units=n_cal,
+               calibration_surviving_units=n_cal, fa_tolerance=fa_tolerance, read_before_fresh=read,
+               planned_fresh_sources=plan, calibration_unit_max=cal_unit_max(scores, rows, names, unit),
                candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.removeprefix("stock+")),
                                    scale=rep["params"]["scales"].get(c.removeprefix("stock+"))) for c in candidates},
                thresholds=thr,
                pass_rule=dict(metric=metric, margin=margin, alpha=alpha, correction="Holm over candidates x baselines x sources",
-                              test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot)",
-                              passes="every hypothesis of the candidate rejected (both baselines, every source)"),
+                              test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot); "
+                                   "det at matched realized FA (candidate re-thresholded on calibration to the baseline's)",
+                              fa_limit=f"realized FA on fresh surviving units <= target_fa + fa_tolerance = {target_fa + fa_tolerance}",
+                              passes="FA within the limit in every source and every hypothesis of the candidate rejected "
+                                     "(both baselines, every source)"),
                n_boot=rep["n_boot"], seed=rep["seed"], code_sha256=sha256(__file__))
     out = Path(out)
     with out.open("x") as f:
@@ -808,7 +894,56 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
 
 
 class Refused(RuntimeError):
-    """A fresh read is refused (hash mismatch, settings mismatch or a repeated read)."""
+    """A fresh read is refused (hash mismatch, settings mismatch, an old or unplanned source, or a repeated read)."""
+
+
+def check_fresh_sources(cfg, data, fresh_traces):
+    """Exactly the planned sources; no trace read before except its hashed fresh split; no copied episode."""
+    plan, read = cfg["planned_fresh_sources"], cfg["read_before_fresh"]
+    missing, extra = sorted(set(plan) - set(data)), sorted(set(data) - set(plan))
+    if missing or extra:
+        raise Refused(f"fresh sources differ from the plan: missing {missing}, extra {extra}")
+    seen = {h for r in read.values() for h in r["episode_content"]}
+    for name, tr in data.items():
+        p, whole = plan[name], name in fresh_traces
+        if p["sha256"] and tr["_sha"] != p["sha256"]:
+            raise Refused(f"{name}: sha256 {tr['_sha'][:12]} != planned {p['sha256'][:12]}")
+        if tr["_sha"] in read and (whole or p["kind"] != "fresh split of a dev trace"):
+            raise Refused(f"{name}: this trace was read by a dev run or calibration ({read[tr['_sha']]['splits']}); "
+                          "only its hashed fresh split may be read")
+        if p["kind"] == "new recording" and not whole:
+            raise Refused(f"{name}: a new recording is read whole: pass --fresh-trace {name}")
+        dup = set(read_record(tr, name, ("fresh",), cfg["settings"]["split_seed"], whole)["episode_content"]) & seen
+        if dup:
+            raise Refused(f"{name}: {len(dup)} fresh episodes have the same content as dev / calibration episodes")
+
+
+def judge(cfg, scores, tab, draws, aux):
+    """Hypotheses candidate - baseline at matched realized false-alarm rate, and the false-alarm limit."""
+    rule, limit = cfg["pass_rule"], cfg["target_fa"] + cfg["fa_tolerance"]
+    hyp, fa_check = [], {}
+    for c in cfg["candidates"]:
+        fa_check[c] = {src: dict(fa=tab[src][c]["fa"], det=tab[src][c]["det"], limit=limit,
+                                 ok=bool(tab[src][c]["fa"] <= limit + 1e-12)) for src in tab}
+        for b in cfg["candidates"][c]["baselines"]:
+            for src in tab:
+                sel, U, W = aux[src]
+                fa_c, fa_b = tab[src][c]["fa"], tab[src][b]["fa"]
+                x = dict(candidate=c, baseline=b, source=src, fa_candidate=fa_c, fa_baseline=fa_b,
+                         baseline_fa_ok=bool(fa_b <= limit + 1e-12))
+                if rule["metric"] == "det" and abs(fa_c - fa_b) > 1e-12:
+                    thr = threshold_at_fa(cfg["calibration_unit_max"][c], fa_b)
+                    m = unit_max(scores[c][sel], U)
+                    bm = boot_metrics(m, U["pos"], thr, W)
+                    x.update(rethreshold=thr, det_candidate_matched=float(np.mean(m[U["pos"]] > thr)),
+                             fa_candidate_matched=float(np.mean(m[~U["pos"]] > thr)))
+                    cand, point_c = bm["det"], x["det_candidate_matched"]
+                else:
+                    cand, point_c = draws[src, c][rule["metric"]], tab[src][c][rule["metric"]]
+                diff = cand - draws[src, b][rule["metric"]]
+                p = (1 + np.sum(~(diff > rule["margin"]))) / (1 + len(diff))
+                hyp.append(dict(x, diff=float(point_c - tab[src][b][rule["metric"]]), diff_ci=ci(diff), p=float(p)))
+    return hyp, fa_check
 
 
 def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None, fresh_traces=(), branch="shared"):
@@ -827,6 +962,7 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     if _safe(branch_desc) != fb:
         raise Refused("the rebuilt branch set differs from the frozen one")
     st = cfg["settings"]
+    check_fresh_sources(cfg, data, fresh_traces)
     keys = sorted({str(k) for name, tr in data.items()
                    for k in grid_rows(tr, name, tr["_sha"], ("fresh",), st["stride"], st["split_seed"],
                                       name in fresh_traces)["episode_key"]})
@@ -846,22 +982,17 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     rows["stride"] = st["stride"]
     scores = all_scores(d, cfg["params"])
     names = sorted(cfg["thresholds"])
-    tab, draws = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
-    rule, hyp = cfg["pass_rule"], []
-    for c in cfg["candidates"]:
-        for b in cfg["candidates"][c]["baselines"]:
-            for src in tab:
-                diff = draws[src, c][rule["metric"]] - draws[src, b][rule["metric"]]
-                point = tab[src][c][rule["metric"]] - tab[src][b][rule["metric"]]
-                p = (1 + np.sum(~(diff > rule["margin"]))) / (1 + len(diff))
-                hyp.append(dict(candidate=c, baseline=b, source=src, diff=float(point), diff_ci=ci(diff), p=float(p)))
+    tab, draws, aux = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
+    hyp, fa_check = judge(cfg, scores, tab, draws, aux)
+    rule = cfg["pass_rule"]
     rej = holm([x["p"] for x in hyp], rule["alpha"])
     for x, r in zip(hyp, rej):
         x["rejected_holm"] = bool(r)
-    verdict = {c: all(x["rejected_holm"] and x["diff"] > rule["margin"] for x in hyp if x["candidate"] == c)
+    verdict = {c: all(fa_check[c][s]["ok"] for s in fa_check[c]) and
+               all(x["rejected_holm"] and x["diff"] > rule["margin"] for x in hyp if x["candidate"] == c)
                for c in cfg["candidates"]}
     rep = dict(kind="t15 fresh", config=str(config), config_sha256=config_sha, traces={n: dict(sha256=tr["_sha"]) for n, tr in data.items()},
-               fresh_episodes=len(keys), table=tab, hypotheses=hyp, passed=verdict, settings=st, unit=cfg["unit"],
+               fresh_episodes=len(keys), table=tab, hypotheses=hyp, fa_check=fa_check, passed=verdict, settings=st, unit=cfg["unit"],
                target_fa=cfg["target_fa"], thresholds=cfg["thresholds"], code_sha256=sha256(__file__))
     (out / "replay_fresh.json").write_text(json.dumps(_safe(rep), indent=1))
     text = report_text(rep)
@@ -932,6 +1063,7 @@ def calibrate_scale(wm, traces, out, cache, grid=SCALE_GRID, cap=DRIFT_CAP, seed
                "recorded actions, healthy dev rows (surviving dev episodes)", base_error_healthy=base_err,
                rows=dict(healthy=int(healthy.sum()), fall_zone=int((~healthy).sum())),
                traces={n: data[n]["_sha"] for n in rows}, stride=stride, split_seed=split_seed, table=table_,
+               read=[read_record(data[n], n, ("dev",), split_seed) for n in rows],
                note="sensitivity only; a larger spread is never a pass by itself", code_sha256=sha256(__file__))
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("x") as f:
@@ -1110,7 +1242,15 @@ def report_text(rep):
         L.append(f"probe calibration (cal rows): Brier {_f(pc['brier'])}, prevalence {_f(pc['prevalence'])}, bins " +
                  ", ".join(f"{_f(b['pred'], 2)}->{_f(b['obs'], 2)} (n {b['n']})" for b in pc["bins"]))
     if "hypotheses" in rep:
+        for c, per in rep["fa_check"].items():
+            for src, v in per.items():
+                L.append(f"FA LIMIT {c} [{src}]: realized FA {_f(v['fa'])} (limit {_f(v['limit'])}) "
+                         f"{'ok' if v['ok'] else 'OVER -> FAIL'}; detection {_f(v['det'])}")
         for x in rep["hypotheses"]:
+            m = (f" matched: candidate re-thresholded to FA {_f(x['fa_baseline'])} -> det {_f(x['det_candidate_matched'])}"
+                 f" (FA {_f(x['fa_candidate_matched'])})") if "rethreshold" in x else ""
+            L.append(f"  FA candidate / baseline {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}"
+                     f"{'' if x['baseline_fa_ok'] else ' (baseline over the limit)'}{m}")
             L.append(f"HYP {x['candidate']} - {x['baseline']} [{x['source']}]: {_f(x['diff'])} "
                      f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm {'REJECT' if x['rejected_holm'] else 'keep'}")
         L += [f"PASS {c}: {v}" for c, v in rep["passed"].items()]
@@ -1151,6 +1291,10 @@ def main(argv=None):
     f.add_argument("--metric", choices=("det", "auroc"), default="det")
     f.add_argument("--margin", type=float, default=0.0)
     f.add_argument("--alpha", type=float, default=0.05)
+    f.add_argument("--fresh-source", action="append", default=[], metavar="NAME=SHA256|NAME=new:NOTE",
+                   help="every planned fresh source (required): the fresh split of a dev trace by its sha256, or a new "
+                        "recording ('new:policy X, seed Y')")
+    f.add_argument("--fa-tolerance", type=float, default=0.02)
     c = sub.add_parser("calibrate-scale")
     c.add_argument("--wm", required=True, help="the shared checkpoint[:fit manifest]")
     c.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
@@ -1182,7 +1326,7 @@ def main(argv=None):
         compare(a.dev, a.out)
         return 0
     if a.cmd == "freeze":
-        freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha)
+        freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha, a.fresh_source, a.fa_tolerance)
         return 0
     traces = [tuple(s.split("=", 1)) for s in a.trace]
     pols = dict(s.split("=", 1) for s in a.policy)
