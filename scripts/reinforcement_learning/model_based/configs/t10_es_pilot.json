@@ -1,0 +1,20 @@
+{
+ "about": "T10 (#10) ES-vs-PPO pilot on ANYmal. Frozen before any run; es_pilot.py prints this file's sha256 in every output. Values marked in the report as 'decision' wait for the coordinator.",
+ "start_run": "logs/offline/anymal_d_flat/2026-10-21_13-59-55_1701",
+ "start_checkpoint": "policy_2499.pt",
+ "start_sha256_prefix": "ab186ece1d73f20a",
+ "seed": 1,
+ "num_envs": 4096,
+ "num_steps_per_env": 100,
+ "budget_env_steps": 204800000,
+ "save_interval": 50,
+ "heldout_fraction": 0.2,
+ "ppo": {"train_critic": true, "train_std": false},
+ "es": {"pairs": 64, "sigma": 0.02, "lr": 0.002, "fitness": "sum of imagined rewards per env over the generation, mean over the member's envs", "ranks": "centered"},
+ "selection": {"rule": "max_imagined_return", "tie": "earliest", "num_envs": 1024, "steps": 512, "seed": 2027,
+               "among": "the saved checkpoints of one arm; imagination scores only, held-out start windows"},
+ "physics": {"eval_seeds": [42, 43], "commands_s": [10, 30], "num_envs": 32, "num_steps": 10000, "std": 0.5},
+ "diagnostic": {"scales": [1, 3, 10], "per_scale": 4, "seed": 7, "physics_seed": 44, "record_envs": 32,
+                "record_steps": 5000, "record_cmd_s": 10, "stop_prob": 0.5, "tilt_deg": 30.0,
+                "low_disagreement": "below the median of all non-fall rollouts (all actors pooled)"}
+}

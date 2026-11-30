@@ -87,8 +87,8 @@ def config_differences(cfg, resolved):
     return refused, newer
 
 
-def build_experiment(run_dir, num_envs, wm_override=None):
-    """ModelBasedExperiment on the CPU from run_dir/run_args.json; returns (experiment, record, notes)."""
+def build_experiment(run_dir, num_envs, wm_override=None, device="cpu"):
+    """ModelBasedExperiment on `device` (default CPU) from run_dir/run_args.json; returns (experiment, record, notes)."""
     import train as T
     import termination_rule
     from envs import BaseEnv
@@ -107,7 +107,7 @@ def build_experiment(run_dir, num_envs, wm_override=None):
     wm_sha = sha256(wm)
     if isinstance(recorded, dict) and recorded.get("sha256") and recorded["sha256"] != wm_sha:
         raise RuntimeError(f"{run_dir}: world model sha256 {wm_sha[:12]} != recorded {recorded['sha256'][:12]}")
-    cfg.experiment_config.device = "cpu"
+    cfg.experiment_config.device = device
     cfg.environment_config.num_envs = int(num_envs)
     cfg.model_architecture_config.resume_path = str(wm)
     # p15_train patches, as recorded
