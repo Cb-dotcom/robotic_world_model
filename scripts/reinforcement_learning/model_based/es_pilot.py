@@ -58,7 +58,7 @@ for _p in (str(MB), str(MB / "analysis")):
 CONFIG = MB / "configs" / "t10_es_pilot.json"
 SCORE_KEYS = {"checkpoint", "sha256", "iteration", "env_steps", "imagined_return", "reward_per_step", "disagreement",
               "imagined_terminations_per_1000s", "envs", "steps", "seed", "final_layer_l2",
-              "other_actor_params_identical", "critic_changed"}
+              "other_actor_params_identical", "critic_changed", "per_env_return"}
 
 
 def sha256(path):
@@ -129,9 +129,10 @@ def freeze_all_but_final(actor_critic, train_critic=True, train_std=False):
     return names
 
 
-def select_checkpoint(rows, rule):
+def select_checkpoint(rows, rule, start=None):
     """The frozen rule. Reads imagination scores only (any other key is refused)."""
-    if (rule.get("rule"), rule.get("tie")) != ("max_imagined_return", "earliest"):
+    if (rule.get("rule"), rule.get("tie")) not in {("max_imagined_return", "earliest"),
+                                                   ("max_imagined_return_above_start", "earliest")}:
         raise ValueError(f"unknown selection rule {rule}")
     for r in rows:
         extra = set(r) - SCORE_KEYS
@@ -139,6 +140,15 @@ def select_checkpoint(rows, rule):
             raise ValueError(f"selection reads imagination scores only; unexpected keys {sorted(extra)}")
         if not r["other_actor_params_identical"]:
             raise ValueError(f"{r['checkpoint']}: a parameter other than the final layer changed")
+    if rule["rule"] == "max_imagined_return_above_start":
+        # the start walker stays chosen unless a checkpoint beats it by margin_se paired standard errors (same starts)
+        s0 = np.asarray(start["per_env_return"])
+        def beats(r):
+            d = np.asarray(r["per_env_return"]) - s0
+            return d.mean() > rule["margin_se"] * d.std(ddof=1) / np.sqrt(len(d))
+        rows = [r for r in rows if beats(r)]
+        if not rows:
+            return start
     best = max(r["imagined_return"] for r in rows)
     return min((r for r in rows if r["imagined_return"] == best), key=lambda r: r["iteration"])
 
@@ -211,7 +221,7 @@ def imagine_score(exp, steps, seed):
         dis += float(u.mean())
         term += int((dones.bool() & ~extras["time_outs"].bool()).sum())
     seconds = env.num_envs * steps * env._step_dt
-    return dict(imagined_return=float(ret.mean()), reward_per_step=float(ret.mean()) / steps, disagreement=dis / steps,
+    return dict(imagined_return=float(ret.mean()), per_env_return=ret.cpu().tolist(), reward_per_step=float(ret.mean()) / steps, disagreement=dis / steps,
                 imagined_terminations_per_1000s=1000.0 * term / seconds, envs=env.num_envs, steps=steps, seed=seed)
 
 
@@ -339,7 +349,7 @@ def cmd_select(a):
             r = rows[arm][-1]
             print(f"[select] {arm} it {it}: imagined return {r['imagined_return']:.4f}, disagreement "
                   f"{r['disagreement']:.4f}, final-layer L2 change {r['final_layer_l2']:.4f}", flush=True)
-        chosen[arm] = select_checkpoint(rows[arm], sel)
+        chosen[arm] = select_checkpoint(rows[arm], sel, rows["start"])
         (out / f"selected_{arm}.txt").write_text(chosen[arm]["checkpoint"] + "\n")
     (out / "selected_start.txt").write_text(str(start) + "\n")
     (out / "selection.json").write_text(json.dumps(dict(config_sha256=conf_sha, rule=sel, info=info, rows=rows,

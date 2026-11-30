@@ -130,8 +130,7 @@ def test_select_writes_physics_inputs_from_imagination(trained):
     for arm in ("ppo", "es"):
         rows = sel["rows"][arm]
         assert [r["env_steps"] for r in rows] == [192, 384, 576]
-        best = max(r["imagined_return"] for r in rows)
-        assert sel["chosen"][arm]["imagined_return"] == best
+        assert sel["chosen"][arm] == es.select_checkpoint(rows, sel["rule"], sel["rows"]["start"])   # the frozen rule
         assert (trained["out"] / f"selected_{arm}.txt").read_text().strip() == sel["chosen"][arm]["checkpoint"]
     assert (trained["out"] / "selected_start.txt").read_text().strip().endswith("policy_2499.pt")
     assert sel["rows"]["start"]["final_layer_l2"] == 0.0
@@ -176,3 +175,16 @@ def test_perturb_and_diagnose_on_fake_traces(trained, tmp_path):
         f = row["rollouts"]["fall"]
         assert f["low_and_no_imagined_fall"] <= min(f["low_disagreement"], f["rollouts"] - f["imagined_fall"])
         assert set(f["err_recorded_actions"]) == {"1", "8", "25"}
+
+
+def test_start_walker_wins_unless_beaten_by_the_margin():
+    rule = dict(rule="max_imagined_return_above_start", margin_se=2.0, tie="earliest")
+    rng = np.random.default_rng(0)
+    s0 = rng.normal(8.17, 0.5, 1024)
+    base = dict(other_actor_params_identical=True, checkpoint="x")
+    start = dict(base, iteration=-1, imagined_return=float(s0.mean()), per_env_return=s0.tolist())
+    noise = [dict(base, iteration=i, imagined_return=float((s0 + d).mean()), per_env_return=(s0 + d).tolist())
+             for i, d in ((0, rng.normal(0.0, 0.05, 1024)), (50, rng.normal(-0.04, 0.05, 1024)))]
+    assert es.select_checkpoint(noise, rule, start) is start        # no checkpoint clears 2 paired SE: keep the start
+    better = dict(base, iteration=99, imagined_return=float((s0 + 0.05).mean()), per_env_return=(s0 + 0.05 + rng.normal(0, 0.05, 1024)).tolist())
+    assert es.select_checkpoint(noise + [better], rule, start)["iteration"] == 99
