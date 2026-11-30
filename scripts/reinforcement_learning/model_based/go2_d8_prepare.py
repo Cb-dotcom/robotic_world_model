@@ -149,8 +149,12 @@ def verify_split(folder, held_out):
     for label, trace, eps in held_out:
         k = excluded_keys(trace, eps)
         shared = k & out_keys
-        res["groups"][label] = dict(episodes=len(eps), rows_checked=len(k), found_in_outputs=len(shared - {DEFAULT_RESET_KEY}),
-                                    default_reset_row_shared=int(DEFAULT_RESET_KEY in shared))
+        # exempt the default row only when the group holds it as reset rows, never as a recorded transition
+        recorded_default = any(DEFAULT_RESET_KEY in _keys(prep.rows_of(trace, n, s, e)) for n, s, e in eps)
+        exempt = {DEFAULT_RESET_KEY} if not recorded_default else set()
+        res["groups"][label] = dict(episodes=len(eps), rows_checked=len(k), found_in_outputs=len(shared - exempt),
+                                    default_reset_row_shared=int(DEFAULT_RESET_KEY in shared),
+                                    default_row_recorded=int(recorded_default))
     res["ok"] = all(g["found_in_outputs"] == 0 for g in res["groups"].values())
     return res
 

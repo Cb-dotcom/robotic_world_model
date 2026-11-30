@@ -145,3 +145,19 @@ def test_the_default_reset_row_is_not_a_leak(tmp_path):
     np.savetxt(out / "segments" / "leak.csv", prep.rows_of(tp, 1, 0, 0), delimiter=",", fmt="%.9g")
     chk = d8.verify_split(out, [("probe", tp, eps)])
     assert not chk["ok"] and chk["groups"]["probe"]["found_in_outputs"] == 1
+
+
+def test_a_recorded_transition_equal_to_the_default_row_is_still_a_leak(tmp_path):
+    # review 1 Dec: the exemption must not hide a held-out recorded row that equals the default reset row
+    r0, sh, batch, probe = setup(tmp_path)
+    d8.prepare_d8(tmp_path / "d6b", batch, tmp_path / "d8", probe, "d6b", frac=0.2)
+    out, tp = tmp_path / "d8", d8.load(probe)
+    eps = d8.all_episodes(tp)
+    n, s, _ = eps[0]
+    tp["next_state"][s + 1, n] = d8._DEFAULT_RESET[:prep.STATE]     # a standing-still recorded transition
+    tp["action"][s + 1, n] = 0.0
+    np.savetxt(out / "segments" / "default.csv", np.pad(d8._DEFAULT_RESET[None], ((0, 0), (0, 9))), delimiter=",", fmt="%.9g")
+    chk = d8.verify_split(out, [("probe", tp, eps)])
+    g = chk["groups"]["probe"]
+    assert g["default_row_recorded"] == 1 and g["default_reset_row_shared"] == 1
+    assert not chk["ok"] and g["found_in_outputs"] >= 1
