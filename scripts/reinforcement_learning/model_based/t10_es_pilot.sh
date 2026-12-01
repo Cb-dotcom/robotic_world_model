@@ -107,7 +107,12 @@ case $PHASE in
       wait_gpu "record $NAME"; status "recording $NAME (32 x 5000, seed 44, commands 10 s)"
       CUDA_VISIBLE_DEVICES=0 $PY $RECORDER --task $TASK --checkpoint "$CK" --num_envs 32 --num_steps 5000 \
         --seed 44 --cmd_resample_s 10 --headless --out "$OUT/traces/$NAME.npz" > "$OUT/traces/$NAME.log" 2>&1
-      [ -s "$OUT/traces/$NAME.npz" ] || fail "recording $NAME wrote no trace (traces/$NAME.log)"
+      if [ ! -s "$OUT/traces/$NAME.npz" ]; then
+        # non-finite physics data from a strongly perturbed actor is a result (not viable); anything else fails
+        grep -q "Invalid transition field" "$OUT/traces/$NAME.log" || fail "recording $NAME wrote no trace (traces/$NAME.log)"
+        grep "Invalid transition field" "$OUT/traces/$NAME.log" | tail -1 > "$OUT/traces/$NAME.skipped"
+        status "recording $NAME NOT VIABLE: $(cat "$OUT/traces/$NAME.skipped")"
+      fi
     done < <(grep "\.pt$" "$OUT/perturb.log")
     CUDA_VISIBLE_DEVICES="" $PY $PILOT diagnose --out "$OUT" --traces "$OUT/traces" --device cpu \
       > "$OUT/diagnose.log" 2>&1

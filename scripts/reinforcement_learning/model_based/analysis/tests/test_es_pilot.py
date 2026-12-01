@@ -175,6 +175,14 @@ def test_perturb_and_diagnose_on_fake_traces(trained, tmp_path):
         f = row["rollouts"]["fall"]
         assert f["low_and_no_imagined_fall"] <= min(f["low_disagreement"], f["rollouts"] - f["imagined_fall"])
         assert set(f["err_recorded_actions"]) == {"1", "8", "25"}
+    # an actor whose physics recording failed on non-finite data is reported as not viable, not a crash
+    (traces / "p10x_0.npz").unlink()
+    (traces / "p10x_0.skipped").write_text("ValueError: Invalid transition field reward\n")
+    es.main(["diagnose", "--traces", str(traces), *trained["common"]])
+    rep = json.loads((trained["out"] / "diagnostic.json").read_text())
+    assert "not_viable" in rep["actors"]["p10x_0"]["physics"] and "rollouts" not in rep["actors"]["p10x_0"]
+    assert rep["totals"]["fall_rollouts"] == 2 * 2 * 5
+    assert "NOT VIABLE" in (trained["out"] / "diagnostic.txt").read_text()
 
 
 def test_start_walker_wins_unless_beaten_by_the_margin():

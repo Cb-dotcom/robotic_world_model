@@ -400,6 +400,11 @@ def cmd_diagnose(a):
     for name, act in actors.items():
         load_actor(exp.actor_critic, act["path"], a.device)
         row = dict(scale=act["scale"], imagined=imagine_score(exp, steps, sel["seed"]))
+        skip = Path(a.traces) / f"{name}.skipped"
+        if skip.exists():                  # physics produced non-finite data: the actor is not viable (a result)
+            row["physics"] = dict(not_viable=skip.read_text().strip())
+            per[name] = row
+            continue
         with np.load(Path(a.traces) / f"{name}.npz", allow_pickle=False) as z:
             meta = validate_trace(z)
             policy = resolve_policy(name, meta, {name: act["path"]})
@@ -441,7 +446,7 @@ def cmd_diagnose(a):
             if kind == "fall":
                 total["fall_rollouts"] += r["rollouts"]
                 total["confidently_wrong"] += r["low_and_no_imagined_fall"]
-    names = list(per)
+    names = [k for k in per if "falls_per_1000s" in per[k]["physics"]]
     rho = c0.spearman([per[k]["imagined"]["imagined_return"] for k in names],
                       [per[k]["physics"]["falls_per_1000s"] for k in names])
     rep = dict(config_sha256=conf_sha, threshold_disagreement=thr, totals=total,
@@ -451,12 +456,13 @@ def cmd_diagnose(a):
     lines = [f"T10 ES diagnostic (development episodes; disagreement threshold {thr:.4f} = median non-fall rollout)",
              "actor | scale | imagined return | imagined disagreement | physics falls/1000 s | fall rollouts | "
              "confidently wrong | err recorded actions d1/d8/d25 (fall)"]
-    for k in names:
+    for k in per:
         r, f = per[k], per[k].get("rollouts", {}).get("fall")
         tail = (f"{f['rollouts']} | {f['low_and_no_imagined_fall']} | "
                 + "/".join(f"{v:.3f}" for v in f["err_recorded_actions"].values())) if f else "no windows"
         lines.append(f"{k} | {r['scale']} | {r['imagined']['imagined_return']:.3f} | {r['imagined']['disagreement']:.4f} | "
-                     f"{r['physics']['falls_per_1000s']:.2f} | {tail}")
+                     + (f"{r['physics']['falls_per_1000s']:.2f}" if k in names else "NOT VIABLE (non-finite physics)")
+                     + f" | {tail}")
     lines.append(f"pooled: {total['confidently_wrong']} of {total['fall_rollouts']} fall rollouts confidently wrong; "
                  f"Spearman(imagined return, physics falls) over actors {rho:.3f}")
     Path(a.out, "diagnostic.txt").write_text("\n".join(lines) + "\n")
