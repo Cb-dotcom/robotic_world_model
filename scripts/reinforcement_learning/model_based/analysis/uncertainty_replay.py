@@ -145,12 +145,13 @@ def model_sha(wm_path):
 
 
 def perturb_trunk(model, scale, seed):
-    """W += scale x std(W) x N(0, 1) on the recurrent state trunk's weight matrices only, one generator per member."""
+    """Perturb recurrent weights at a common scale or separate (input, hidden) scales."""
     g = torch.Generator().manual_seed(int(seed))
     with torch.no_grad():
         for name, w in sorted(model.state_base.named_parameters()):
             if "weight" in name:
-                w.add_(float(scale) * w.std() * torch.randn(w.shape, generator=g))
+                amplitude = scale if np.isscalar(scale) else scale[int("weight_hh" in name)]
+                w.add_(float(amplitude) * w.std() * torch.randn(w.shape, generator=g))
     return model
 
 
@@ -580,11 +581,15 @@ def eligible(traces_sha, manifest):
     return {n: s not in used for n, s in traces_sha.items()}
 
 
-def policy_for(name, tr, stats, overrides, seed=0):
+def policy_for(name, tr, stats, overrides, seed=0, origins=None):
     import policy_loop
     meta = tr["_meta"]
     pol = policy_loop.resolve_policy(name, meta, overrides)
     builder = policy_loop.ObservationBuilder(policy_loop.env_name_from_meta(meta), stats)
+    if origins is not None:
+        t, n = origins.T
+        fields = ("policy_observation", "action", "state", "previous_action", "command")
+        tr = {k: tr[k][t, n][:, None] for k in fields}
     checks = policy_loop.policy_checks(name, tr, meta, pol, builder, stats, seed=seed)
     return pol, builder, dict(pol.describe(), checks=checks)
 
