@@ -79,3 +79,85 @@ def test_n_sources_pool_in_order_with_probes_and_fresh_normalizer(tmp_path):
         mp.prepare_multistage([srcs[0], ("n1", "x", recs[1])], tmp_path / "f")
     with pytest.raises(FileExistsError):
         mp.prepare_multistage(srcs, d)
+
+
+# ---------------------------------------------------------------- split check provenance (cfa182f + 8b5b78e, N-source)
+import go2_d8_prepare as d8p  # noqa: E402
+import go2_round0_prepare as prep  # noqa: E402
+
+DEFAULT = d8p._DEFAULT_RESET      # state 45 + previous action 12 of the default standing reset (key a06901b57a29)
+PROBE = "probe_0_all_rows"
+
+
+def default_resets(tr):
+    """Every episode that begins at a physical reset starts from the default standing row."""
+    first = tr["episode_step"] == 1
+    tr["state"][first] = DEFAULT[:prep.STATE]
+    tr["previous_action"][first] = DEFAULT[prep.STATE:]
+    return tr
+
+
+def record(tr, t, n, state, action):
+    """Overwrite the recorded transition at row t of env n; the next row starts where it ends (validate_trace)."""
+    tr["next_state"][t, n], tr["action"][t, n] = state, action
+    if not tr["done"][t, n]:
+        tr["state"][t + 1, n] = state
+    return tr
+
+
+def default_sources(tmp_path, n=3):
+    recs = [save(tmp_path / f"k{i}.npz", default_resets(startup_trace(seed=10 + i))) for i in range(n)]
+    return [(f"n{i + 1}", f"n{i + 1}", p) for i, p in enumerate(recs)]
+
+
+def groups(d):
+    return json.loads((d / "split_check.json").read_text())["groups"]
+
+
+def agrees_with_verify_split(d, probe):
+    """The N-source check and go2_d8_prepare.verify_split give the same verdict on the probe."""
+    tp = d8p.load(probe)
+    v = d8p.verify_split(d, [(PROBE, tp, d8p.all_episodes(tp))])["groups"][PROBE]
+    g = groups(d)[PROBE]
+    return all(g[k] == v[k] for k in ("found_in_outputs", "default_reset_row_shared", "default_row_recorded"))
+
+
+def test_n_source_default_reset_rows_shared_with_held_out_pass(tmp_path):
+    srcs = default_sources(tmp_path)
+    probe = save(tmp_path / "probe.npz", default_resets(startup_trace(seed=99)))
+    r = mp.prepare_multistage(srcs, tmp_path / "d", probes=[probe])
+    d, g = tmp_path / "d", groups(tmp_path / "d")
+    with np.load(d / "reset_states.npz") as z:     # the default row is written as reset rows
+        assert np.any(np.all(np.concatenate([z["state"], z["previous_action"]], axis=1) == DEFAULT, axis=1))
+    assert r["split_check_ok"] and all(v["found_in_outputs"] == 0 and v["default_row_recorded"] == 0 for v in g.values())
+    assert g[PROBE]["default_reset_row_shared"] == 1                       # the old strict check failed here
+    assert any(v["default_reset_row_shared"] for k, v in g.items() if k.endswith("_withheld"))
+    assert agrees_with_verify_split(d, probe)
+
+
+def test_n_source_identical_recorded_transition_fails(tmp_path):
+    srcs = default_sources(tmp_path)
+    mp.prepare_multistage(srcs, tmp_path / "d", probes=[])
+    seg = next(f for f in sorted((tmp_path / "d" / "segments").glob("n2_*.csv")))
+    row = np.loadtxt(seg, delimiter=",", dtype=np.float32, ndmin=2)[3]      # a recorded training row (not a reset row)
+    tp = default_resets(startup_trace(seed=99))
+    record(tp, 20, 1, row[:prep.STATE], row[prep.STATE:prep.STATE + prep.ACTION])
+    probe = save(tmp_path / "probe.npz", tp)
+    with pytest.raises(ValueError, match="held-out rows found in the outputs"):
+        mp.prepare_multistage(srcs, tmp_path / "e", probes=[probe])
+    g = groups(tmp_path / "e")[PROBE]
+    assert g["found_in_outputs"] == 1 and g["default_reset_row_shared"] == 1 and g["default_row_recorded"] == 0
+    assert agrees_with_verify_split(tmp_path / "e", probe)
+
+
+def test_n_source_recorded_transition_equal_to_the_default_row_fails(tmp_path):
+    srcs = default_sources(tmp_path)
+    tp = default_resets(startup_trace(seed=99))
+    n, s, _ = next(ep for ep in d8p.all_episodes(tp) if tp["episode_step"][ep[1], ep[0]] == 1 and ep[2] - ep[1] > 3)
+    record(tp, s + 1, n, DEFAULT[:prep.STATE], DEFAULT[prep.STATE:])        # standing still, recorded
+    probe = save(tmp_path / "probe.npz", tp)
+    with pytest.raises(ValueError, match="held-out rows found in the outputs"):
+        mp.prepare_multistage(srcs, tmp_path / "d", probes=[probe])
+    g = groups(tmp_path / "d")[PROBE]
+    assert g["default_row_recorded"] == 1 and g["default_reset_row_shared"] == 1 and g["found_in_outputs"] == 1
+    assert agrees_with_verify_split(tmp_path / "d", probe)

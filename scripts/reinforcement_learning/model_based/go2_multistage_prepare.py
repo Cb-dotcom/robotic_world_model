@@ -10,7 +10,8 @@ with the two D6 sources (r0 / r0, sh / shift) every data file is the same as pre
 
 Additions (T16 only):
   split_check.json  go2_d8_prepare's row-key check on the written files: no row of any source's withheld episodes
-                    and no row of any --probe recording occurs in segments/, start_data/ or reset_states.npz
+                    and no row of any --probe recording occurs in segments/, start_data/ or reset_states.npz; the
+                    default standing reset row is exempt only where a group holds it as reset rows, never recorded
   go2_norm.npz      with --normalizer fresh: the fitter's compute_normalizer on the pooled training segments (the A3 /
                     D2 rule for a model fitted from scratch), written and hashed before any fit
 Startup share q = min(0.5, 256 / mean training-episode rows) over the pooled sources (the D6 rule).
@@ -53,8 +54,15 @@ def split_check(out, held_out):
         tr = d8p.load(path)
         eps = d8p.all_episodes(tr) if eps is None else eps
         k = d8p.excluded_keys(tr, eps)
+        shared = k & keys
+        # go2_d8_prepare.verify_split's rule (8b5b78e): exempt the default reset row only when the group holds it as
+        # reset rows, never as a recorded transition. Kept here, not refactored there: both launchers hash that file.
+        recorded_default = any(d8p.DEFAULT_RESET_KEY in d8p._keys(prep.rows_of(tr, n, s, e)) for n, s, e in eps)
+        exempt = set() if recorded_default else {d8p.DEFAULT_RESET_KEY}
         res["groups"][label] = dict(path=str(path), sha256=sha256(path), episodes=len(eps), rows_checked=len(k),
-                                    found_in_outputs=len(k & keys))
+                                    found_in_outputs=len(shared - exempt),
+                                    default_reset_row_shared=int(d8p.DEFAULT_RESET_KEY in shared),
+                                    default_row_recorded=int(recorded_default))
     res["ok"] = all(g["found_in_outputs"] == 0 for g in res["groups"].values())
     return res
 
