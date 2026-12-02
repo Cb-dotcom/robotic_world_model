@@ -226,3 +226,27 @@ def test_runner_refuses_bad_inputs(tmp_path, monkeypatch):
     with pytest.raises(R.Refused, match="changed since the archive"):
         R.run_cells(a, digest, tmp_path / "o6", 0.3, 10, [44, 45], ["U8", "D7", "S2"], **ok)
     assert not any((tmp_path / f"o{i}").exists() for i in range(1, 7))
+
+
+def test_archive_relative_policy_paths_resolve_against_policy_root(tmp_path, monkeypatch):
+    """The scored launch recorded D7 / S2 / F8 relative to its main checkout; a worktree must not resolve them itself."""
+    a, digest, h = archive(tmp_path)
+    monkeypatch.setattr(R, "PREFIX", {t: v[:8] for t, v in h.items()})
+    man = json.loads((a / "scored" / "launch_manifest.json").read_text())
+    for k in ("d7_policy", "s2_policy"):
+        man["inputs"][k]["path"] = str(Path(man["inputs"][k]["path"]).relative_to(tmp_path))
+    (a / "scored" / "launch_manifest.json").write_text(json.dumps(man))
+    files = ["u8_run/policy_299.pt", "scored/launch_manifest.json", "scored/train/F8.json"]
+    (a / "MANIFEST.sha256").write_text("".join(f"{sha256(a / r)}  {r}\n" for r in files))
+    digest = sha256(a / "MANIFEST.sha256")
+    pol = R.archive_policies(a, digest, policy_root=tmp_path)
+    assert pol["D7"][0] == tmp_path / man["inputs"]["d7_policy"]["path"] and pol["D7"][0].is_file()
+    assert pol["F8"][0].is_absolute()                                   # absolute records are kept as they are
+    ok = dict(runner=fake_runner([]), gpu_free_mb=lambda: 10 ** 6)
+    with pytest.raises(R.Refused, match="D7 policy"):                   # resolved against the wrong checkout
+        R.run_cells(a, digest, tmp_path / "w", 0.3, 10, [44, 45], ["U8", "D7", "S2"], policy_root=tmp_path / "wt", **ok)
+    calls = []
+    R.run_cells(a, digest, tmp_path / "r", 0.3, 10, [44, 45], ["U8", "D7", "S2"], policy_root=tmp_path,
+                runner=fake_runner(calls), gpu_free_mb=lambda: 10 ** 6)
+    d7 = [c for c, _, _ in calls if "D7_cmd10_s44" in " ".join(c)][0]
+    assert d7[d7.index("--checkpoint") + 1] == str(tmp_path / man["inputs"]["d7_policy"]["path"])

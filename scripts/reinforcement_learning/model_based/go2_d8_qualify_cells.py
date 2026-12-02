@@ -38,8 +38,9 @@ class Refused(RuntimeError):
     pass
 
 
-def archive_policies(archive, digest):
-    """{tag: (path, sha256)} from the audited archive; raises Refused on any mismatch."""
+def archive_policies(archive, digest, policy_root="."):
+    """{tag: (path, sha256)} from the audited archive; raises Refused on any mismatch. Relative policy paths in the
+    archived launch records are relative to the checkout that ran the launch: they are resolved against policy_root."""
     archive = Path(archive)
     if not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
         raise Refused("--archive-manifest-sha256 must be the full 64-hex digest")
@@ -55,16 +56,17 @@ def archive_policies(archive, digest):
         raise Refused(f"expected one U8 policy under u8_run/, found {u8}")
     inp = json.loads((archive / "scored/launch_manifest.json").read_text())["inputs"]
     f8 = json.loads((archive / "scored/train/F8.json").read_text())
-    pol = dict(U8=(archive / u8[0], rows[u8[0]]), F8=(Path(f8["policy"]), f8["policy_sha256"]),
-               D7=(Path(inp["d7_policy"]["path"]), inp["d7_policy"]["sha256"]),
-               S2=(Path(inp["s2_policy"]["path"]), inp["s2_policy"]["sha256"]))
+    rec = lambda s: Path(s) if Path(s).is_absolute() else Path(policy_root) / s
+    pol = dict(U8=(archive / u8[0], rows[u8[0]]), F8=(rec(f8["policy"]), f8["policy_sha256"]),
+               D7=(rec(inp["d7_policy"]["path"]), inp["d7_policy"]["sha256"]),
+               S2=(rec(inp["s2_policy"]["path"]), inp["s2_policy"]["sha256"]))
     for t, (path, h) in pol.items():
         if not h.startswith(PREFIX[t]):
             raise Refused(f"{t}: recorded sha256 {h[:12]} != expected prefix {PREFIX[t]}")
     return pol
 
 
-def run_cells(archive, digest, out, friction, cmd, seeds, policies, runner=None, gpu_free_mb=None):
+def run_cells(archive, digest, out, friction, cmd, seeds, policies, runner=None, gpu_free_mb=None, policy_root="."):
     seeds = check_seeds(seeds)
     if not 0.0 < friction <= 1.0:
         raise Refused(f"friction factor {friction} not in (0, 1]")
@@ -73,7 +75,7 @@ def run_cells(archive, digest, out, friction, cmd, seeds, policies, runner=None,
     out = Path(out)
     if out.exists():
         raise Refused(f"{out} exists: the cells are written once, into a new folder")
-    pol = archive_policies(archive, digest)
+    pol = archive_policies(archive, digest, policy_root)
     for t in policies:
         path, h = pol[t]
         if not path.is_file() or L.sha256(path) != h:
@@ -113,9 +115,12 @@ def main(argv=None):
     pa.add_argument("--cmd", type=int, required=True)
     pa.add_argument("--seeds", type=int, nargs="+", required=True)
     pa.add_argument("--policies", nargs="+", default=["U8", "D7", "S2"])
+    pa.add_argument("--policy-root", type=Path, default=Path("."),
+                    help="checkout the archived relative policy paths refer to (the scored launch's main checkout)")
     a = pa.parse_args(argv)
     try:
-        cells = run_cells(a.archive, a.archive_manifest_sha256, a.out, a.friction, a.cmd, a.seeds, a.policies)
+        cells = run_cells(a.archive, a.archive_manifest_sha256, a.out, a.friction, a.cmd, a.seeds, a.policies,
+                          policy_root=a.policy_root.resolve())
     except (Refused, ValueError) as e:          # ValueError: go2_d8_score.CellInvalid (seeds)
         print(f"[d8-qualify-cells] REFUSED: {e}", flush=True)
         return 2
