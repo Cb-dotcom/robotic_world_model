@@ -148,7 +148,7 @@ def resolve_policy(name, meta, overrides, activation="elu"):
     return policy
 
 
-def policy_checks(name, trace, meta, policy, builder, stats, rows=2048, seed=0):
+def policy_checks(name, trace, meta, policy, builder, stats, rows=2048, seed=0, action_tol=ACTION_TOL):
     """(1) the policy reproduces the recorded actions from the recorded observations; (2) the rebuilt observation
     (state, command, previous action) equals the recorded one block by block: always for the command and the
     previous action (no noise), and for every block when the recorder's policy observation had no noise. With
@@ -179,10 +179,10 @@ def policy_checks(name, trace, meta, policy, builder, stats, rows=2048, seed=0):
     noisy = bool(meta.get("policy_noise", False))
     checked = list(NOISE_FREE_BLOCKS) if noisy else list(OBS_BLOCKS)
     out = dict(rows=int(len(pick)), max_abs_action_error=action_err, obs_mean_abs_error=blocks, obs_corr=corrs,
-               recorded_policy_noise=noisy, obs_blocks_checked=checked, action_tolerance=ACTION_TOL,
+               recorded_policy_noise=noisy, obs_blocks_checked=checked, action_tolerance=action_tol,
                obs_tolerance=OBS_TOL)
     problems = []
-    if action_err > ACTION_TOL:
+    if action_err > action_tol:
         problems.append(f"policy does not reproduce the recorded actions (max |error| {action_err:.3g})")
     bad = {k: blocks[k] for k in checked if blocks[k] > OBS_TOL}
     if bad:

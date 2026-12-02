@@ -386,7 +386,7 @@ def cmd_perturb(a):
 
 def cmd_diagnose(a):
     import c0_battery as c0
-    from policy_loop import ObservationBuilder, policy_checks, resolve_policy
+    from policy_loop import ACTION_TOL, ObservationBuilder, policy_checks, resolve_policy
     from pre_reset_transitions import validate_trace
     conf, conf_sha = load_config(a.config)
     d, sel = conf["diagnostic"], conf["selection"]
@@ -408,7 +408,9 @@ def cmd_diagnose(a):
         with np.load(Path(a.traces) / f"{name}.npz", allow_pickle=False) as z:
             meta = validate_trace(z)
             policy = resolve_policy(name, meta, {name: act["path"]})
-            row["policy_check"] = policy_checks(name, z, meta, policy, builder, stats)
+            # float32 rounding grows with the action size (x10 layers): the absolute tolerance scales with it
+            tol = ACTION_TOL * max(1.0, float(np.abs(z["action"]).max()))
+            row["policy_check"] = policy_checks(name, z, meta, policy, builder, stats, action_tol=tol)
             done = z["done"]
             falls = int((done & z["terminated"] & ~z["time_out"]).sum())
             seconds = float(done.size * exp.env._step_dt)

@@ -506,6 +506,12 @@ def test_policy_loader_and_checks(tmp_path):
     other = pl.Policy(pl.save_actor(tmp_path / "other.pt", seed=9))
     with pytest.raises(pl.PolicyMismatch, match="reproduce the recorded actions"):
         pl.policy_checks("s", tr, meta, other, builder, stats, rows=200)
+    # a 0.002 action offset fails the default tolerance and passes an explicitly scaled one (ES x10 actors)
+    off = dict(tr, action=tr["action"] + np.float32(0.002))
+    with pytest.raises(pl.PolicyMismatch, match="reproduce the recorded actions"):
+        pl.policy_checks("s", off, meta, policy, builder, stats, rows=200)
+    c = pl.policy_checks("s", off, meta, policy, builder, stats, rows=200, action_tol=0.01)
+    assert c["passed"] and c["action_tolerance"] == 0.01
     bad = dict(tr, command=tr["command"] + 0.5)                   # commands that the policy never saw
     with pytest.raises(pl.PolicyMismatch, match="rebuilt observation"):
         pl.policy_checks("s", bad, meta, policy, builder, stats, rows=200)
