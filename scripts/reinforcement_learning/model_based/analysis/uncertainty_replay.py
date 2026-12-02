@@ -61,7 +61,8 @@ Freeze and one-shot confirmation:
             freeze also records every trace read before it (dev run and scale calibration: sha256, splits read,
             per-episode content hashes of state / action / next_state), the planned fresh sources (--fresh-source
             NAME=SHA256 for the fresh split of a dev trace or a known new file, NAME=new:NOTE for a recording still to
-            be made), the calibration unit maxima (for re-thresholding) and fa_tolerance (0.02 absolute). It refuses
+            be made) with their planned actors (--fresh-actor), the calibration unit maxima (reference only),
+            fa_tolerance (0.02 absolute), fa_match_tolerance and min_episodes (fall, surviving). It refuses
             recorded actions (they are future information).
   fresh     run --split fresh needs --config and --config-sha256 equal to the file's sha256; the model, branch set and
             rollout settings must match the config. The traces given must be exactly the planned fresh sources (none
@@ -69,13 +70,19 @@ Freeze and one-shot confirmation:
             only its hashed fresh split, never rolled out, may be read. Any fresh episode whose content equals a dev /
             cal episode is refused. The ledger entry (fresh episode keys) is written BEFORE scoring; a second fresh
             read of any of the same episodes is refused. All frozen candidates are scored in one read.
-            False-alarm limit: at the frozen thresholds every candidate's realized false-alarm rate on fresh
-            surviving units must be <= target + fa_tolerance in every source, else it fails whatever its detection.
-            Matched comparison: when a baseline's realized false-alarm rate differs from the candidate's, the
-            candidate is re-thresholded on the calibration unit maxima to the baseline's realized rate and that
-            detection is compared. One-sided paired bootstrap p-values for candidate - baseline (both baselines, every
-            source) get a Holm correction over all those hypotheses; a candidate passes only if its false-alarm rate
-            is within the limit and all its hypotheses are rejected.
+            Before the ledger entry the read also refuses: an incomplete config, a code sha256 other than the frozen
+            one, a policy whose sha256 differs from the planned actor (--fresh-actor at freeze; a dev trace's split
+            uses the dev run's policy) or that fails its reproduction check.
+            Coverage: each planned source needs >= min_episodes (fall, surviving) eligible episodes (fall units,
+            surviving episodes with a unit), else that source and the candidate overall are INCONCLUSIVE.
+            One verdict threshold per candidate and source: the frozen threshold, raised (never lowered) to the
+            smallest threshold whose realized FA on the source's fresh surviving units is <= allowed = min(target +
+            fa_tolerance, each baseline's realized FA + fa_match_tolerance). Detection, FA and the bootstrap of the
+            candidate are all read at it. The frozen threshold must also keep the realized FA <= target +
+            fa_tolerance (calibration transfer), else FAIL. One-sided paired bootstrap p-values for candidate -
+            baseline (both baselines, every covered source) get a Holm correction over all those hypotheses; a source
+            passes if its FA check holds and all its hypotheses are rejected; the candidate passes if every planned
+            source passes.
 Cache: rollouts are saved to <cache>/<key>.npz, key = sha256 of (model sha256, branch set, trace sha256, rows, horizon,
   actions, policy sha256, cache version); a rerun loads them.
 Branch sets (#10 trunk probe; --branch-set), all read with the same rows, histories, actions, rollout geometry (mean
@@ -825,8 +832,9 @@ def merge_read(records):
     return out
 
 
-def plan_fresh(sources, read):
-    """--fresh-source NAME=SHA256 | NAME=new:NOTE -> {name: kind, sha256, note}."""
+def plan_fresh(sources, read, actors=(), dev_policies=None):
+    """--fresh-source NAME=SHA256 | NAME=new:NOTE -> {name: kind, sha256, note, actor_sha256}. The actor (policy
+    checkpoint sha256) of a dev trace's fresh split is the dev run's policy; a new recording needs --fresh-actor."""
     plan = {}
     for item in sources:
         name, _, val = item.partition("=")
@@ -840,11 +848,22 @@ def plan_fresh(sources, read):
             raise ValueError(f"--fresh-source {item!r}: not a sha256 and not new:NOTE")
     if not plan:
         raise ValueError("freeze needs the planned fresh sources (--fresh-source)")
+    given = dict(x.split("=", 1) for x in actors)
+    if set(given) - set(plan) or any(not re.fullmatch(r"[0-9a-f]{64}", v) for v in given.values()):
+        raise ValueError(f"bad --fresh-actor {sorted(given)}: NAME=SHA256 of a planned fresh source")
+    by_sha = {v["sha256"]: v["policy"] for v in (dev_policies or {}).values()}
+    for name, p in plan.items():
+        dev_actor = by_sha.get(p["sha256"]) if p["kind"] == "fresh split of a dev trace" else None
+        if dev_actor and given.get(name, dev_actor) != dev_actor:
+            raise ValueError(f"{name}: --fresh-actor differs from the dev run's policy of this trace")
+        p["actor_sha256"] = given.get(name) or dev_actor
+        if not p["actor_sha256"]:
+            raise ValueError(f"{name}: no planned actor: pass --fresh-actor {name}=POLICY_SHA256")
     return plan
 
 
 def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det", margin=0.0, alpha=0.05,
-           fresh_sources=(), fa_tolerance=0.02):
+           fresh_sources=(), fa_tolerance=0.02, fa_match_tolerance=0.0, min_episodes=None, fresh_actors=()):
     dev_dir = Path(dev_dir)
     rep = json.loads((dev_dir / "replay_dev.json").read_text())
     with np.load(dev_dir / "dev_scores.npz", allow_pickle=False) as z:
@@ -861,6 +880,8 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
         raise ValueError("perturbed branch set without calibrate-scale (--scale-file): the scale is not frozen by rule")
     if rep["settings"]["actions"] != "policy":
         raise ValueError("recorded actions are future information: freeze needs a dev run with --actions policy")
+    if not min_episodes or min(min_episodes) < 1:
+        raise ValueError("freeze needs the minimum eligible fall and surviving episodes per fresh source (>= 1 each)")
     records = list(rep["read"])
     if b.get("calibration"):
         cal_file = Path(b["calibration"]["file"])
@@ -868,22 +889,29 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
             raise ValueError(f"{cal_file} changed after the dev run")
         records += json.loads(cal_file.read_text())["read"]
     read = merge_read(records)
-    plan = plan_fresh(fresh_sources, read)
+    dev_pol = {n: dict(sha256=rep["traces"][n]["sha256"], policy=v["sha256"]) for n, v in (rep["policies"] or {}).items()}
+    plan = plan_fresh(fresh_sources, read, fresh_actors, dev_pol)
     names = sorted(set(candidates) | {b for c in candidates for b in baselines_of(c)})
     thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
     cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
                model=rep["model"], settings=rep["settings"], params=rep["params"], unit=unit, target_fa=target_fa,
                calibration_surviving_units=n_cal, fa_tolerance=fa_tolerance, read_before_fresh=read,
+               min_episodes=dict(fall=int(min_episodes[0]), surviving=int(min_episodes[1])),
                planned_fresh_sources=plan, calibration_unit_max=cal_unit_max(scores, rows, names, unit),
                candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.removeprefix("stock+")),
                                    scale=rep["params"]["scales"].get(c.removeprefix("stock+"))) for c in candidates},
                thresholds=thr,
-               pass_rule=dict(metric=metric, margin=margin, alpha=alpha, correction="Holm over candidates x baselines x sources",
+               pass_rule=dict(metric=metric, margin=margin, alpha=alpha, fa_match_tolerance=fa_match_tolerance,
+                              correction="Holm over candidates x baselines x covered sources",
                               test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot); "
-                                   "det at matched realized FA (candidate re-thresholded on calibration to the baseline's)",
-                              fa_limit=f"realized FA on fresh surviving units <= target_fa + fa_tolerance = {target_fa + fa_tolerance}",
-                              passes="FA within the limit in every source and every hypothesis of the candidate rejected "
-                                     "(both baselines, every source)"),
+                                   "candidate read at its verdict threshold (score_fresh / judge)",
+                              fa_limit=f"realized FA on fresh surviving units <= target_fa + fa_tolerance = {target_fa + fa_tolerance} "
+                                       "at the frozen threshold and at the verdict threshold",
+                              verdict_threshold="max(frozen, smallest threshold with realized FA <= min(limit, each "
+                                                "baseline's realized FA + fa_match_tolerance)) per source",
+                              passes="per source: INCONCLUSIVE if coverage < min_episodes; PASS if the FA check holds and "
+                                     "every hypothesis (both baselines) is rejected; else FAIL. Overall: INCONCLUSIVE if any "
+                                     "source is, PASS if all pass, else FAIL"),
                n_boot=rep["n_boot"], seed=rep["seed"], code_sha256=sha256(__file__))
     out = Path(out)
     with out.open("x") as f:
@@ -891,6 +919,10 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
     h = sha256(out)
     print(f"[t15] frozen config {out}\nsha256 {h}", flush=True)
     return h
+
+
+FROZEN_KEYS = ("code_sha256", "model", "settings", "params", "unit", "target_fa", "fa_tolerance", "min_episodes",
+               "read_before_fresh", "planned_fresh_sources", "candidates", "thresholds", "pass_rule", "n_boot", "seed")
 
 
 class Refused(RuntimeError):
@@ -918,32 +950,76 @@ def check_fresh_sources(cfg, data, fresh_traces):
             raise Refused(f"{name}: {len(dup)} fresh episodes have the same content as dev / calibration episodes")
 
 
-def judge(cfg, scores, tab, draws, aux):
-    """Hypotheses candidate - baseline at matched realized false-alarm rate, and the false-alarm limit."""
+def judge(cfg, scores, tab, draws, aux, sources):
+    """One verdict threshold per candidate and source, and the hypotheses candidate - baseline at that threshold.
+    Verdict threshold = max(frozen threshold, smallest threshold whose realized FA on this source's fresh surviving
+    units is <= allowed), allowed = min(target + fa_tolerance, realized FA of each baseline + fa_match_tolerance): it
+    can only raise the frozen threshold (fewer alarms). Detection, FA and the bootstrap of the candidate are read at it.
+    The frozen threshold must itself keep the realized FA <= target + fa_tolerance (calibration transfer), else FAIL."""
     rule, limit = cfg["pass_rule"], cfg["target_fa"] + cfg["fa_tolerance"]
     hyp, fa_check = [], {}
     for c in cfg["candidates"]:
-        fa_check[c] = {src: dict(fa=tab[src][c]["fa"], det=tab[src][c]["det"], limit=limit,
-                                 ok=bool(tab[src][c]["fa"] <= limit + 1e-12)) for src in tab}
-        for b in cfg["candidates"][c]["baselines"]:
-            for src in tab:
-                sel, U, W = aux[src]
-                fa_c, fa_b = tab[src][c]["fa"], tab[src][b]["fa"]
-                x = dict(candidate=c, baseline=b, source=src, fa_candidate=fa_c, fa_baseline=fa_b,
-                         baseline_fa_ok=bool(fa_b <= limit + 1e-12))
-                if rule["metric"] == "det" and abs(fa_c - fa_b) > 1e-12:
-                    thr = threshold_at_fa(cfg["calibration_unit_max"][c], fa_b)
-                    m = unit_max(scores[c][sel], U)
-                    bm = boot_metrics(m, U["pos"], thr, W)
-                    x.update(rethreshold=thr, det_candidate_matched=float(np.mean(m[U["pos"]] > thr)),
-                             fa_candidate_matched=float(np.mean(m[~U["pos"]] > thr)))
-                    cand, point_c = bm["det"], x["det_candidate_matched"]
-                else:
-                    cand, point_c = draws[src, c][rule["metric"]], tab[src][c][rule["metric"]]
+        fa_check[c] = {}
+        bases = cfg["candidates"][c]["baselines"]
+        for src in sources:
+            sel, U, W = aux[src]
+            m, pos = unit_max(scores[c][sel], U), U["pos"]
+            fa_b = {b: tab[src][b]["fa"] for b in bases}
+            allowed = min([limit] + [f + rule["fa_match_tolerance"] for f in fa_b.values()])
+            thr = max(cfg["thresholds"][c], threshold_at_fa(m[~pos], allowed))
+            bm = boot_metrics(m, pos, thr, W)
+            fa, det = float(np.mean(m[~pos] > thr)), float(np.mean(m[pos] > thr))
+            frozen_ok = tab[src][c]["fa"] <= limit + 1e-12
+            fa_check[c][src] = dict(threshold=thr, fa=fa, det=det, allowed=allowed, limit=limit,
+                                    threshold_frozen=cfg["thresholds"][c], fa_frozen=tab[src][c]["fa"],
+                                    det_frozen=tab[src][c]["det"], ok=bool(frozen_ok and fa <= allowed + 1e-12))
+            point_c, cand = (det, bm["det"]) if rule["metric"] == "det" else (tab[src][c]["auroc"], draws[src, c]["auroc"])
+            for b in bases:
                 diff = cand - draws[src, b][rule["metric"]]
                 p = (1 + np.sum(~(diff > rule["margin"]))) / (1 + len(diff))
-                hyp.append(dict(x, diff=float(point_c - tab[src][b][rule["metric"]]), diff_ci=ci(diff), p=float(p)))
+                hyp.append(dict(candidate=c, baseline=b, source=src, threshold=thr, fa_candidate=fa, det_candidate=det,
+                                fa_baseline=fa_b[b], baseline_fa_ok=bool(fa_b[b] <= limit + 1e-12),
+                                diff=float(point_c - tab[src][b][rule["metric"]]), diff_ci=ci(diff), p=float(p)))
     return hyp, fa_check
+
+
+def coverage(cfg, tab):
+    """Every planned source: eligible fall episodes (fall units) and surviving episodes against the frozen minima."""
+    mins = cfg["min_episodes"]
+    out = {}
+    for src in cfg["planned_fresh_sources"]:
+        t = tab.get(src, {})
+        n_f, n_s = int(t.get("fall_units", 0)), int(t.get("surviving_episodes", 0))
+        out[src] = dict(fall_episodes=n_f, surviving_episodes=n_s, min_fall=mins["fall"], min_surviving=mins["surviving"],
+                        ok=n_f >= mins["fall"] and n_s >= mins["surviving"])
+    return out
+
+
+def score_fresh(cfg, scores, rows):
+    """Table, coverage, hypotheses, false-alarm check and verdict of the frozen candidates on fresh rows.
+    Per source: INCONCLUSIVE if its coverage is short, else PASS iff the FA check holds and every hypothesis of the
+    candidate there is rejected (Holm over candidates x baselines x covered sources) with diff > margin, else FAIL.
+    Overall: INCONCLUSIVE if any planned source is INCONCLUSIVE, else PASS iff every source passes, else FAIL."""
+    names = sorted(cfg["thresholds"])
+    tab, draws, aux = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
+    cov = coverage(cfg, tab)
+    covered = [s for s in cov if cov[s]["ok"]]
+    hyp, fa_check = judge(cfg, scores, tab, draws, aux, covered)
+    rule = cfg["pass_rule"]
+    rej = holm([x["p"] for x in hyp], rule["alpha"])
+    for x, r in zip(hyp, rej):
+        x["rejected_holm"] = bool(r)
+    verdict = {}
+    for c in cfg["candidates"]:
+        per = {s: "INCONCLUSIVE" if not cov[s]["ok"] else
+               "PASS" if fa_check[c][s]["ok"] and all(x["rejected_holm"] and x["diff"] > rule["margin"]
+                                                     for x in hyp if x["candidate"] == c and x["source"] == s) else "FAIL"
+               for s in cov}
+        overall = ("INCONCLUSIVE" if "INCONCLUSIVE" in per.values() else
+                   "PASS" if all(v == "PASS" for v in per.values()) else "FAIL")
+        verdict[c] = dict(overall=overall, sources=per)
+    return dict(table=tab, coverage=cov, hypotheses=hyp, fa_check=fa_check, verdict=verdict,
+                passed={c: v["overall"] == "PASS" for c, v in verdict.items()})
 
 
 def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None, fresh_traces=(), branch="shared"):
@@ -951,6 +1027,13 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     if sha256(config) != config_sha:
         raise Refused(f"config sha256 {sha256(config)} != given {config_sha}: not the frozen config")
     cfg = json.loads(config.read_text())
+    lacking = [k for k in FROZEN_KEYS if k not in cfg] + [k for k in ("fa_match_tolerance",) if k not in cfg.get("pass_rule", {})]
+    if cfg.get("kind") != "t15 frozen config" or lacking:
+        raise Refused(f"not a complete frozen config (kind {cfg.get('kind')!r}, lacking {lacking})")
+    if cfg["code_sha256"] != sha256(__file__):
+        raise Refused(f"code sha256 {sha256(__file__)[:12]} != frozen {cfg['code_sha256'][:12]}: the scorer changed after freeze")
+    if any(not p.get("actor_sha256") for p in cfg["planned_fresh_sources"].values()):
+        raise Refused("a planned fresh source has no planned actor")
     wm_path = wm.split(":")[0]
     fb = cfg["model"]["branch"]
     if model_sha(wm_path) != cfg["model"]["sha256"] or branch != fb["kind"]:
@@ -963,6 +1046,15 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
         raise Refused("the rebuilt branch set differs from the frozen one")
     st = cfg["settings"]
     check_fresh_sources(cfg, data, fresh_traces)
+    import policy_loop
+    try:                                              # actors: checksum and reproduction check, before the ledger
+        pols = {n: policy_for(n, tr, stats, policies or {}, cfg["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
+    except policy_loop.PolicyMismatch as exc:
+        raise Refused(f"actor check failed: {exc}") from exc
+    for n, p in pols.items():
+        if p[2]["sha256"] != cfg["planned_fresh_sources"][n]["actor_sha256"] or not p[2]["checks"]["passed"]:
+            raise Refused(f"{n}: actor sha256 {p[2]['sha256'][:12]} != planned "
+                          f"{cfg['planned_fresh_sources'][n]['actor_sha256'][:12]} (or its reproduction check failed)")
     keys = sorted({str(k) for name, tr in data.items()
                    for k in grid_rows(tr, name, tr["_sha"], ("fresh",), st["stride"], st["split_seed"],
                                       name in fresh_traces)["episode_key"]})
@@ -976,23 +1068,12 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     book.append(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), config_sha256=config_sha, out=str(out), episode_keys=keys))
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.write_text(json.dumps(book, indent=1))                    # written before any score is computed
-    pols = {n: policy_for(n, tr, stats, policies or {}, cfg["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
     base_key = dict(version=CACHE_VERSION, model=cfg["model"]["sha256"], branch=branch_desc, horizon=H, history=HISTORY)
     rows, d = grid_scores(model, stats, data, ("fresh",), st, pols, cache, base_key, fresh_traces)
     rows["stride"] = st["stride"]
-    scores = all_scores(d, cfg["params"])
-    names = sorted(cfg["thresholds"])
-    tab, draws, aux = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
-    hyp, fa_check = judge(cfg, scores, tab, draws, aux)
-    rule = cfg["pass_rule"]
-    rej = holm([x["p"] for x in hyp], rule["alpha"])
-    for x, r in zip(hyp, rej):
-        x["rejected_holm"] = bool(r)
-    verdict = {c: all(fa_check[c][s]["ok"] for s in fa_check[c]) and
-               all(x["rejected_holm"] and x["diff"] > rule["margin"] for x in hyp if x["candidate"] == c)
-               for c in cfg["candidates"]}
+    res = score_fresh(cfg, all_scores(d, cfg["params"]), rows)
     rep = dict(kind="t15 fresh", config=str(config), config_sha256=config_sha, traces={n: dict(sha256=tr["_sha"]) for n, tr in data.items()},
-               fresh_episodes=len(keys), table=tab, hypotheses=hyp, fa_check=fa_check, passed=verdict, settings=st, unit=cfg["unit"],
+               fresh_episodes=len(keys), **res, settings=st, unit=cfg["unit"],
                target_fa=cfg["target_fa"], thresholds=cfg["thresholds"], code_sha256=sha256(__file__))
     (out / "replay_fresh.json").write_text(json.dumps(_safe(rep), indent=1))
     text = report_text(rep)
@@ -1242,18 +1323,21 @@ def report_text(rep):
         L.append(f"probe calibration (cal rows): Brier {_f(pc['brier'])}, prevalence {_f(pc['prevalence'])}, bins " +
                  ", ".join(f"{_f(b['pred'], 2)}->{_f(b['obs'], 2)} (n {b['n']})" for b in pc["bins"]))
     if "hypotheses" in rep:
+        for src, v in rep["coverage"].items():
+            L.append(f"COVERAGE [{src}]: fall episodes {v['fall_episodes']} (min {v['min_fall']}), surviving episodes "
+                     f"{v['surviving_episodes']} (min {v['min_surviving']}) {'ok' if v['ok'] else 'SHORT -> INCONCLUSIVE'}")
         for c, per in rep["fa_check"].items():
             for src, v in per.items():
-                L.append(f"FA LIMIT {c} [{src}]: realized FA {_f(v['fa'])} (limit {_f(v['limit'])}) "
-                         f"{'ok' if v['ok'] else 'OVER -> FAIL'}; detection {_f(v['det'])}")
+                L.append(f"FA LIMIT {c} [{src}]: frozen threshold FA {_f(v['fa_frozen'])} (limit {_f(v['limit'])}); verdict "
+                         f"threshold {_f(v['threshold'])}: FA {_f(v['fa'])} (allowed {_f(v['allowed'])}), detection "
+                         f"{_f(v['det'])} {'ok' if v['ok'] else 'OVER -> FAIL'}")
         for x in rep["hypotheses"]:
-            m = (f" matched: candidate re-thresholded to FA {_f(x['fa_baseline'])} -> det {_f(x['det_candidate_matched'])}"
-                 f" (FA {_f(x['fa_candidate_matched'])})") if "rethreshold" in x else ""
-            L.append(f"  FA candidate / baseline {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}"
-                     f"{'' if x['baseline_fa_ok'] else ' (baseline over the limit)'}{m}")
+            L.append(f"  FA candidate (verdict threshold) / baseline {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}"
+                     f"{'' if x['baseline_fa_ok'] else ' (baseline over the limit)'}")
             L.append(f"HYP {x['candidate']} - {x['baseline']} [{x['source']}]: {_f(x['diff'])} "
                      f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm {'REJECT' if x['rejected_holm'] else 'keep'}")
-        L += [f"PASS {c}: {v}" for c, v in rep["passed"].items()]
+        L += [f"VERDICT {c}: {v['overall']} (" + ", ".join(f"{s} {r}" for s, r in v["sources"].items()) + ")"
+              for c, v in rep["verdict"].items()]
     return "\n".join(L) + "\n"
 
 
@@ -1295,6 +1379,12 @@ def main(argv=None):
                    help="every planned fresh source (required): the fresh split of a dev trace by its sha256, or a new "
                         "recording ('new:policy X, seed Y')")
     f.add_argument("--fa-tolerance", type=float, default=0.02)
+    f.add_argument("--fa-match-tolerance", type=float, default=0.0,
+                   help="comparability: candidate realized FA <= each baseline's realized FA + this")
+    f.add_argument("--min-episodes", required=True, metavar="FALL,SURVIVING",
+                   help="minimum eligible fall and surviving episodes per fresh source, else INCONCLUSIVE")
+    f.add_argument("--fresh-actor", action="append", default=[], metavar="NAME=SHA256",
+                   help="planned policy checkpoint sha256 of a fresh source (required for a new recording)")
     c = sub.add_parser("calibrate-scale")
     c.add_argument("--wm", required=True, help="the shared checkpoint[:fit manifest]")
     c.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
@@ -1326,7 +1416,8 @@ def main(argv=None):
         compare(a.dev, a.out)
         return 0
     if a.cmd == "freeze":
-        freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha, a.fresh_source, a.fa_tolerance)
+        freeze(a.dev, a.candidate, a.out, a.target_fa, a.unit, a.metric, a.margin, a.alpha, a.fresh_source, a.fa_tolerance,
+               a.fa_match_tolerance, [int(v) for v in a.min_episodes.split(",")], a.fresh_actor)
         return 0
     traces = [tuple(s.split("=", 1)) for s in a.trace]
     pols = dict(s.split("=", 1) for s in a.policy)

@@ -189,7 +189,8 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
         json.loads((tmp_path / "dev" / "replay_dev.json").read_text())["table"]
 
     cfg = tmp_path / "frozen.json"
-    h = ur.freeze(tmp_path / "dev", ["stock+vote/h4", "cue/h8"], cfg, target_fa=0.2, fresh_sources=[f"src={tsha}"])
+    h = ur.freeze(tmp_path / "dev", ["stock+vote/h4", "cue/h8"], cfg, target_fa=0.2, fresh_sources=[f"src={tsha}"],
+                  min_episodes=(1, 1))
     assert h == ur.sha256(cfg)
     frozen = json.loads(cfg.read_text())
     assert set(frozen["thresholds"]) == {"stock+vote/h4", "cue/h8", "stock/h4", "stock/h8", "tilt_now"}
@@ -206,9 +207,9 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     with pytest.raises(ur.Refused, match="already read"):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f2", tmp_path / "cache", cfg, h, ledger)
     with pytest.raises(FileExistsError):                                       # the frozen config is never overwritten
-        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg, fresh_sources=[f"src={tsha}"])
+        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1))
     with pytest.raises(ValueError, match="planned fresh sources"):
-        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nofresh.json")
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nofresh.json", min_episodes=(1, 1))
 
 
 def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_limit(tmp_path, monkeypatch):
@@ -224,17 +225,19 @@ def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_li
     np.savez(copy_, **dict(tr, metadata=np.array(json.dumps(dict(meta, note="re-saved")))))
     tsha, csha = ur.sha256(p), ur.sha256(copy_)
     assert tsha != csha
-    ur.run_dev(str(wm), [("src", p)], tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)
+    psha = ur.run_dev(str(wm), [("src", p)], tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)["policies"]["src"]["sha256"]
+    mins = dict(min_episodes=(1, 1))
     fr = lambda cfg, h, traces, out, fresh=(), ledger="ledger.json": ur.run_fresh(
         str(wm), traces, tmp_path / out, cache, cfg, h, tmp_path / ledger, fresh_traces=fresh)
     # 1. a dev-read trace given whole as a fresh trace
     c1 = tmp_path / "c1.json"
-    h1 = ur.freeze(tmp_path / "dev", ["cue/h8"], c1, target_fa=0.2, fresh_sources=[f"src={tsha}"])
+    h1 = ur.freeze(tmp_path / "dev", ["cue/h8"], c1, target_fa=0.2, fresh_sources=[f"src={tsha}"], **mins)
     with pytest.raises(ur.Refused, match="only its hashed fresh split"):
         fr(c1, h1, [("src", p)], "o1", fresh=["src"])
     # 2. an old trace planned as a new recording
     c2 = tmp_path / "c2.json"
-    h2 = ur.freeze(tmp_path / "dev", ["cue/h8"], c2, target_fa=0.2, fresh_sources=["new=new:policy X, seed 7"])
+    h2 = ur.freeze(tmp_path / "dev", ["cue/h8"], c2, target_fa=0.2, fresh_sources=["new=new:policy X, seed 7"],
+                   fresh_actors=[f"new={psha}"], **mins)
     with pytest.raises(ur.Refused, match="read by a dev run"):
         fr(c2, h2, [("new", p)], "o2", fresh=["new"])
     # 3. a "new" file that copies dev / calibration episodes
@@ -242,7 +245,8 @@ def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_li
         fr(c2, h2, [("new", copy_)], "o3", fresh=["new"])
     # 4. a planned source left out, or an extra one given
     c4 = tmp_path / "c4.json"
-    h4 = ur.freeze(tmp_path / "dev", ["cue/h8"], c4, target_fa=0.2, fresh_sources=[f"src={tsha}", "new=new:policy X, seed 7"])
+    h4 = ur.freeze(tmp_path / "dev", ["cue/h8"], c4, target_fa=0.2, fresh_sources=[f"src={tsha}", "new=new:policy X, seed 7"],
+                   fresh_actors=[f"new={psha}"], **mins)
     with pytest.raises(ur.Refused, match=r"missing \['new'\]"):
         fr(c4, h4, [("src", p)], "o4")
     with pytest.raises(ur.Refused, match=r"extra \['other'\]"):
@@ -255,9 +259,9 @@ def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_li
     c5.write_text(json.dumps(cfg))
     res = fr(c5, ur.sha256(c5), [("src", p)], "o6", ledger="ledger5.json")
     v = res["fa_check"]["cue/h8"]["src"]
-    assert v["det"] == 1.0 and v["fa"] == 1.0 and not v["ok"] and res["passed"] == {"cue/h8": False}
-    matched = [x for x in res["hypotheses"] if "rethreshold" in x]
-    assert matched and all(x["fa_baseline"] < 1.0 for x in matched)      # compared at the baseline's realized FA
+    assert v["det_frozen"] == 1.0 and v["fa_frozen"] == 1.0 and not v["ok"] and res["passed"] == {"cue/h8": False}
+    assert res["verdict"]["cue/h8"] == dict(overall="FAIL", sources={"src": "FAIL"})
+    assert all(x["fa_candidate"] <= x["fa_baseline"] + 1e-12 for x in res["hypotheses"])   # compared at matched realized FA
 
 
 def test_scores_use_scoring_time_information_only(tmp_path):
@@ -377,14 +381,130 @@ def test_calibrate_scale_respects_the_cap(tmp_path, monkeypatch):
     ur.run_dev(wm, traces, tmp_path / "dev_sh", tmp_path / "cache", **kw)
     ur.run_dev(wm, traces, tmp_path / "dev_man", tmp_path / "cache", branch=dict(kind="perturbed", scale=0.01), **kw)
     with pytest.raises(ValueError, match="calibrate-scale"):
-        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json", fresh_sources=fresh)
+        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json", fresh_sources=fresh, min_episodes=(1, 1))
     r = ur.run_dev(wm, traces, tmp_path / "dev_cal", tmp_path / "cache",
                    branch=dict(kind="perturbed", scale_file=tmp_path / "scale.json"), **kw)
     b = r["model"]["branch"]
     assert b["scale"] == rep["scale"] and b["calibration"]["sha256"] == ur.sha256(tmp_path / "scale.json")
-    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json", fresh_sources=fresh)
+    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json", fresh_sources=fresh, min_episodes=(1, 1))
     frozen = json.loads((tmp_path / "cfg.json").read_text())
     assert frozen["model"]["branch"]["scale"] == rep["scale"]
     assert frozen["read_before_fresh"][ur.sha256(traces[0][1])]["splits"] == ["cal", "dev"]   # dev run + calibration
     text = ur.compare([tmp_path / "dev_sh", tmp_path / "dev_cal"])
     assert "[1] perturbed" in text and "stock/h8" in text
+
+
+# ---------------------------------------------------------------- fresh scorer: one verdict threshold, coverage
+def _fresh_case(fall_cand, n_surv=50, src="s", min_fall=10, min_surv=20):
+    """One fresh source, unit = episode, one row per episode. Fresh surviving maxima of the candidate: 6 of 50 above
+    the frozen threshold 0.5 (realized FA 0.12 = the limit 0.1 + 0.02); stock / tilt_now: 5 of 50 (FA 0.10).
+    Calibration maxima of the candidate put its old re-threshold to FA 0.10 still below every fresh alarm."""
+    fall_cand = np.asarray(fall_cand, float)
+    n_f = len(fall_cand)
+    neg_c = np.r_[[1.0, 0.98, 0.96, 0.94, 0.92, 0.90], np.full(n_surv - 6, -1.0)]
+    neg_b = np.r_[np.ones(5), np.zeros(n_surv - 5)]
+    scores = {"cue/h8": np.r_[neg_c, fall_cand],
+              "stock/h8": np.r_[neg_b, (np.arange(n_f) < round(0.6 * n_f)).astype(float)],
+              "tilt_now": np.r_[neg_b, (np.arange(n_f) < round(0.5 * n_f)).astype(float)]}
+    n = n_surv + n_f
+    rows = dict(t=np.full(n, 100), n=np.arange(n), episode=np.array([f"{src}/{i}/0" for i in range(n)]),
+                outcome=np.array(["timeout"] * n_surv + ["fall"] * n_f), lead=np.r_[np.full(n_surv, -1), np.full(n_f, 10)],
+                source=np.full(n, src), split=np.full(n, "fresh"), label=np.r_[np.zeros(n_surv), np.ones(n_f)].astype(int),
+                stride=5)
+    cfg = dict(target_fa=0.1, fa_tolerance=0.02, unit="episode", n_boot=300, seed=0,
+               thresholds={"cue/h8": 0.5, "stock/h8": 0.5, "tilt_now": 0.5},
+               calibration_unit_max={"cue/h8": np.linspace(-1, 0.6, 100).tolist()},
+               candidates={"cue/h8": dict(baselines=["stock/h8", "tilt_now"])},
+               pass_rule=dict(metric="det", margin=0.0, alpha=0.05, fa_match_tolerance=0.0),
+               min_episodes=dict(fall=min_fall, surviving=min_surv),
+               planned_fresh_sources={src: dict(kind="new recording", sha256=None, note="")})
+    return cfg, scores, rows
+
+
+def test_fresh_scorer_credits_detection_only_at_the_verdict_threshold():
+    """Reproduces the false pass of c048f8f: the candidate is within the FA limit (0.12) at its frozen threshold, the
+    baselines are at 0.10, and the old matched re-threshold (on calibration maxima) still gives fresh FA 0.12, so
+    detection 1.0 at FA 0.12 was compared with baselines at 0.10 and passed. At FA <= 0.10 it detects 0.5 only."""
+    cfg, scores, rows = _fresh_case(np.r_[np.full(15, 0.85), np.full(15, 1.5)])
+    res = ur.score_fresh(cfg, scores, rows)
+    limit = cfg["target_fa"] + cfg["fa_tolerance"]
+    for x in res["hypotheses"]:
+        fa = x.get("fa_candidate_matched", x["fa_candidate"])          # the FA at which detection was credited
+        assert fa <= x["fa_baseline"] + 1e-12 and fa <= limit + 1e-12
+    assert res["passed"] == {"cue/h8": False}
+    v = res["fa_check"]["cue/h8"]["s"]
+    assert (v["threshold"], v["fa"], v["det"], v["fa_frozen"]) == (0.90, 0.10, 0.5, 0.12)    # one threshold, raised
+    assert all(x["threshold"] == 0.90 and x["det_candidate"] == 0.5 for x in res["hypotheses"])
+    # positive control: better at the matched FA -> pass, detection read at the verdict threshold
+    cfg, scores, rows = _fresh_case(np.full(30, 1.5))
+    res = ur.score_fresh(cfg, scores, rows)
+    assert res["passed"] == {"cue/h8": True}
+
+
+def test_fresh_scorer_keeps_the_frozen_threshold_when_it_already_complies():
+    cfg, scores, rows = _fresh_case(np.full(30, 1.5))
+    scores["cue/h8"][1:6] = -1.0                                         # fresh FA 0.02 at the frozen threshold
+    v = ur.score_fresh(cfg, scores, rows)["fa_check"]["cue/h8"]["s"]
+    assert v["threshold"] == 0.5 and v["fa"] == v["fa_frozen"] == 0.02 and v["ok"]
+
+
+def test_fresh_coverage_short_is_inconclusive_per_source_and_overall():
+    cfg, scores, rows = _fresh_case(np.full(30, 1.5), min_fall=31)
+    res = ur.score_fresh(cfg, scores, rows)
+    assert res["coverage"]["s"]["ok"] is False and res["coverage"]["s"]["fall_episodes"] == 30
+    assert res["verdict"]["cue/h8"] == dict(overall="INCONCLUSIVE", sources={"s": "INCONCLUSIVE"})
+    assert res["passed"] == {"cue/h8": False} and not res["hypotheses"]
+    cfg, scores, rows = _fresh_case(np.full(30, 1.5), min_surv=51)                  # surviving episodes short
+    assert ur.score_fresh(cfg, scores, rows)["verdict"]["cue/h8"]["overall"] == "INCONCLUSIVE"
+    # a planned source with no eligible row at all: the covered source passes, the candidate is still INCONCLUSIVE
+    cfg, scores, rows = _fresh_case(np.full(30, 1.5))
+    cfg["planned_fresh_sources"]["B"] = dict(kind="new recording", sha256=None, note="")
+    res = ur.score_fresh(cfg, scores, rows)
+    assert res["coverage"]["B"] == dict(fall_episodes=0, surviving_episodes=0, min_fall=10, min_surviving=20, ok=False)
+    assert res["verdict"]["cue/h8"] == dict(overall="INCONCLUSIVE", sources={"s": "PASS", "B": "INCONCLUSIVE"})
+    assert "SHORT -> INCONCLUSIVE" in ur.report_text(dict(res, kind="t15 fresh", unit="episode", target_fa=0.1,
+                                                          settings=dict(actions="policy", stride=5)))
+
+
+def test_fresh_read_validates_code_config_actors_and_sources_before_the_ledger(tmp_path, monkeypatch):
+    import policy_loop
+    wm, traces = _saved(tmp_path, monkeypatch)
+    cache, ledger = tmp_path / "cache", tmp_path / "ledger.json"
+    tsha = ur.sha256(traces[0][1])
+    rep = ur.run_dev(wm, traces, tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)
+    with pytest.raises(ValueError, match="minimum eligible"):
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nomin.json", fresh_sources=[f"src={tsha}"])
+    with pytest.raises(ValueError, match="no planned actor"):
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "noact.json", fresh_sources=["new=new:x"], min_episodes=(1, 1))
+    with pytest.raises(ValueError, match="differs from the dev run"):
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "badact.json", fresh_sources=[f"src={tsha}"],
+                  fresh_actors=["src=" + "0" * 64], min_episodes=(1, 1))
+    good = tmp_path / "good.json"
+    ur.freeze(tmp_path / "dev", ["cue/h8"], good, target_fa=0.2, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1))
+    frozen = json.loads(good.read_text())
+    assert frozen["planned_fresh_sources"]["src"]["actor_sha256"] == rep["policies"]["src"]["sha256"]
+
+    def tampered(name, edit):
+        cfg = copy.deepcopy(frozen)
+        edit(cfg)
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(cfg))
+        return path, ur.sha256(path)
+
+    cases = [("code", lambda c: c.update(code_sha256="0" * 64), "code sha256"),
+             ("incomplete", lambda c: c.pop("min_episodes"), "lacking"),
+             ("oldrule", lambda c: c["pass_rule"].pop("fa_match_tolerance"), "lacking"),
+             ("actor", lambda c: c["planned_fresh_sources"]["src"].update(actor_sha256="0" * 64), "actor sha256"),
+             ("source", lambda c: c["planned_fresh_sources"]["src"].update(sha256="f" * 64), "planned")]
+    for name, edit, msg in cases:
+        path, h = tampered(name, edit)
+        with pytest.raises(ur.Refused, match=msg):
+            ur.run_fresh(wm, traces, tmp_path / f"o_{name}", cache, path, h, ledger)
+
+    def no_repro(*a, **k):
+        raise policy_loop.PolicyMismatch("policy does not reproduce the recorded actions")
+
+    monkeypatch.setattr(policy_loop, "policy_checks", no_repro)
+    with pytest.raises(ur.Refused, match="actor check failed"):
+        ur.run_fresh(wm, traces, tmp_path / "o_repro", cache, good, ur.sha256(good), ledger)
+    assert not ledger.exists()                                           # nothing was reserved
