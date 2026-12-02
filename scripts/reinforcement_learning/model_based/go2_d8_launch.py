@@ -93,6 +93,12 @@ RULES = "proposed-2026-11-25"
 DATED = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S")
 
 
+def eval_cmd(py, checkpoint, seed, cmd, friction, out_csv, envs, steps):
+    """The D8 evaluator invocation (eval stage; also go2_d8_qualify_cells.py). Friction 1.0 = no shift."""
+    return [py, f"{RSL_REL}/eval_episode_stats.py", "--task", TASK, "--checkpoint", checkpoint, "--num_envs", envs,
+            "--num_steps", steps, "--seed", seed, "--std", ".5", "--cmd_resample_s", cmd,
+            "--friction-scale", friction, "--headless", "--out_csv", out_csv]
+
 def approval_row(log, date, time_):
     """The decisions-log row that approves the D8 launch: first cell '<date> decision', the text 'D8 launch approved'
     and '(Charbel, <time> Rome'. Returns the row; raises StageError otherwise."""
@@ -404,9 +410,8 @@ class Launch:
                       for model, run in ((self.inp("d6b_model"), S("runs")["F8"]), (wms, S("runs")["U8"]))],
             "match": [[PY, f"{AN_REL}/go2_d8_match.py", "--f8", "{F8_run_args}", "--u8", "{U8_run_args}",
                        "--expect", o / "match" / "expect.json"]],
-            "eval": [[PY, f"{RSL_REL}/eval_episode_stats.py", "--task", TASK, "--checkpoint", ck, "--num_envs", S("eval_envs"),
-                      "--num_steps", S("eval_steps"), "--seed", s, "--std", ".5", "--cmd_resample_s", cmd,
-                      "--friction-scale", S("friction"), "--headless", "--out_csv", o / "eval" / f"{tag}_cmd{cmd}_s{s}" / "episodes.csv"]
+            "eval": [eval_cmd(PY, ck, s, cmd, S("friction"), o / "eval" / f"{tag}_cmd{cmd}_s{s}" / "episodes.csv",
+                              S("eval_envs"), S("eval_steps"))
                      for cmd in ([10, 30] if S("eval_30") else [10])
                      for tag, ck in ((("F8", "{F8_policy}"), ("U8", "{U8_policy}")) +
                                      ((("D7", self.inp("d7_policy")), ("S2", self.inp("s2_policy"))) if cmd == 30 else ()))
