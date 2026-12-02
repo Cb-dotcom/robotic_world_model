@@ -39,6 +39,8 @@ Components: tilt (degrees, from the gravity vector) and angular velocity (rad/s,
                       recorded action at t), where every path has the same input - baseline of the training signal
   penalty_now+cue/h8  the proposed training signal: penalty_now + s x cue/h8, s = params.combined_scale (sd(penalty_now)
                       / sd(cue/h8) on dev rows without a fall in the label window; frozen with params)
+  penalty_now+cue_now control (dev): penalty_now + s_c x cue_now, s_c = params.control_scale (sd(penalty_now) /
+                      sd(cue_now) on the same rows): does the predicted cue add over the current state in the signal?
   stock+<X>           stock/h + scale x X (h = X's horizon; scale = sd(stock) / sd(X) on dev surviving rows); dev only
 Instability rule (fixed on dev data): tilt > 30 deg OR tilt rate > r, tilt rate = d/dt of the tilt angle when the body
   turns with the predicted angular velocity (g_dot = g x w, body frame), deg/s; r = the --rate-quantile (0.9) of the
@@ -154,8 +156,10 @@ BASE_CUE = "cue_now"
 PENALTY = "penalty_now"
 CUE = "cue/h8"
 COMBINED = f"{PENALTY}+{CUE}"
+CONTROL = f"{PENALTY}+{BASE_CUE}"   # 2 Dec review: same addition from the current state, no prediction
 BASELINES = (BASE_TILT, BASE_CUE, PENALTY)
-PLANNED = ((COMBINED, PENALTY), (CUE, BASE_CUE), (CUE, BASE_TILT))   # (a) policy-test comparison; (b) warning only
+PLANNED = ((COMBINED, PENALTY), (CUE, BASE_CUE), (CUE, BASE_TILT),   # (a) policy-test comparison; (b) warning only
+           (COMBINED, CONTROL), (CONTROL, PENALTY))                  # (c) control: prediction vs current state
 
 
 # ---------------------------------------------------------------- branch sets (#10 hook)
@@ -443,6 +447,8 @@ def all_scores(d, params):
             out[f"stock+{name}"] = out[f"stock/h{horizon_of(name)}"] + params["scales"][name] * x
     if params.get("combined_scale"):                     # absent in dev reports before 2 Dec (v2): not computed
         out[COMBINED] = d["penalty_now"] + params["combined_scale"]["scale"] * add[CUE]
+    if params.get("control_scale"):                      # absent in dev reports before the v4 rerun (2 Dec)
+        out[CONTROL] = d["penalty_now"] + params["control_scale"]["scale"] * out[BASE_CUE]
     return out
 
 
@@ -753,6 +759,11 @@ def dev_params(rows, d, rate_q, probe_l2):
         score=COMBINED, cue=CUE, scale=float(d["penalty_now"][neg].std() / sx) if sx > 0 else 0.0,
         rule="s = sd(penalty_now) / sd(cue/h8) on dev grid rows without a fall in the label window (equal spread); "
              "a policy penalty must use this s with the training penalty weight on the sum")
+    cue_now = np.maximum(d["tilt_now"] / rule["tilt_deg"], d["rate_now"] / rule["rate_deg_s"])
+    sc = cue_now[neg].std()
+    params["control_scale"] = dict(
+        score=CONTROL, cue=BASE_CUE, scale=float(d["penalty_now"][neg].std() / sc) if sc > 0 else 0.0,
+        rule="s_c = sd(penalty_now) / sd(cue_now) on the same rows (equal spread); control for the combined score")
     return params
 
 
@@ -943,6 +954,7 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
                planned_fresh_sources=plan, calibration_unit_max=cal_unit_max(scores, rows, names, unit),
                candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.split("+", 1)[-1]),
                                    scale=(rep["params"]["combined_scale"]["scale"] if c == COMBINED else
+                                          rep["params"]["control_scale"]["scale"] if c == CONTROL else
                                           rep["params"]["scales"].get(c.removeprefix("stock+")))) for c in candidates},
                thresholds=thr,
                pass_rule=dict(metric=metric, margin=margin, alpha=alpha,
@@ -1408,7 +1420,7 @@ def report_text(rep):
             top = sorted(r["auroc"].items(), key=lambda kv: -(kv[1] if kv[1] is not None else -1))[:8]
             L.append(f"  L{lead} window AUROC (top 8): " + ", ".join(f"{k} {_f(v)}" for k, v in top))
     for src, cmp in (rep.get("planned_comparisons_dev") or {}).items():
-        L.append(f"PLANNED COMPARISONS {src} (dev units, calibration thresholds; (a) earns a policy test, (b) warning only)")
+        L.append(f"PLANNED COMPARISONS {src} (dev units, calibration thresholds; (a) earns a policy test, (b) warning only, (c) control: predicted vs current cue in the signal)")
         for x in cmp:
             L.append(f"  {x['candidate']} - {x['baseline']}: det {_f(x['det_diff'])} [{_f(x['det_diff_ci'][0])}, "
                      f"{_f(x['det_diff_ci'][1])}] AUROC {_f(x['auroc_diff'])} [{_f(x['auroc_diff_ci'][0])}, "

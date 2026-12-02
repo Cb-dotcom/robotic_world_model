@@ -181,8 +181,9 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     touched = np.concatenate(seen)
     assert len(touched) and not any(ur.split_of(tsha, n, ep[t, n]) == "fresh" for t, n in touched)   # dev never reads fresh
     assert rep["policies"]["src"]["checks"]["passed"] and rep["pairs"]["src"]["pairs"] > 0
-    assert rep["table"]["src"]["fall_units"] > 0 and {"stock+vote/h4", ur.COMBINED, "cue_now", "penalty_now"} <= set(rep["table"]["src"])
+    assert rep["table"]["src"]["fall_units"] > 0 and {"stock+vote/h4", ur.COMBINED, ur.CONTROL, "cue_now", "penalty_now"} <= set(rep["table"]["src"])
     assert [(x["candidate"], x["baseline"]) for x in rep["planned_comparisons_dev"]["src"]] == list(ur.PLANNED)
+    assert rep["params"]["control_scale"]["scale"] > 0
     assert rep["params"]["combined_scale"]["scale"] > 0 and "PLANNED COMPARISONS src" in (tmp_path / "dev" / "replay_dev.txt").read_text()
     n_dev_rollouts = len(seen)
     ur.run_dev(str(wm), [("src", p)], tmp_path / "dev2", tmp_path / "cache", actions="policy", n_boot=30, target_fa=0.2)
@@ -487,12 +488,15 @@ def test_penalty_now_is_the_deployed_penalty_and_cue_now_the_current_cue():
     np.testing.assert_allclose(d["penalty_now"], epi, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(d["stock"][0], epi, rtol=1e-5, atol=1e-6)  # stock/h1 = the same up to float noise
     rule = dict(tilt_deg=30.0, rate_deg_s=50.0)
-    sc = ur.all_scores(d, dict(rule=rule, scales={}, combined_scale=dict(scale=2.0)))
+    sc = ur.all_scores(d, dict(rule=rule, scales={}, combined_scale=dict(scale=2.0), control_scale=dict(scale=3.0)))
     g, w = (tr["state"][o[:, 0], o[:, 1]][:, k].astype(np.float64) for k in (slice(6, 9), slice(3, 6)))
     np.testing.assert_allclose(sc["cue_now"], np.maximum(ur.tilt_deg(g) / 30.0, ur.tilt_rate(g, w) / 50.0), rtol=1e-5)
     np.testing.assert_allclose(sc[ur.COMBINED], sc["penalty_now"] + 2.0 * sc["cue/h8"])
+    np.testing.assert_allclose(sc[ur.CONTROL], sc["penalty_now"] + 3.0 * sc["cue_now"])   # same addition, current state
+    assert ur.baselines_of(ur.CONTROL) == ["penalty_now"] and (ur.COMBINED, ur.CONTROL) in ur.PLANNED
     assert ur.baselines_of(ur.COMBINED) == ["penalty_now"] and ur.baselines_of("cue/h8") == ["cue_now", "tilt_now"]
     assert ur.COMBINED not in ur.all_scores(d, dict(rule=rule, scales={}))   # a v2 dev report: not computed
+    assert ur.CONTROL not in ur.all_scores(d, dict(rule=rule, scales={}, combined_scale=dict(scale=2.0)))   # v3: not computed
 
 
 def test_fresh_coverage_short_is_inconclusive_per_source_and_overall():
