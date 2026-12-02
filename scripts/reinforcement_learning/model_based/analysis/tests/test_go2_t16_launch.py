@@ -1,10 +1,13 @@
 """T16 launcher: approval refusal (a D8 row does not approve T16), stage order / resume / retry / gate, the checkpoint
-stage selector (by iteration and by logged return), the run-number and seed guards, and the plan output."""
+stage selector (by iteration and by logged return), the run-number and seed guards, the plan output, the recorded
+PYTHONPATH and import check, and the recorder smoke (approval scope, output never read later, trace checks)."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 MB = Path(__file__).resolve().parents[2]
@@ -38,31 +41,39 @@ def repo(tmp_path):
         paths[name] = str(p)
     (root / "logs" / "d7eval").mkdir()
     paths["d7_eval"] = str(root / "logs" / "d7eval")
-    rsl = tmp_path / "rsl_rl_rwm"
+    fake_rsl(tmp_path / "rsl_rl_rwm")
+    log = tmp_path / "decisions-log.ai.md"
+    log.write_text("| Date | Decision | Why | Who | Source |\n|---|---|---|---|---|\n"
+                   "| 2026-11-26 decision | **D8 launch approved** (Charbel, 10:15 Rome): preflight green | x | Charbel | chat |\n"
+                   "| 2026-12-09 decision | **T16 launch approved** (Charbel, 09:30 Rome): rules 1-8 frozen | x | Charbel | chat |\n"
+                   "| 2026-12-03 decision | **T16 record smoke approved** (Charbel, 14:00 Rome): one short slot | x | Charbel | chat |\n")
+    paths["_log"] = str(log)
+    return root, paths
+
+
+def fake_rsl(rsl):
+    """A clean git checkout holding a fake rsl_rl package."""
     (rsl / "rsl_rl").mkdir(parents=True)
     (rsl / "rsl_rl" / "__init__.py").write_text("\n")
     for c in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "rsl"]):
         subprocess.run((GIT if c[0] != "init" else ["git"]) + c, cwd=rsl, check=True)
-    log = tmp_path / "decisions-log.ai.md"
-    log.write_text("| Date | Decision | Why | Who | Source |\n|---|---|---|---|---|\n"
-                   "| 2026-11-26 decision | **D8 launch approved** (Charbel, 10:15 Rome): preflight green | x | Charbel | chat |\n"
-                   "| 2026-12-09 decision | **T16 launch approved** (Charbel, 09:30 Rome): rules 1-8 frozen | x | Charbel | chat |\n")
-    paths["_log"] = str(log)
-    return root, paths
+    return rsl
 
 
 @pytest.fixture(autouse=True)
 def no_prefixes(monkeypatch):
     monkeypatch.setattr(L, "INPUTS", {k: (v[0], None) for k, v in L.INPUTS.items()})
+    monkeypatch.delenv("D8_PYTHONPATH", raising=False)
 
 
 APPROVAL = lambda paths, date="2026-12-09", time="09:30": dict(log=paths["_log"], date=date, time=time)
+SMOKE_APPROVAL = lambda paths: dict(log=paths["_log"], date="2026-12-03", time="14:00", scope="smoke")
 RECORD = "2026-12-09 09:30 T16 rules 1-8"
 
 
-def init(root, paths, approval="default", out="t16", settings=None, rule_record=RECORD):
+def init(root, paths, approval="default", out="t16", settings=None, rule_record=RECORD, rsl_root=None):
     approval = APPROVAL(paths) if approval == "default" else approval
-    return L.T16Launch.init(root / out, approval, paths, settings, rule_record, root=root)
+    return L.T16Launch.init(root / out, approval, paths, settings, rule_record, root=root, rsl_root=rsl_root)
 
 
 def fake_stages(calls, fail=None, gate=None):
@@ -83,8 +94,8 @@ def test_approval_refusal(tmp_path):
     # no approval: CPU stages run, the first GPU stage is refused
     init(root, paths, approval=None, out="cpu")
     calls = []
-    assert L.T16Launch(root / "cpu", root=root).run(stages=fake_stages(calls)) == "needs_approval:record"
-    assert calls == ["preflight", "list_checkpoints"]
+    assert L.T16Launch(root / "cpu", root=root).run(stages=fake_stages(calls)) == "needs_approval:record_smoke"
+    assert calls == ["import_check", "preflight", "list_checkpoints"]
     # D8's approval row does not approve T16; a wrong time or format is refused; GPU needs the dated rule record
     with pytest.raises(L.StageError, match="T16 launch approved"):
         init(root, paths, approval=APPROVAL(paths, "2026-11-26", "10:15"), out="a")
@@ -103,7 +114,7 @@ def test_approval_refusal(tmp_path):
     calls = []
     with pytest.raises(L.StageError, match="expected one row"):
         L.T16Launch(root / "t16", root=root).run(stages=fake_stages(calls))
-    assert calls == ["preflight", "list_checkpoints"]
+    assert calls == ["import_check", "preflight", "list_checkpoints"]
 
 
 def test_stage_order_resume_retry_and_gate(tmp_path):
@@ -111,7 +122,7 @@ def test_stage_order_resume_retry_and_gate(tmp_path):
     init(root, paths)
     launch, calls = L.T16Launch(root / "t16", root=root), []
     assert launch.run(stages=fake_stages(calls, fail="fit")) == "error:fit"
-    assert calls == ["preflight", "list_checkpoints", "record", "prepare", "fit"]
+    assert calls == ["import_check", "preflight", "list_checkpoints", "record_smoke", "record", "prepare", "fit"]
     calls.clear()
     assert launch.run(stages=fake_stages(calls)).startswith("blocked:fit") and calls == []
     (root / "t16" / "fit" / "fit.log").write_text("attempt 1\n")
@@ -225,3 +236,119 @@ def test_list_checkpoints_record_commands_and_plan(tmp_path, capsys, monkeypatch
     for stage, _ in L.STAGES:
         assert f"[{stage}]" in out
     assert "estimate ~1.5-2.8 h GPU" in out and L.TOTAL in out and "GPU stages allowed (2026-12-09 09:30)" in out
+
+
+def test_wrapper_pythonpath_is_the_recorded_rsl_root(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path)
+    other = fake_rsl(tmp_path / "elsewhere" / "rsl_rl_rwm")          # not root/../rsl_rl_rwm (D8's wrapper path)
+    man = init(root, paths, approval=None, rsl_root=other)
+    assert man["pythonpath"] == f"{L.OMNI}:{other.resolve()}" and man["rsl_rl_rwm"]["path"] == str(other.resolve())
+    launch, log = L.T16Launch(root / "t16", root=root), tmp_path / "pp.log"
+    monkeypatch.setenv("PYTHONPATH", "/shell/value")                 # the shell's PYTHONPATH is replaced
+    assert launch._run_cmd([sys.executable, "-c", "import os; print(os.environ['PYTHONPATH'])"], log, False) == 0
+    assert log.read_text().strip() == f"{L.OMNI}:{other.resolve()}"
+    monkeypatch.setenv("D8_PYTHONPATH", "/somewhere/else")            # an override not recorded at init is refused
+    with pytest.raises(L.StageError, match="not the launch's recorded PYTHONPATH"):
+        launch._run_cmd([sys.executable, "-c", "pass"], log, False)
+
+
+def test_import_check(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path)
+    monkeypatch.setenv("PY", sys.executable)                          # the wrapper's interpreter
+    rsl = (tmp_path / "rsl_rl_rwm").resolve()
+    init(root, paths, approval=None)
+    ok = L.T16Launch(root / "t16", root=root)
+    assert ok.run(stages={"import_check": ok.stage_import_check}, until="import_check") == "stopped"
+    rec = json.loads((root / "t16" / "import_check" / "import_check.json").read_text())
+    assert rec["rsl_rl_file"] == str(rsl / "rsl_rl" / "__init__.py") and rec["python"] == sys.executable
+    assert rec["rsl_rl_rwm"] == dict(path=str(rsl), head=ok.manifest["rsl_rl_rwm"]["head"])
+    assert rec["pythonpath"] == f"{L.OMNI}:{rsl}"
+    # a recorded override that puts a shadow rsl_rl first: the import resolves elsewhere and the stage fails
+    shadow = tmp_path / "shadow"
+    (shadow / "rsl_rl").mkdir(parents=True)
+    (shadow / "rsl_rl" / "__init__.py").write_text("\n")
+    monkeypatch.setenv("D8_PYTHONPATH", f"{shadow}{os.pathsep}{rsl}")
+    init(root, paths, approval=None, out="shadowed")
+    bad = L.T16Launch(root / "shadowed", root=root)
+    assert bad.manifest["pythonpath"] == f"{shadow}{os.pathsep}{rsl}"
+    assert bad.run(stages={"import_check": bad.stage_import_check}) == "error:import_check"
+    assert str(shadow / "rsl_rl" / "__init__.py") in bad.status("import_check")["note"]
+    # set at run time only: refused before anything is imported
+    monkeypatch.delenv("D8_PYTHONPATH")
+    init(root, paths, approval=None, out="late")
+    monkeypatch.setenv("D8_PYTHONPATH", f"{shadow}{os.pathsep}{rsl}")
+    late = L.T16Launch(root / "late", root=root)
+    assert late.run(stages={"import_check": late.stage_import_check}) == "error:import_check"
+    assert "not the launch's recorded PYTHONPATH" in late.status("import_check")["note"]
+
+
+def test_gpu_stages_need_the_import_check(tmp_path):
+    root, paths = repo(tmp_path)
+    init(root, paths)
+    calls = []
+    st = {k: v for k, v in fake_stages(calls).items() if k != "import_check"}
+    assert L.T16Launch(root / "t16", root=root).run(stages=st) == "needs_import_check:record_smoke"
+    assert calls == ["preflight", "list_checkpoints"]
+
+
+def test_record_smoke_approval_and_isolation(tmp_path):
+    root, paths = repo(tmp_path)
+    # a smoke row allows record_smoke only; no rule record needed; a smoke row is not a launch row and vice versa
+    man = init(root, paths, approval=SMOKE_APPROVAL(paths), out="smoke", rule_record=None)
+    assert man["gpu_allowed"] and man["approval"]["scope"] == "smoke" and "record smoke approved" in man["approval"]["row"]
+    calls = []
+    assert L.T16Launch(root / "smoke", root=root).run(stages=fake_stages(calls)) == "needs_approval:record"
+    assert calls == ["import_check", "preflight", "list_checkpoints", "record_smoke"]
+    with pytest.raises(L.StageError, match="T16 launch approved"):
+        init(root, paths, approval=dict(SMOKE_APPROVAL(paths), scope="launch"), out="x")
+    with pytest.raises(L.StageError, match="T16 record smoke approved"):
+        init(root, paths, approval=dict(APPROVAL(paths), scope="smoke"), out="x")
+    # the smoke command is the record stage's recorder, stage 1 checkpoint, tiny; no later stage reads record_smoke/
+    init(root, paths)
+    c = L.T16Launch(root / "t16", root=root).commands()
+    smoke, first = c["record_smoke"][0], c["record"][0]
+    assert smoke[:2] == first[:2] and smoke[smoke.index("--checkpoint") + 1] == f"{L.S2_RUN}/model_50.pt"
+    assert [smoke[smoke.index(f) + 1] for f in ("--num_envs", "--num_steps", "--friction-scale")] == ["4", "200", "0.3"]
+    assert [x for x in smoke if x.startswith("--")] == [x for x in first if x.startswith("--")]
+    assert smoke[-1].endswith("t16/record_smoke/smoke.npz")
+    folder = str(root / "t16" / "record_smoke")
+    assert not [k for k, v in c.items() if k != "record_smoke" for cmd in v for x in cmd if folder in x]
+
+
+def fake_trace(out, checkpoint, sha, steps=200, envs=4, drop=None):
+    meta = dict(schema="pre_reset_transitions_v1", verified_terminal_rows=0, task=L.TASK, num_envs=envs,
+                num_steps=steps, checkpoint=checkpoint, checkpoint_sha256=sha, friction_shift=dict(static=0.3))
+    arr = dict(state=np.zeros((steps, envs, 45), np.float32), next_state=np.zeros((steps, envs, 45), np.float32),
+               action=np.zeros((steps, envs, 12), np.float32), done=np.zeros((steps, envs), bool),
+               terminated=np.zeros((steps, envs), bool), time_out=np.zeros((steps, envs), bool),
+               contact=np.zeros((steps, envs, 8), np.float32), command=np.zeros((steps, envs, 3), np.float32),
+               reward_terms=np.zeros((steps, envs, 16), np.float32), metadata=json.dumps(meta))
+    arr.pop(drop, None)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, **arr)
+
+
+def test_record_smoke_stage_checks_the_trace(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path)
+    monkeypatch.chdir(root)
+    ck = (root / L.S2_RUN / "model_50.pt").resolve()
+
+    def runner(sha=None, drop=None):
+        def run(cmd, log, gpu):
+            assert gpu and cmd[1].endswith("record_pre_reset_transitions.py")
+            Path(log).write_text("[friction] verified in the simulator: x\n")
+            fake_trace(Path(cmd[cmd.index("--out") + 1]), str(ck), sha or L.sha256(ck), drop=drop)
+            return 0
+        return run
+    for out, kw, want in (("good", {}, "done"), ("badsha", dict(sha="0" * 64), "error"),
+                          ("noreward", dict(drop="reward_terms"), "error")):
+        init(root, paths, out=out)
+        la = L.T16Launch(root / out, root=root, runner=runner(**kw), gpu_free_mb=lambda: 1 << 20)
+        st = dict(fake_stages([]), list_checkpoints=la.stage_list_checkpoints, record_smoke=la.stage_record_smoke)
+        assert la.run(stages=st, until="record_smoke") == ("stopped" if want == "done" else "error:record_smoke")
+        assert la.status("record_smoke")["state"] == want
+    s = json.loads((root / "good" / "record_smoke" / "smoke.json").read_text())
+    assert s["checkpoint"] == str(ck) and s["checkpoint_sha256"] == L.sha256(ck) and s["iteration"] == 50
+    assert s["state_shape"] == [200, 4, 45]
+    assert "checkpoint_sha256" in L.T16Launch(root / "badsha", root=root).status("record_smoke")["note"]
+    assert "lacks ['reward_terms']" in L.T16Launch(root / "noreward", root=root).status("record_smoke")["note"]

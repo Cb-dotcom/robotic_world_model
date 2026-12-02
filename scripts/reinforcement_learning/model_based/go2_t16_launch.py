@@ -11,13 +11,20 @@ Subcommands:
          the file's sha256 and the dated frozen-rules record are stored; the row is re-checked before each GPU stage.
          init also records both HEADs, code hashes, every input's sha256 against its expected prefix, that the lane
          run IDs are free (and not D8's 4003 / 4004), and that no recording seed reuses a registered seed.
+         --approval-scope smoke: the row must say "T16 record smoke approved" instead; it allows record_smoke only (no
+         rule record needed). The PYTHONPATH of every stage subprocess is recorded here: omni.client.lib + --rsl-root
+         (default ../rsl_rl_rwm), or D8_PYTHONPATH if set at init; a different D8_PYTHONPATH at run time is refused.
   plan   OUT   prints the settings (C = Charbel freezes it), every stage's commands and the plan §6 wall times
   run    OUT [--until STAGE] [--retry STAGE]
   status OUT
 Stages (CPU / GPU):
+  import_check      CPU  `import rsl_rl` through the stage wrapper and interpreter must resolve to the recorded
+                         rsl_rl_rwm/rsl_rl/__init__.py (file, interpreter and rsl HEAD written); GPU stages need it done
   preflight         CPU  T16 and reused tests (none may be skipped); saved s2 / D7 10 s cells checked
   list_checkpoints  CPU  s2's training checkpoints; stage rule (C): by iteration (50, 250, 500, 1000, 2000, 3999) or
                          by logged return; stages.json (iteration, path, sha256, logged return) written before recording
+  record_smoke      GPU  the record stage's recorder on stage 1 (iteration 50), 4 x 200, x0.30, into record_smoke/ (never
+                         read by a later stage); trace validated, checkpoint path + sha256 in the metadata
   record            GPU  per stage k: one recording per friction (C: x1.0 seed 500 + k, x0.30 seed 600 + k), 64 x 2500,
                          Go2-Start-v0, 10 s commands; stage probes (C: stages 2 and 4, x0.30, seed 700 + k, 64 x 2000);
                          read-back for every shifted recording; checkpoint sha256 in the metadata; probe counts
@@ -40,6 +47,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 
@@ -50,8 +58,8 @@ if str(MB) not in sys.path:
 import go2_d8_launch as d8  # noqa: E402
 from go2_d8_launch import AN_REL, DATED, MB_REL, RSL_REL, TASK, StageError, StageGate, now, sha256  # noqa: E402
 
-STAGES = (("preflight", "cpu"), ("list_checkpoints", "cpu"), ("record", "gpu"), ("prepare", "cpu"), ("fit", "gpu"),
-          ("retrain", "gpu"), ("qualify", "cpu"), ("train", "gpu"), ("eval", "gpu"), ("score", "cpu"))
+STAGES = (("import_check", "cpu"), ("preflight", "cpu"), ("list_checkpoints", "cpu"), ("record_smoke", "gpu"),
+          ("record", "gpu"), ("prepare", "cpu"), ("fit", "gpu"), ("retrain", "gpu"), ("qualify", "cpu"), ("train", "gpu"), ("eval", "gpu"), ("score", "cpu"))
 CODE = [f"{MB_REL}/{f}" for f in ("go2_t16_launch.py", "go2_d8_launch.py", "go2_multistage_prepare.py",
                                     "go2_startup_prepare.py", "go2_d8_prepare.py", "go2_round0_prepare.py",
                                     "fit_world_model_go2_pilot_segments.py", "refit/fit_reset_per_head.py", "e1_train.py",
@@ -98,8 +106,15 @@ RESERVED_RUNS = {4003, 4004}                          # D8's F8 / U8, reserved e
 RESERVED_SEEDS = {42, 43, 101, 102, 103, 104, 202, 900, 911, 912, 913, 914, 915, 916}
 GATES = ("Q1", "Q1b", "Q2", "Q3", "Q4")
 LANE_TAG = dict(a="T16A", b="T16B")
+APPROVES = dict(launch="T16 launch approved", smoke="T16 record smoke approved")
+OMNI = "/isaac-sim/kit/extscore/omni.client.lib"
+IMPORT_CHECK = "import rsl_rl, sys; print('rsl_rl_file=' + rsl_rl.__file__); print('python=' + sys.executable)"
+SMOKE = dict(envs=4, steps=200, seed=999)             # seed outside every recording and registered seed; data never used
+SMOKE_ARRAYS = ("state", "next_state", "action", "done", "terminated", "time_out", "contact", "command", "reward_terms",
+                "metadata")
 # shortcut: the plan §6 wall times for the default settings, not rescaled when a (C) value changes
-ESTIMATE = dict(preflight="~2-5 min CPU (tests, reference check; not in plan §6)", list_checkpoints="~1 min CPU",
+ESTIMATE = dict(import_check="~10 s CPU", record_smoke="~2-4 min GPU (one simulator start-up, 4 x 200 steps)",
+                preflight="~2-5 min CPU (tests, reference check; not in plan §6)", list_checkpoints="~1 min CPU",
                 record="~25-35 min GPU (12 recordings 64 x 2500 + 2 stage probes 64 x 2000)", prepare="~10-20 min CPU",
                 fit="~1.5-2.8 h GPU (D6 89 min ... G0 166 min)", retrain="~5 min GPU", qualify="~10 min CPU",
                 train="~2.4-2.5 h GPU (lane a 6-9 min; lane b ~2.3 h)", eval="~10-40 min GPU (4 cells)",
@@ -107,14 +122,15 @@ ESTIMATE = dict(preflight="~2-5 min CPU (tests, reference check; not in plan §6
 TOTAL = "total ~5-6.5 h GPU (one overnight queue) + ~0.5 h CPU; +~77 min if s2's checkpoints are missing (plan §1)"
 
 
-def approval_row(log, date, time_):
-    """The decisions-log row that approves the T16 launch."""
+def approval_row(log, date, time_, scope="launch"):
+    """The decisions-log row that approves the T16 launch (scope launch) or only the recorder smoke (scope smoke)."""
+    what = APPROVES[scope]
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or "") or not re.fullmatch(r"\d{2}:\d{2}", time_ or ""):
         raise StageError("approval date / time must be YYYY-MM-DD and HH:MM")
     rows = [l for l in Path(log).read_text().splitlines()
-            if l.startswith(f"| {date} decision |") and "T16 launch approved" in l and f"(Charbel, {time_} Rome" in l]
+            if l.startswith(f"| {date} decision |") and what in l and f"(Charbel, {time_} Rome" in l]
     if len(rows) != 1:
-        raise StageError(f"{log}: expected one row '| {date} decision | ... T16 launch approved ... (Charbel, {time_} "
+        raise StageError(f"{log}: expected one row '| {date} decision | ... {what} ... (Charbel, {time_} "
                          f"Rome ...', found {len(rows)}")
     return rows[0]
 
@@ -222,7 +238,7 @@ class T16Launch(d8.Launch):
     # ------------------------------------------------------------ init
     @staticmethod
     def init(out, approval, paths, settings=None, rule_record=None, root=".", rsl_root=None):
-        """approval: None (CPU stages only) or dict(log=path, date=YYYY-MM-DD, time=HH:MM)."""
+        """approval: None (CPU stages only) or dict(log=path, date=YYYY-MM-DD, time=HH:MM[, scope=launch|smoke])."""
         out, root = Path(out), Path(root)
         rsl_root = Path(rsl_root) if rsl_root else (root / ".." / "rsl_rl_rwm")
         if out.exists():
@@ -235,10 +251,11 @@ class T16Launch(d8.Launch):
         check_settings(s, root)
         approved = None
         if approval is not None:
-            row = approval_row(approval["log"], approval["date"], approval["time"])
+            scope = approval.get("scope", "launch")
+            row = approval_row(approval["log"], approval["date"], approval["time"], scope)
             approved = dict(log=str(approval["log"]), log_sha256=sha256(approval["log"]), row=row,
-                            date=approval["date"], time=approval["time"])
-            if not (rule_record and DATED.match(rule_record)):
+                            date=approval["date"], time=approval["time"], scope=scope)
+            if scope == "launch" and not (rule_record and DATED.match(rule_record)):
                 raise StageError("a GPU launch needs the frozen T16 rules: a dated --rule-record 'YYYY-MM-DD HH:MM ...'")
         inputs = {}
         for name, (default, prefix) in INPUTS.items():
@@ -264,6 +281,7 @@ class T16Launch(d8.Launch):
         man = dict(protocol="T16 multi-stage Go2 dataset baseline (experiment 5c; plan of 30 Nov 2026)", created_utc=now(),
                    head=head, approval=approved, gpu_allowed=approved is not None, rule_record=rule_record,
                    rsl_rl_rwm=dict(path=str(rsl_root.resolve()), head=rsl), inputs=inputs, d7_eval=str(refs),
+                   pythonpath=os.environ.get("D8_PYTHONPATH", f"{OMNI}:{rsl_root.resolve()}"),
                    code_sha256=code, settings=s)
         (out / "launch_manifest.json").write_text(json.dumps(man, indent=1))
         return man
@@ -273,7 +291,7 @@ class T16Launch(d8.Launch):
         a = self.manifest["approval"]
         if a is None:
             raise StageError("no approval record")
-        if approval_row(a["log"], a["date"], a["time"]) != a["row"]:
+        if approval_row(a["log"], a["date"], a["time"], a["scope"]) != a["row"]:
             raise StageError("the approval row changed since launch")
 
     def _write_status(self, stage, rec):
@@ -308,8 +326,11 @@ class T16Launch(d8.Launch):
                 if retry != name:
                     return f"blocked:{name} (state {rec['state']}; rerun with --retry {name})"
                 self._archive(name)
-            if kinds[name] == "gpu" and not self.manifest["gpu_allowed"]:
+            if kinds[name] == "gpu" and not (self.manifest["gpu_allowed"] and
+                                             (self.manifest["approval"]["scope"] == "launch" or name == "record_smoke")):
                 return f"needs_approval:{name}"
+            if kinds[name] == "gpu" and (self.status("import_check") or {}).get("state") != "done":
+                return f"needs_import_check:{name}"
             self.guard()
             if kinds[name] == "gpu":
                 self.check_approval()
@@ -344,6 +365,19 @@ class T16Launch(d8.Launch):
                         f"{(str(round(r['wall_s'])) + ' s') if r.get('wall_s') is not None else '':>9s}  {r.get('note') or ''}")
         return "\n".join(rows)
 
+    def pythonpath(self):
+        """The PYTHONPATH recorded at init; D8_PYTHONPATH may only repeat it."""
+        pp, env = self.manifest["pythonpath"], os.environ.get("D8_PYTHONPATH")
+        if env is not None and env != pp:
+            raise StageError(f"D8_PYTHONPATH={env} is not the launch's recorded PYTHONPATH {pp}")
+        return pp
+
+    def _run_cmd(self, cmd, log, gpu):
+        # D8's wrapper with the recorded PYTHONPATH (D8's root/../rsl_rl_rwm ignores --rsl-root in a worktree)
+        env = dict(os.environ, PYTHONUNBUFFERED="1", CUDA_VISIBLE_DEVICES="0" if gpu else "", PYTHONPATH=self.pythonpath())
+        with open(log, "w") as f:
+            return subprocess.run(cmd, cwd=self.root, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+
     # ------------------------------------------------------------ commands
     def stage_checkpoints(self):
         """{k: path}: from stages.json once list_checkpoints ran; before that the iteration rule's paths or placeholders."""
@@ -368,6 +402,11 @@ class T16Launch(d8.Launch):
         held_recs = [r for r in recs if r[5] == "probe" or r[1] == out_k]
         probes = [r for r in recs if r[5] == "probe"]
 
+        def record(ck_path, friction, seed, envs, steps, out):          # the one recorder command (record_smoke = record)
+            return [PY, f"{RSL_REL}/record_pre_reset_transitions.py", "--task", TASK, "--checkpoint", ck_path,
+                    "--num_envs", envs, "--num_steps", steps, "--seed", seed, "--cmd_resample_s", "10",
+                    "--friction-scale", friction, "--headless", "--out", out]
+
         def train(lane):
             init = ["--init-policy-checkpoint", self.inp("s2_policy")] if lane == "a" else []
             return [PY, f"{MB_REL}/e1_train.py", "--wm-checkpoint", wms, "--penalty-weight", S("penalty_weight"),
@@ -375,6 +414,7 @@ class T16Launch(d8.Launch):
                     *init, "--max-iterations", S("lane_iterations")[lane], "--startup-resets", data / "reset_states.npz",
                     "--startup-share", "{q}", "paper_warm", S("runs")[lane], "go2_flat", "--seed", S("ppo_seed")]
         cmds = {
+            "import_check": [[PY, "-c", IMPORT_CHECK]],
             "preflight": [[PY, "-m", "pytest", "-q", *TESTS],
                           [PY, f"{AN_REL}/go2_d8_references.py", "--ref", self.manifest["d7_eval"], "--friction", S("friction"),
                            "--cmd", "10", "--expect-ckpt", f"D7={REF_PREFIX['D7']}", "--expect-ckpt", f"S2={REF_PREFIX['S2']}",
@@ -382,9 +422,9 @@ class T16Launch(d8.Launch):
                            "--out", o / "preflight" / "references.json"]],
             "list_checkpoints": [["(in-process)", "list", f"{S('s2_run')}/model_*.pt", "rule", S("stage_rule"),
                                   "->", o / "list_checkpoints" / "stages.json"]],
-            "record": [[PY, f"{RSL_REL}/record_pre_reset_transitions.py", "--task", TASK, "--checkpoint", ck[k],
-                        "--num_envs", S("envs_record"), "--num_steps", steps, "--seed", seed, "--cmd_resample_s", "10",
-                        "--friction-scale", f, "--headless", "--out", rec / f"{tag}.npz"]
+            "record_smoke": [record(ck[1], S("friction"), SMOKE["seed"], SMOKE["envs"], SMOKE["steps"],
+                                    o / "record_smoke" / "smoke.npz")],
+            "record": [record(ck[k], f, seed, S("envs_record"), steps, rec / f"{tag}.npz")
                        for tag, k, f, seed, steps, _ in recs] +
                       [[PY, f"{MB_REL}/go2_d8_prepare.py", "probe-counts", "--probe", rec / f"{tag}.npz",
                         "--out", rec / f"{tag}_counts.json"] for tag, *_ in recs],
@@ -423,8 +463,9 @@ class T16Launch(d8.Launch):
 
     def plan_text(self):
         s = self.manifest["settings"]
+        a = self.manifest["approval"]
         L = [f"T16 launch {self.out}; HEAD {self.manifest['head'][:12]}; GPU stages "
-             f"{'allowed (' + self.manifest['approval']['date'] + ' ' + self.manifest['approval']['time'] + ')' if self.manifest['gpu_allowed'] else 'NOT allowed (no T16 approval row)'}; "
+             f"{'allowed (' + a['date'] + ' ' + a['time'] + (', record_smoke only' if a['scope'] == 'smoke' else '') + ')' if self.manifest['gpu_allowed'] else 'NOT allowed (no T16 approval row)'}; "
              f"rule record {self.manifest.get('rule_record')}", "settings (C = to freeze in the decisions-log row):"]
         L += [f"  {'(C) ' if k in CHOICE else '    '}{k} = {json.dumps(v)}" for k, v in s.items()]
         L.append(f"  recordings: {len(recordings(s))} ({', '.join(f'{t}@{seed}' for t, _, _, seed, _, _ in recordings(s))})")
@@ -435,6 +476,52 @@ class T16Launch(d8.Launch):
         return "\n".join(L)
 
     # ------------------------------------------------------------ stages (outcomes read from files)
+    def stage_import_check(self):
+        code, log = self.call("import_check", "import", self.commands()["import_check"][0])
+        text = log.read_text(errors="replace")
+        got, py = re.findall(r"^rsl_rl_file=(.+)$", text, re.M), re.findall(r"^python=(.+)$", text, re.M)
+        want = Path(self.manifest["rsl_rl_rwm"]["path"]) / "rsl_rl" / "__init__.py"
+        if len(got) != 1 or Path(got[0]).resolve() != want.resolve():
+            raise StageError(f"rsl_rl imported from {got or 'nowhere'}, not the recorded {want} (exit {code}; {log})")
+        p = self.out / "import_check" / "import_check.json"
+        p.write_text(json.dumps(dict(rsl_rl_file=got[0], python=py[0] if py else None, interpreter=self.py(),
+                                     pythonpath=self.pythonpath(), rsl_rl_rwm=self.manifest["rsl_rl_rwm"]), indent=1))
+        return [p, log], f"rsl_rl from {got[0]} (rsl_rl_rwm {self.manifest['rsl_rl_rwm']['head'][:12]})"
+
+    def stage_record_smoke(self):
+        st = json.loads((self.out / "list_checkpoints" / "stages.json").read_text())["stages"][0]
+        ck = self.root / st["path"]
+        if sha256(ck) != st["sha256"]:
+            raise StageError(f"stage 1 checkpoint {st['path']} changed since list_checkpoints")
+        npz = self.out / "record_smoke" / "smoke.npz"
+        code, log = self.call("record_smoke", "smoke", self.commands()["record_smoke"][0], gpu=True, need_mb=8192)
+        if not npz.is_file():
+            raise StageError(f"the recorder wrote no {npz} (exit {code}; {log})")
+        if "[friction] verified in the simulator" not in log.read_text(errors="replace"):
+            raise StageError(f"no friction read-back in {log}")
+        import numpy as np
+        if str(MB / "analysis") not in sys.path:
+            sys.path.insert(0, str(MB / "analysis"))
+        from pre_reset_transitions import validate_trace
+        with np.load(npz, allow_pickle=False) as z:
+            missing = [k for k in SMOKE_ARRAYS if k not in z.files]
+            if missing:
+                raise StageError(f"smoke trace lacks {missing}")
+            try:
+                meta = validate_trace(z)
+            except ValueError as e:
+                raise StageError(f"smoke trace invalid: {e}") from e
+            shape = list(z["state"].shape)
+        want = dict(task=TASK, num_envs=SMOKE["envs"], num_steps=SMOKE["steps"], checkpoint=str(ck.resolve()),
+                    checkpoint_sha256=st["sha256"])
+        got = {k: meta.get(k) for k in want}
+        if got != want or shape != [SMOKE["steps"], SMOKE["envs"], 45]:
+            raise StageError(f"smoke metadata {got} / state shape {shape} != {want}")
+        p = self.out / "record_smoke" / "smoke.json"
+        p.write_text(json.dumps(dict(got, iteration=st["iteration"], state_shape=shape,
+                                     friction_shift=meta.get("friction_shift"), git_commit=meta.get("git_commit")), indent=1))
+        return [npz, log, p], f"stage 1 (iteration {st['iteration']}) recorded {SMOKE['envs']} x {SMOKE['steps']}; trace valid"
+
     def stage_preflight(self):
         c = self.commands()["preflight"]
         code, log = self.call("preflight", "tests", c[0])
@@ -642,6 +729,8 @@ def main(argv=None):
                    help="copy of the vault's decisions-log.ai.md holding the dated 'T16 launch approved' row, or 'none'")
     i.add_argument("--approval-date", default=None, help="YYYY-MM-DD of that row")
     i.add_argument("--approval-time", default=None, help="HH:MM (Rome) of that row")
+    i.add_argument("--approval-scope", default="launch", choices=tuple(APPROVES),
+                   help="launch: 'T16 launch approved' (all GPU stages); smoke: 'T16 record smoke approved' (record_smoke only)")
     i.add_argument("--rule-record", default=None, help="'YYYY-MM-DD HH:MM ...': the dated record that froze T16's rules")
     i.add_argument("--rsl-root", default=None, help="the rsl_rl_rwm checkout (default ../rsl_rl_rwm)")
     for name in list(INPUTS) + ["d7_eval"]:
@@ -684,10 +773,12 @@ def main(argv=None):
             paths = {k: getattr(a, k) for k in list(INPUTS) + ["d7_eval"]}
             settings = {k: getattr(a, k) for k in SETTINGS if hasattr(a, k)}
             settings.update(runs=dict(a=a.run_a, b=a.run_b), lane_iterations=dict(a=a.iterations_a, b=a.iterations_b))
-            appr = None if a.approval_log == "none" else dict(log=a.approval_log, date=a.approval_date, time=a.approval_time)
+            appr = None if a.approval_log == "none" else dict(log=a.approval_log, date=a.approval_date, time=a.approval_time,
+                                                              scope=a.approval_scope)
             man = T16Launch.init(a.out, appr, paths, settings, a.rule_record, rsl_root=a.rsl_root)
             print(f"[t16] launch folder {a.out}; HEAD {man['head']}; GPU stages "
-                  f"{'allowed' if man['gpu_allowed'] else 'NOT allowed (no T16 approval row)'}")
+                  f"{'NOT allowed (no T16 approval row)' if not man['gpu_allowed'] else 'allowed (record_smoke only)' if appr['scope'] == 'smoke' else 'allowed'}"
+                  f"; PYTHONPATH {man['pythonpath']}")
             return 0
         L = T16Launch(a.out)
         if L.manifest is None:
