@@ -181,7 +181,9 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     touched = np.concatenate(seen)
     assert len(touched) and not any(ur.split_of(tsha, n, ep[t, n]) == "fresh" for t, n in touched)   # dev never reads fresh
     assert rep["policies"]["src"]["checks"]["passed"] and rep["pairs"]["src"]["pairs"] > 0
-    assert rep["table"]["src"]["fall_units"] > 0 and "stock+vote/h4" in rep["table"]["src"]
+    assert rep["table"]["src"]["fall_units"] > 0 and {"stock+vote/h4", ur.COMBINED, "cue_now", "penalty_now"} <= set(rep["table"]["src"])
+    assert [(x["candidate"], x["baseline"]) for x in rep["planned_comparisons_dev"]["src"]] == list(ur.PLANNED)
+    assert rep["params"]["combined_scale"]["scale"] > 0 and "PLANNED COMPARISONS src" in (tmp_path / "dev" / "replay_dev.txt").read_text()
     n_dev_rollouts = len(seen)
     ur.run_dev(str(wm), [("src", p)], tmp_path / "dev2", tmp_path / "cache", actions="policy", n_boot=30, target_fa=0.2)
     assert len(seen) == n_dev_rollouts                                          # second dev run: all from the cache
@@ -189,11 +191,14 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
         json.loads((tmp_path / "dev" / "replay_dev.json").read_text())["table"]
 
     cfg = tmp_path / "frozen.json"
-    h = ur.freeze(tmp_path / "dev", ["stock+vote/h4", "cue/h8"], cfg, target_fa=0.2, fresh_sources=[f"src={tsha}"],
-                  min_episodes=(1, 1))
+    h = ur.freeze(tmp_path / "dev", [ur.COMBINED, "cue/h8"], cfg, target_fa=0.2, fresh_sources=[f"src={tsha}"],
+                  min_episodes=(1, 1), fa_match_tolerance=0.05)
     assert h == ur.sha256(cfg)
     frozen = json.loads(cfg.read_text())
-    assert set(frozen["thresholds"]) == {"stock+vote/h4", "cue/h8", "stock/h4", "stock/h8", "tilt_now"}
+    assert set(frozen["thresholds"]) == {ur.COMBINED, "cue/h8", "penalty_now", "cue_now", "tilt_now"}
+    assert frozen["candidates"][ur.COMBINED] == dict(baselines=["penalty_now"], horizon=8,
+                                                     scale=frozen["params"]["combined_scale"]["scale"])
+    assert frozen["candidates"]["cue/h8"]["baselines"] == ["cue_now", "tilt_now"] and frozen["fa_match_tolerance"] == 0.05
     assert frozen["read_before_fresh"][tsha]["splits"] == ["cal", "dev"] and frozen["fa_tolerance"] == 0.02
     assert frozen["planned_fresh_sources"]["src"]["kind"] == "fresh split of a dev trace"
     ledger = tmp_path / "ledger.json"
@@ -201,15 +206,15 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f0", tmp_path / "cache", cfg, "0" * 64, ledger)
     assert not ledger.exists()
     res = ur.run_fresh(str(wm), [("src", p)], tmp_path / "f1", tmp_path / "cache", cfg, h, ledger)
-    assert set(res["passed"]) == {"stock+vote/h4", "cue/h8"}
-    assert len(res["hypotheses"]) == 4 and all("rejected_holm" in x for x in res["hypotheses"])
+    assert set(res["passed"]) == {ur.COMBINED, "cue/h8"}
+    assert len(res["hypotheses"]) == len(res["secondary"]) == 3 and all("rejected_holm" in x for x in res["hypotheses"])
     assert set(res["fa_check"]["cue/h8"]) == {"src"} and "FA LIMIT cue/h8 [src]" in (tmp_path / "f1" / "replay_fresh.txt").read_text()
     with pytest.raises(ur.Refused, match="already read"):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f2", tmp_path / "cache", cfg, h, ledger)
     with pytest.raises(FileExistsError):                                       # the frozen config is never overwritten
-        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1))
+        ur.freeze(tmp_path / "dev", ["cue/h8"], cfg, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1), fa_match_tolerance=0.05)
     with pytest.raises(ValueError, match="planned fresh sources"):
-        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nofresh.json", min_episodes=(1, 1))
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nofresh.json", min_episodes=(1, 1), fa_match_tolerance=0.05)
 
 
 def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_limit(tmp_path, monkeypatch):
@@ -226,7 +231,7 @@ def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_li
     tsha, csha = ur.sha256(p), ur.sha256(copy_)
     assert tsha != csha
     psha = ur.run_dev(str(wm), [("src", p)], tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)["policies"]["src"]["sha256"]
-    mins = dict(min_episodes=(1, 1))
+    mins = dict(min_episodes=(1, 1), fa_match_tolerance=0.05)
     fr = lambda cfg, h, traces, out, fresh=(), ledger="ledger.json": ur.run_fresh(
         str(wm), traces, tmp_path / out, cache, cfg, h, tmp_path / ledger, fresh_traces=fresh)
     # 1. a dev-read trace given whole as a fresh trace
@@ -259,9 +264,9 @@ def test_fresh_read_refuses_old_copied_or_missing_sources_and_enforces_the_fa_li
     c5.write_text(json.dumps(cfg))
     res = fr(c5, ur.sha256(c5), [("src", p)], "o6", ledger="ledger5.json")
     v = res["fa_check"]["cue/h8"]["src"]
-    assert v["det_frozen"] == 1.0 and v["fa_frozen"] == 1.0 and not v["ok"] and res["passed"] == {"cue/h8": False}
+    assert v["det"] == 1.0 and v["fa"] == 1.0 and not v["ok"] and res["passed"] == {"cue/h8": False}
     assert res["verdict"]["cue/h8"] == dict(overall="FAIL", sources={"src": "FAIL"})
-    assert all(x["fa_candidate"] <= x["fa_baseline"] + 1e-12 for x in res["hypotheses"])   # compared at matched realized FA
+    assert all(x["fa_candidate"] <= x["fa_baseline"] + 1e-12 for x in res["secondary"])    # secondary: matched realized FA
 
 
 def test_scores_use_scoring_time_information_only(tmp_path):
@@ -381,12 +386,12 @@ def test_calibrate_scale_respects_the_cap(tmp_path, monkeypatch):
     ur.run_dev(wm, traces, tmp_path / "dev_sh", tmp_path / "cache", **kw)
     ur.run_dev(wm, traces, tmp_path / "dev_man", tmp_path / "cache", branch=dict(kind="perturbed", scale=0.01), **kw)
     with pytest.raises(ValueError, match="calibrate-scale"):
-        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json", fresh_sources=fresh, min_episodes=(1, 1))
+        ur.freeze(tmp_path / "dev_man", ["cue/h8"], tmp_path / "cfg_man.json", fresh_sources=fresh, min_episodes=(1, 1), fa_match_tolerance=0.05)
     r = ur.run_dev(wm, traces, tmp_path / "dev_cal", tmp_path / "cache",
                    branch=dict(kind="perturbed", scale_file=tmp_path / "scale.json"), **kw)
     b = r["model"]["branch"]
     assert b["scale"] == rep["scale"] and b["calibration"]["sha256"] == ur.sha256(tmp_path / "scale.json")
-    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json", fresh_sources=fresh, min_episodes=(1, 1))
+    ur.freeze(tmp_path / "dev_cal", ["cue/h8"], tmp_path / "cfg.json", fresh_sources=fresh, min_episodes=(1, 1), fa_match_tolerance=0.05)
     frozen = json.loads((tmp_path / "cfg.json").read_text())
     assert frozen["model"]["branch"]["scale"] == rep["scale"]
     assert frozen["read_before_fresh"][ur.sha256(traces[0][1])]["splits"] == ["cal", "dev"]   # dev run + calibration
@@ -394,11 +399,10 @@ def test_calibrate_scale_respects_the_cap(tmp_path, monkeypatch):
     assert "[1] perturbed" in text and "stock/h8" in text
 
 
-# ---------------------------------------------------------------- fresh scorer: one verdict threshold, coverage
-def _fresh_case(fall_cand, n_surv=50, src="s", min_fall=10, min_surv=20):
+# ---------------------------------------------------------------- fresh scorer: calibration-fixed thresholds, coverage
+def _fresh_case(fall_cand, n_surv=50, src="s", min_fall=10, min_surv=20, tol=0.02):
     """One fresh source, unit = episode, one row per episode. Fresh surviving maxima of the candidate: 6 of 50 above
-    the frozen threshold 0.5 (realized FA 0.12 = the limit 0.1 + 0.02); stock / tilt_now: 5 of 50 (FA 0.10).
-    Calibration maxima of the candidate put its old re-threshold to FA 0.10 still below every fresh alarm."""
+    the frozen threshold 0.5 (realized FA 0.12 = the limit 0.1 + 0.02); stock / tilt_now: 5 of 50 (FA 0.10)."""
     fall_cand = np.asarray(fall_cand, float)
     n_f = len(fall_cand)
     neg_c = np.r_[[1.0, 0.98, 0.96, 0.94, 0.92, 0.90], np.full(n_surv - 6, -1.0)]
@@ -411,41 +415,84 @@ def _fresh_case(fall_cand, n_surv=50, src="s", min_fall=10, min_surv=20):
                 outcome=np.array(["timeout"] * n_surv + ["fall"] * n_f), lead=np.r_[np.full(n_surv, -1), np.full(n_f, 10)],
                 source=np.full(n, src), split=np.full(n, "fresh"), label=np.r_[np.zeros(n_surv), np.ones(n_f)].astype(int),
                 stride=5)
-    cfg = dict(target_fa=0.1, fa_tolerance=0.02, unit="episode", n_boot=300, seed=0,
+    cfg = dict(target_fa=0.1, fa_tolerance=0.02, fa_match_tolerance=tol, unit="episode", n_boot=300, seed=0,
                thresholds={"cue/h8": 0.5, "stock/h8": 0.5, "tilt_now": 0.5},
-               calibration_unit_max={"cue/h8": np.linspace(-1, 0.6, 100).tolist()},
                candidates={"cue/h8": dict(baselines=["stock/h8", "tilt_now"])},
-               pass_rule=dict(metric="det", margin=0.0, alpha=0.05, fa_match_tolerance=0.0),
+               pass_rule=dict(metric="det", margin=0.0, alpha=0.05),
                min_episodes=dict(fall=min_fall, surviving=min_surv),
                planned_fresh_sources={src: dict(kind="new recording", sha256=None, note="")})
     return cfg, scores, rows
 
 
-def test_fresh_scorer_credits_detection_only_at_the_verdict_threshold():
-    """Reproduces the false pass of c048f8f: the candidate is within the FA limit (0.12) at its frozen threshold, the
-    baselines are at 0.10, and the old matched re-threshold (on calibration maxima) still gives fresh FA 0.12, so
-    detection 1.0 at FA 0.12 was compared with baselines at 0.10 and passed. At FA <= 0.10 it detects 0.5 only."""
-    cfg, scores, rows = _fresh_case(np.r_[np.full(15, 0.85), np.full(15, 1.5)])
+def test_primary_reads_fresh_units_at_the_calibration_thresholds_and_needs_matched_fa():
+    """Fresh labels never move a threshold. The candidate is within the FA limit (0.12) at its frozen threshold and
+    detects every fall there; the baselines are at FA 0.10. With fa_match_tolerance 0 the comparison is INCONCLUSIVE;
+    with 0.02 it is read (PASS). The matched-rate secondary (threshold raised to FA 0.10) detects 0.5 only: reported,
+    no verdict."""
+    falls = np.r_[np.full(15, 0.85), np.full(15, 1.5)]
+    cfg, scores, rows = _fresh_case(falls, tol=0.0)
     res = ur.score_fresh(cfg, scores, rows)
-    limit = cfg["target_fa"] + cfg["fa_tolerance"]
-    for x in res["hypotheses"]:
-        fa = x.get("fa_candidate_matched", x["fa_candidate"])          # the FA at which detection was credited
-        assert fa <= x["fa_baseline"] + 1e-12 and fa <= limit + 1e-12
-    assert res["passed"] == {"cue/h8": False}
+    assert all(x["threshold"] == 0.5 and x["det_candidate"] == 1.0 and x["fa_candidate"] == 0.12 for x in res["hypotheses"])
+    assert [x["outcome"] for x in res["hypotheses"]] == ["INCONCLUSIVE"] * 2
+    assert res["verdict"]["cue/h8"] == dict(overall="INCONCLUSIVE", sources={"s": "INCONCLUSIVE"})
+    cfg, scores, rows = _fresh_case(falls)
+    res = ur.score_fresh(cfg, scores, rows)
+    assert [x["outcome"] for x in res["hypotheses"]] == ["PASS"] * 2 and res["passed"] == {"cue/h8": True}
     v = res["fa_check"]["cue/h8"]["s"]
-    assert (v["threshold"], v["fa"], v["det"], v["fa_frozen"]) == (0.90, 0.10, 0.5, 0.12)    # one threshold, raised
-    assert all(x["threshold"] == 0.90 and x["det_candidate"] == 0.5 for x in res["hypotheses"])
-    # positive control: better at the matched FA -> pass, detection read at the verdict threshold
-    cfg, scores, rows = _fresh_case(np.full(30, 1.5))
+    assert (v["threshold"], v["fa"], v["det"], v["ok"]) == (0.5, 0.12, 1.0, True)
+    sec = {x["baseline"]: x for x in res["secondary"]}
+    assert all((x["threshold"], x["fa_candidate"], x["det_candidate"]) == (0.90, 0.10, 0.5) for x in sec.values())
+    assert sec["stock/h8"]["diff"] == pytest.approx(-0.1) and not any(x["rejected_holm"] for x in sec.values())
+    lo, hi = sec["stock/h8"]["threshold_ci"]
+    assert lo < hi                                         # the matched threshold is chosen again in every resample
+    # a baseline over the FA limit: that comparison is INCONCLUSIVE, the source too
+    scores["stock/h8"][5:7] = 1.0                          # stock FA 0.10 -> 0.14 > 0.12
     res = ur.score_fresh(cfg, scores, rows)
-    assert res["passed"] == {"cue/h8": True}
+    out = {x["baseline"]: x["outcome"] for x in res["hypotheses"]}
+    assert out == {"stock/h8": "INCONCLUSIVE", "tilt_now": "PASS"} and res["verdict"]["cue/h8"]["overall"] == "INCONCLUSIVE"
+    # a comparable comparison that is lost decides FAIL even when another is INCONCLUSIVE
+    cfg, scores, rows = _fresh_case(np.full(30, -2.0))
+    scores["stock/h8"][5:7] = 1.0
+    assert ur.score_fresh(cfg, scores, rows)["verdict"]["cue/h8"]["overall"] == "FAIL"
 
 
-def test_fresh_scorer_keeps_the_frozen_threshold_when_it_already_complies():
+def test_secondary_keeps_the_frozen_threshold_when_it_already_complies():
     cfg, scores, rows = _fresh_case(np.full(30, 1.5))
     scores["cue/h8"][1:6] = -1.0                                         # fresh FA 0.02 at the frozen threshold
-    v = ur.score_fresh(cfg, scores, rows)["fa_check"]["cue/h8"]["s"]
-    assert v["threshold"] == 0.5 and v["fa"] == v["fa_frozen"] == 0.02 and v["ok"]
+    res = ur.score_fresh(cfg, scores, rows)
+    v = res["fa_check"]["cue/h8"]["s"]
+    assert v["threshold"] == 0.5 and v["fa"] == 0.02 and v["ok"]
+    assert all(x["threshold"] == 0.5 and x["fa_candidate"] == 0.02 for x in res["secondary"])
+    assert not any(x["comparable"] for x in res["hypotheses"])            # 0.02 vs 0.10: FA not matched
+
+
+def test_weighted_threshold_matches_the_unweighted_rule():
+    rng = np.random.default_rng(1)
+    for n, target in ((200, 0.1), (37, 0.2), (10, 0.0), (10, 1.0)):
+        v = np.round(rng.normal(size=n), 1)                               # ties included
+        assert ur.threshold_at_fa_w(v, np.ones(n), target) == ur.threshold_at_fa(v, target)
+        w = rng.integers(0, 4, n)
+        assert ur.threshold_at_fa_w(v, w, target) == ur.threshold_at_fa(np.repeat(v, w), target)
+
+
+def test_penalty_now_is_the_deployed_penalty_and_cue_now_the_current_cue():
+    from pre_reset_transitions import gather
+    model = real_model()
+    tr = random_trace(T=300, N=4, falls=((200, 0), (250, 2)), timeouts=())
+    o = _grid_origins(tr)
+    d = ur.derive(ur.rollout(model, STATS, tr, o), STATS, 0.02)
+    xs, xa = (torch.from_numpy(gather(tr[k], o, -31, 1)).float() for k in ("state", "action"))
+    model.reset()
+    epi = model(xs, xa)[2].detach().numpy()                                     # SystemDynamicsEnsemble.forward, identity stats
+    np.testing.assert_allclose(d["penalty_now"], epi, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(d["stock"][0], epi, rtol=1e-5, atol=1e-6)  # stock/h1 = the same up to float noise
+    rule = dict(tilt_deg=30.0, rate_deg_s=50.0)
+    sc = ur.all_scores(d, dict(rule=rule, scales={}, combined_scale=dict(scale=2.0)))
+    g, w = (tr["state"][o[:, 0], o[:, 1]][:, k].astype(np.float64) for k in (slice(6, 9), slice(3, 6)))
+    np.testing.assert_allclose(sc["cue_now"], np.maximum(ur.tilt_deg(g) / 30.0, ur.tilt_rate(g, w) / 50.0), rtol=1e-5)
+    np.testing.assert_allclose(sc[ur.COMBINED], sc["penalty_now"] + 2.0 * sc["cue/h8"])
+    assert ur.baselines_of(ur.COMBINED) == ["penalty_now"] and ur.baselines_of("cue/h8") == ["cue_now", "tilt_now"]
+    assert ur.COMBINED not in ur.all_scores(d, dict(rule=rule, scales={}))   # a v2 dev report: not computed
 
 
 def test_fresh_coverage_short_is_inconclusive_per_source_and_overall():
@@ -474,13 +521,18 @@ def test_fresh_read_validates_code_config_actors_and_sources_before_the_ledger(t
     rep = ur.run_dev(wm, traces, tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2)
     with pytest.raises(ValueError, match="minimum eligible"):
         ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nomin.json", fresh_sources=[f"src={tsha}"])
+    with pytest.raises(ValueError, match="fa_match_tolerance"):
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "nomatch.json", fresh_sources=[f"src={tsha}"], min_episodes=(1, 1))
+    with pytest.raises(ValueError, match="not a candidate"):
+        ur.freeze(tmp_path / "dev", ["penalty_now"], tmp_path / "base.json", fresh_sources=[f"src={tsha}"],
+                  min_episodes=(1, 1), fa_match_tolerance=0.05)
     with pytest.raises(ValueError, match="no planned actor"):
-        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "noact.json", fresh_sources=["new=new:x"], min_episodes=(1, 1))
+        ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "noact.json", fresh_sources=["new=new:x"], min_episodes=(1, 1), fa_match_tolerance=0.05)
     with pytest.raises(ValueError, match="differs from the dev run"):
         ur.freeze(tmp_path / "dev", ["cue/h8"], tmp_path / "badact.json", fresh_sources=[f"src={tsha}"],
-                  fresh_actors=["src=" + "0" * 64], min_episodes=(1, 1))
+                  fresh_actors=["src=" + "0" * 64], min_episodes=(1, 1), fa_match_tolerance=0.05)
     good = tmp_path / "good.json"
-    ur.freeze(tmp_path / "dev", ["cue/h8"], good, target_fa=0.2, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1))
+    ur.freeze(tmp_path / "dev", ["cue/h8"], good, target_fa=0.2, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1), fa_match_tolerance=0.05)
     frozen = json.loads(good.read_text())
     assert frozen["planned_fresh_sources"]["src"]["actor_sha256"] == rep["policies"]["src"]["sha256"]
 
@@ -493,7 +545,8 @@ def test_fresh_read_validates_code_config_actors_and_sources_before_the_ledger(t
 
     cases = [("code", lambda c: c.update(code_sha256="0" * 64), "code sha256"),
              ("incomplete", lambda c: c.pop("min_episodes"), "lacking"),
-             ("oldrule", lambda c: c["pass_rule"].pop("fa_match_tolerance"), "lacking"),
+             ("oldrule", lambda c: c.pop("fa_match_tolerance"), "lacking"),
+             ("nosecondary", lambda c: c["pass_rule"].pop("secondary"), "lacking"),
              ("actor", lambda c: c["planned_fresh_sources"]["src"].update(actor_sha256="0" * 64), "actor sha256"),
              ("source", lambda c: c["planned_fresh_sources"]["src"].update(sha256="f" * 64), "planned")]
     for name, edit, msg in cases:

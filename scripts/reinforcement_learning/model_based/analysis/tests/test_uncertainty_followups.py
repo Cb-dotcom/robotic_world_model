@@ -47,7 +47,7 @@ def _all_dev(seen, sha):
 
 
 def test_fa_events_groups_on_recorded_tilt_and_falls():
-    T, N = 400, 3
+    T, N = 400, 4
     tr = random_trace(T=T, N=N, falls=((300, 0),), timeouts=(), seed=0)
     tr["state"][..., 0:6] = 0
     tr["state"][..., 6:9] = [0, 0, -1]
@@ -57,15 +57,43 @@ def test_fa_events_groups_on_recorded_tilt_and_falls():
     cmd[250:, 1, 0] = 0.6                      #        change of size 0.1 at 250, calm -> non-fall
     cmd[120:, 2, 0] = 0.9                      # env 2: change of size 0.9 at 120, calm -> non-fall (nearest to the fall)
     cmd[380:, 2, 0] = 0.0                      #        change at 380: follow-up not observed -> dropped
+    cmd[100:, 3, 0] = 0.4                      # env 3: change at 100, tilted 25 deg from 180 to the window end
     tr["command"] = cmd
     a = np.radians(25)
-    tr["state"][150, 1, 6:9] = [np.sin(a), 0, -np.cos(a)]
-    sha = _dev_sha([(0, 0), (1, 0), (2, 0)])
+    tr["state"][150, 1, 6:9] = [np.sin(a), 0, -np.cos(a)]   # one row, then 50 calm rows: recovered
+    tr["state"][180:201, 3, 6:9] = [np.sin(a), 0, -np.cos(a)]   # no stable rows left in the window: unresolved
+    sha = _dev_sha([(0, 0), (1, 0), (2, 0), (3, 0)])
     ev = uf.match_nonfalls(uf.fa_events(tr, sha))
     got = {(x["n"], x["c"]): x["group"] for x in ev}
-    assert got == {(0, 220): "fall", (1, 100): "near_fall", (1, 250): "nonfall", (2, 120): "matched_nonfall"}
-    near = next(x for x in ev if x["group"] == "near_fall")
+    assert got == {(0, 220): "fall", (1, 100): "recovered_near_fall", (1, 250): "nonfall", (2, 120): "matched_nonfall",
+                   (3, 100): "unresolved_near_fall"}
+    near = next(x for x in ev if x["group"] == "recovered_near_fall")
     assert near["peak_tilt"] == pytest.approx(25.0, abs=1e-4)
+    # recovery needs RECOVER_ROWS consecutive stable rows after the last near-fall row
+    tilt, rate = np.zeros(60), np.zeros(60)
+    tilt[10] = 25
+    hi = tilt >= uf.NEAR_TILT_DEG
+    assert uf.recovered(tilt, rate, hi)
+    tilt[11::uf.RECOVER_ROWS - 1] = uf.STABLE_TILT_DEG          # interrupted every RECOVER_ROWS - 1 rows
+    assert not uf.recovered(tilt, rate, hi)
+
+
+def test_fa_signed_components_do_not_cancel_a_direction_reversal():
+    sm = np.zeros(45)
+    stats = dict(state_mean=sm, state_std=np.ones(45))
+    fed = np.zeros((ur.H, 2, 1, 45))
+    fed[..., 0] = 0.5                                          # predicted vx +0.5
+    fed[..., 8] = -1.0
+    tr = dict(next_state=np.zeros((20, 1, 45)))
+    tr["next_state"][..., 0] = -0.5                            # recorded vx -0.5: same speed, opposite direction
+    tr["next_state"][..., 8] = -1.0
+    e = uf.signed_errors(dict(fed=fed), tr, np.array([[5, 0]]), stats, [[-1.0, 0.0]])
+    assert np.allclose(e["velocity"], 0) and np.allclose(e["vx"], 1.0) and np.allclose(e["v_along"], -1.0)
+
+
+def test_episode_bootstrap_resamples_episodes_together():
+    W = uf.episode_weights(["a", "a", "b", "c"], 200)
+    assert (W[:, 0] == W[:, 1]).all() and (W[:, [0, 2, 3]].sum(1) == 3).all()       # 3 episodes drawn 3 times
 
 
 def test_fa_perfect_model_gives_zero_signed_errors_on_dev_rows_only(tmp_path, monkeypatch):
@@ -84,6 +112,8 @@ def test_fa_perfect_model_gives_zero_signed_errors_on_dev_rows_only(tmp_path, mo
     assert res["s"]["events"]["fall"] > 0 and _all_dev(seen, sha)
     vals = [v for cell in res["s"]["offsets"].values() for v in cell.values()]
     assert vals and all(abs(v["signed_head_mean"]) < 1e-3 and abs(v["signed_mean_path"]) < 1e-3 for v in vals)
+    con = [v for cell in res["s"]["contrasts"].values() for v in cell.values()]
+    assert con and all(abs(v["diff"]) < 1e-3 and max(map(abs, v["ci"])) < 1e-3 for v in con)
 
 
 def test_fb_second_most_unstable_known_answer_and_cue_identity():

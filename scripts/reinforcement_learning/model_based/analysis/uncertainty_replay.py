@@ -31,7 +31,15 @@ Components: tilt (degrees, from the gravity vector) and angular velocity (rad/s,
                       features only (current tilt and |ang vel|; mean-path tilt, tilt rate and |ang vel| at steps 1, 4,
                       8); no disagreement inside. Label: a fall (terminated, not timed out) at lead 10..25 rows after t
   tilt_now            current body tilt at row t (recorded; also the current imagined state) - baseline
-  stock+<X>           stock/h + scale x X (h = X's horizon; scale = sd(stock) / sd(X) on dev surviving rows)
+  cue_now             current tilt + rotation cue: max(tilt_now / tilt_threshold, tilt rate now / rate_threshold) from
+                      the recorded gravity and angular velocity at row t, same rule as cue/h - baseline of the cues
+  penalty_now         the deployed training penalty (envs/base.py: uncertainty_penalty_weight x epistemic_uncertainty
+                      x step_dt; SystemDynamicsEnsemble.forward: sum over the 45 normalized dims of the std over heads,
+                      ddof 1) for the step taken at row t: model step 1 from the recorded history (rows t-31 .. t,
+                      recorded action at t), where every path has the same input - baseline of the training signal
+  penalty_now+cue/h8  the proposed training signal: penalty_now + s x cue/h8, s = params.combined_scale (sd(penalty_now)
+                      / sd(cue/h8) on dev rows without a fall in the label window; frozen with params)
+  stock+<X>           stock/h + scale x X (h = X's horizon; scale = sd(stock) / sd(X) on dev surviving rows); dev only
 Instability rule (fixed on dev data): tilt > 30 deg OR tilt rate > r, tilt rate = d/dt of the tilt angle when the body
   turns with the predicted angular velocity (g_dot = g x w, body frame), deg/s; r = the --rate-quantile (0.9) of the
   mean-path tilt rate at step 1 on dev rows without a fall in the label window.
@@ -62,8 +70,8 @@ Freeze and one-shot confirmation:
             per-episode content hashes of state / action / next_state), the planned fresh sources (--fresh-source
             NAME=SHA256 for the fresh split of a dev trace or a known new file, NAME=new:NOTE for a recording still to
             be made) with their planned actors (--fresh-actor), the calibration unit maxima (reference only),
-            fa_tolerance (0.02 absolute), fa_match_tolerance and min_episodes (fall, surviving). It refuses
-            recorded actions (they are future information).
+            fa_tolerance (0.02 absolute), fa_match_tolerance (required) and min_episodes (fall, surviving). It
+            refuses recorded actions (they are future information) and a baseline as a candidate.
   fresh     run --split fresh needs --config and --config-sha256 equal to the file's sha256; the model, branch set and
             rollout settings must match the config. The traces given must be exactly the planned fresh sources (none
             missing, none extra). A trace read before (by sha256) is refused as --fresh-trace and as a new recording;
@@ -75,14 +83,17 @@ Freeze and one-shot confirmation:
             uses the dev run's policy) or that fails its reproduction check.
             Coverage: each planned source needs >= min_episodes (fall, surviving) eligible episodes (fall units,
             surviving episodes with a unit), else that source and the candidate overall are INCONCLUSIVE.
-            One verdict threshold per candidate and source: the frozen threshold, raised (never lowered) to the
-            smallest threshold whose realized FA on the source's fresh surviving units is <= allowed = min(target +
-            fa_tolerance, each baseline's realized FA + fa_match_tolerance). Detection, FA and the bootstrap of the
-            candidate are all read at it. The frozen threshold must also keep the realized FA <= target +
-            fa_tolerance (calibration transfer), else FAIL. One-sided paired bootstrap p-values for candidate -
-            baseline (both baselines, every covered source) get a Holm correction over all those hypotheses; a source
-            passes if its FA check holds and all its hypotheses are rejected; the candidate passes if every planned
-            source passes.
+            Baselines: penalty_now+X vs penalty_now (the comparison that earns a policy test); a warning score vs
+            cue_now and tilt_now (a warning question only).
+            PRIMARY: every threshold is the frozen one (calibration split only); fresh labels never move it. Detection,
+            FA and AUROC of candidate and baseline are read on fresh units at their frozen thresholds. The candidate's
+            realized FA must stay <= target + fa_tolerance (calibration transfer), else FAIL. A comparison is
+            INCONCLUSIVE if the baseline's FA is over that limit or |FA candidate - FA baseline| > fa_match_tolerance.
+            One-sided paired bootstrap p-values (every planned hypothesis, every covered source) get one Holm
+            correction; a source passes if its FA check holds and every hypothesis is comparable and rejected; the
+            candidate passes if every planned source passes.
+            SECONDARY (reported, never a verdict): matched-rate detection, the candidate threshold chosen at the
+            baseline's FA inside every bootstrap resample (matched_rate); its own Holm family.
 Cache: rollouts are saved to <cache>/<key>.npz, key = sha256 of (model sha256, branch set, trace sha256, rows, horizon,
   actions, policy sha256, cache version); a rerun loads them.
 Branch sets (#10 trunk probe; --branch-set), all read with the same rows, histories, actions, rollout geometry (mean
@@ -139,6 +150,12 @@ COMPS = ("tilt", "ang_vel")
 TILT_THR = 30.0
 SPLIT_FRAC = (0.5, 0.25)            # dev, cal; the rest is fresh
 BASE_TILT = "tilt_now"
+BASE_CUE = "cue_now"
+PENALTY = "penalty_now"
+CUE = "cue/h8"
+COMBINED = f"{PENALTY}+{CUE}"
+BASELINES = (BASE_TILT, BASE_CUE, PENALTY)
+PLANNED = ((COMBINED, PENALTY), (CUE, BASE_CUE), (CUE, BASE_TILT))   # (a) policy-test comparison; (b) warning only
 
 
 # ---------------------------------------------------------------- branch sets (#10 hook)
@@ -344,6 +361,8 @@ def derive(ro, stats, dt):
     sd = _sd
     return dict(tilt=tilt_deg(g), rate=tilt_rate(g, w), wn=np.linalg.norm(w, axis=-1), w=w,
                 tilt_now=tilt_deg(now[:, 6:9]), wn_now=np.linalg.norm(now[:, 3:6], axis=-1),
+                rate_now=tilt_rate(now[:, 6:9], now[:, 3:6]),
+                penalty_now=ro["u_sum"][0, 0],       # step 1 from the recorded history: every path has the same input
                 dis_mean={"tilt": sd(tilt_deg(mh[..., 3:6]), 1), "ang_vel": sd(mh[..., 0:3], 1).sum(-1)},
                 dis_paths={"tilt": sd(tilt_deg(g[:, 1:]), 1), "ang_vel": sd(w[:, 1:], 1).sum(-1)},
                 stock=ro["u_sum"][:, 1:].mean(1))
@@ -410,7 +429,9 @@ def horizon_of(name):
 
 def all_scores(d, params):
     """Every score {name: [W]} from derived quantities and the dev-fixed parameters (rule, scales, probe)."""
-    out = {BASE_TILT: d["tilt_now"]}
+    rule = params["rule"]
+    out = {BASE_TILT: d["tilt_now"], PENALTY: d["penalty_now"],
+           BASE_CUE: np.maximum(d["tilt_now"] / rule["tilt_deg"], d["rate_now"] / rule["rate_deg_s"])}
     for h in STEPS:
         out[f"stock/h{h}"] = d["stock"][:h].mean(0)
     add = additions(d, params["rule"])
@@ -420,11 +441,19 @@ def all_scores(d, params):
     for name, x in add.items():
         if name in params.get("scales", {}):
             out[f"stock+{name}"] = out[f"stock/h{horizon_of(name)}"] + params["scales"][name] * x
+    if params.get("combined_scale"):                     # absent in dev reports before 2 Dec (v2): not computed
+        out[COMBINED] = d["penalty_now"] + params["combined_scale"]["scale"] * add[CUE]
     return out
 
 
 def baselines_of(name):
-    return [f"stock/h{horizon_of(name.removeprefix('stock+'))}", BASE_TILT]
+    """penalty_now + X (a training signal) vs the deployed penalty; stock + X vs stock (dev only); a warning score
+    vs the current tilt + rotation cue and the current tilt."""
+    if name.startswith(PENALTY + "+"):
+        return [PENALTY]
+    if name.startswith("stock+"):
+        return [f"stock/h{horizon_of(name.removeprefix('stock+'))}", BASE_TILT]
+    return [BASE_CUE, BASE_TILT]
 
 
 # ---------------------------------------------------------------- statistics
@@ -719,6 +748,11 @@ def dev_params(rows, d, rate_q, probe_l2):
             continue
         sx = x[neg].std()
         params["scales"][name] = float(d["stock"][:horizon_of(name)].mean(0)[neg].std() / sx) if sx > 0 else 0.0
+    sx = add[CUE][neg].std()
+    params["combined_scale"] = dict(
+        score=COMBINED, cue=CUE, scale=float(d["penalty_now"][neg].std() / sx) if sx > 0 else 0.0,
+        rule="s = sd(penalty_now) / sd(cue/h8) on dev grid rows without a fall in the label window (equal spread); "
+             "a policy penalty must use this s with the training penalty weight on the sum")
     return params
 
 
@@ -781,7 +815,11 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
     dev = rows["split"] == "dev"
     dev_rows = {k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}
     dev_rows["stride"] = stride
-    tab, _, _ = table({k: v[dev] for k, v in scores.items()}, dev_rows, unit, thr, names, n_boot, seed)
+    tab, draws, _ = table({k: v[dev] for k, v in scores.items()}, dev_rows, unit, thr, names, n_boot, seed)
+    planned = {src: [dict(candidate=c, baseline=b, fa=[tab[src][c]["fa"], tab[src][b]["fa"]],
+                          **{f"{k}_diff": tab[src][c][k] - tab[src][b][k] for k in ("det", "auroc")},
+                          **{f"{k}_diff_ci": ci(draws[src, c][k] - draws[src, b][k]) for k in ("det", "auroc")})
+                     for c, b in PLANNED if c in scores] for src in tab}
     surv5 = {}
     heads = d["tilt"].shape[1] - 1
     for h in STEPS:
@@ -808,6 +846,7 @@ def run_dev(wm, traces, out, cache, actions="policy", policies=None, stride=5, u
                actions_note=("policy: available at rollout time" if actions == "policy" else
                              "recorded: NOT available at rollout time, diagnostic only"),
                params=params, episodes=counts, calibration_surviving_units=n_cal, thresholds=thr, table=tab, rows_sha256=rows_sha,
+               planned_comparisons_dev=planned,
                surviving_episodes_all_heads_unstable=surv5, probe_calibration=probe_cal, pairs=pairs,
                read=[read_record(tr, n, ("dev", "cal"), split_seed) for n, tr in data.items()],
                code_sha256=sha256(__file__), wall_s=round(time.time() - t0, 1))
@@ -863,14 +902,14 @@ def plan_fresh(sources, read, actors=(), dev_policies=None):
 
 
 def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det", margin=0.0, alpha=0.05,
-           fresh_sources=(), fa_tolerance=0.02, fa_match_tolerance=0.0, min_episodes=None, fresh_actors=()):
+           fresh_sources=(), fa_tolerance=0.02, fa_match_tolerance=None, min_episodes=None, fresh_actors=()):
     dev_dir = Path(dev_dir)
     rep = json.loads((dev_dir / "replay_dev.json").read_text())
     with np.load(dev_dir / "dev_scores.npz", allow_pickle=False) as z:
         scores = {k[6:]: z[k] for k in z.files if k.startswith("score/")}
         rows = {k[4:]: z[k] for k in z.files if k.startswith("row/")}
     rows["stride"] = rep["settings"]["stride"]
-    bad = [c for c in candidates if c not in scores or c == BASE_TILT or c.startswith("stock/")]
+    bad = [c for c in candidates if c not in scores or c in BASELINES or c.startswith("stock/")]
     if bad or not candidates:
         raise ValueError(f"not a candidate: {bad or 'none given'}")
     if metric not in ("det", "auroc"):
@@ -882,6 +921,9 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
         raise ValueError("recorded actions are future information: freeze needs a dev run with --actions policy")
     if not min_episodes or min(min_episodes) < 1:
         raise ValueError("freeze needs the minimum eligible fall and surviving episodes per fresh source (>= 1 each)")
+    if fa_match_tolerance is None or not 0 <= fa_match_tolerance < 1:
+        raise ValueError("freeze needs fa_match_tolerance (>= 0): the largest |candidate - baseline| realized fresh FA "
+                         "at which the primary comparison is read")
     records = list(rep["read"])
     if b.get("calibration"):
         cal_file = Path(b["calibration"]["file"])
@@ -895,23 +937,33 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
     thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
     cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
                model=rep["model"], settings=rep["settings"], params=rep["params"], unit=unit, target_fa=target_fa,
-               calibration_surviving_units=n_cal, fa_tolerance=fa_tolerance, read_before_fresh=read,
+               calibration_surviving_units=n_cal, fa_tolerance=fa_tolerance, fa_match_tolerance=fa_match_tolerance,
+               read_before_fresh=read,
                min_episodes=dict(fall=int(min_episodes[0]), surviving=int(min_episodes[1])),
                planned_fresh_sources=plan, calibration_unit_max=cal_unit_max(scores, rows, names, unit),
-               candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.removeprefix("stock+")),
-                                   scale=rep["params"]["scales"].get(c.removeprefix("stock+"))) for c in candidates},
+               candidates={c: dict(baselines=baselines_of(c), horizon=horizon_of(c.split("+", 1)[-1]),
+                                   scale=(rep["params"]["combined_scale"]["scale"] if c == COMBINED else
+                                          rep["params"]["scales"].get(c.removeprefix("stock+")))) for c in candidates},
                thresholds=thr,
-               pass_rule=dict(metric=metric, margin=margin, alpha=alpha, fa_match_tolerance=fa_match_tolerance,
-                              correction="Holm over candidates x baselines x covered sources",
-                              test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot); "
-                                   "candidate read at its verdict threshold (score_fresh / judge)",
-                              fa_limit=f"realized FA on fresh surviving units <= target_fa + fa_tolerance = {target_fa + fa_tolerance} "
-                                       "at the frozen threshold and at the verdict threshold",
-                              verdict_threshold="max(frozen, smallest threshold with realized FA <= min(limit, each "
-                                                "baseline's realized FA + fa_match_tolerance)) per source",
-                              passes="per source: INCONCLUSIVE if coverage < min_episodes; PASS if the FA check holds and "
-                                     "every hypothesis (both baselines) is rejected; else FAIL. Overall: INCONCLUSIVE if any "
-                                     "source is, PASS if all pass, else FAIL"),
+               pass_rule=dict(metric=metric, margin=margin, alpha=alpha,
+                              primary="every threshold fixed on the calibration split (above); detection, FA and AUROC "
+                                      "read on fresh units at those thresholds; no fresh label moves a threshold",
+                              correction="Holm over candidates x baselines x covered sources (primary family)",
+                              test="one-sided paired episode-cluster bootstrap, p = (1 + #(diff <= margin)) / (1 + n_boot), "
+                                   "candidate and baseline at their frozen thresholds",
+                              fa_limit=f"realized fresh FA <= target_fa + fa_tolerance = {target_fa + fa_tolerance} at the "
+                                       "frozen threshold: candidate over -> FAIL (calibration transfer); baseline over -> "
+                                       "that comparison INCONCLUSIVE",
+                              fa_match=f"|realized fresh FA candidate - baseline| <= fa_match_tolerance = {fa_match_tolerance}, "
+                                       "else that comparison is INCONCLUSIVE (metric det)",
+                              passes="per source: INCONCLUSIVE if coverage < min_episodes; FAIL if the candidate's FA is over "
+                                     "the limit or a comparable hypothesis is not rejected with diff > margin; INCONCLUSIVE if "
+                                     "a comparison is not comparable; else PASS. Overall: INCONCLUSIVE if any source is, PASS "
+                                     "if all pass, else FAIL",
+                              secondary="matched rate, reported only (no verdict): per resample, candidate threshold = "
+                                        "max(frozen, smallest threshold with resample FA <= min(limit, the baseline's resample "
+                                        "FA at its frozen threshold)), chosen again inside every bootstrap resample; Holm "
+                                        "within the secondary family"),
                n_boot=rep["n_boot"], seed=rep["seed"], code_sha256=sha256(__file__))
     out = Path(out)
     with out.open("x") as f:
@@ -921,7 +973,8 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
     return h
 
 
-FROZEN_KEYS = ("code_sha256", "model", "settings", "params", "unit", "target_fa", "fa_tolerance", "min_episodes",
+FROZEN_KEYS = ("code_sha256", "model", "settings", "params", "unit", "target_fa", "fa_tolerance", "fa_match_tolerance",
+               "min_episodes",
                "read_before_fresh", "planned_fresh_sources", "candidates", "thresholds", "pass_rule", "n_boot", "seed")
 
 
@@ -950,37 +1003,69 @@ def check_fresh_sources(cfg, data, fresh_traces):
             raise Refused(f"{name}: {len(dup)} fresh episodes have the same content as dev / calibration episodes")
 
 
+def threshold_at_fa_w(values, weights, target):
+    """Weighted threshold_at_fa: the smallest threshold (alarm iff value > thr) whose weighted false-alarm rate is
+    <= target; -inf if every value may alarm, nan without weight. Unit weights give threshold_at_fa."""
+    v, w = np.asarray(values, float), np.asarray(weights, float)
+    v, w = v[w > 0], w[w > 0]
+    if not len(v):
+        return float("nan")
+    if target >= 1:
+        return float("-inf")
+    u, inv = np.unique(v, return_inverse=True)
+    above = w.sum() - np.cumsum(np.bincount(inv, w))                   # weight strictly above u[j]
+    return float(u[np.argmax(above <= target * w.sum() + 1e-9)])
+
+
+def _p(diff, margin):
+    return float((1 + np.sum(~(diff > margin))) / (1 + len(diff)))
+
+
+def matched_rate(m, pos, W, frozen, fa_b, fa_b_draws, det_b, det_b_draws, limit, margin):
+    """SECONDARY: candidate detection at the baseline's realized FA. The candidate threshold = max(frozen, smallest
+    threshold with FA <= min(limit, baseline FA)) is chosen on the point data and again inside every bootstrap
+    resample (with that resample's baseline FA), so the selection is part of the resampled statistic."""
+    neg = ~pos
+
+    def at(w, fb):
+        thr = max(frozen, threshold_at_fa_w(m[neg], w[neg], min(limit, fb)))
+        a = m > thr
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return thr, (w[neg] * a[neg]).sum() / w[neg].sum(), (w[pos] * a[pos]).sum() / w[pos].sum()
+
+    thr, fa, det = at(np.ones(len(m)), fa_b)
+    boot = np.array([at(w, fb) for w, fb in zip(W, fa_b_draws)])
+    diff = boot[:, 2] - det_b_draws
+    return dict(threshold=thr, fa_candidate=float(fa), det_candidate=float(det), fa_baseline=fa_b, det_baseline=det_b,
+                threshold_ci=ci(boot[:, 0]), diff=float(det - det_b), diff_ci=ci(diff), p=_p(diff, margin))
+
+
 def judge(cfg, scores, tab, draws, aux, sources):
-    """One verdict threshold per candidate and source, and the hypotheses candidate - baseline at that threshold.
-    Verdict threshold = max(frozen threshold, smallest threshold whose realized FA on this source's fresh surviving
-    units is <= allowed), allowed = min(target + fa_tolerance, realized FA of each baseline + fa_match_tolerance): it
-    can only raise the frozen threshold (fewer alarms). Detection, FA and the bootstrap of the candidate are read at it.
-    The frozen threshold must itself keep the realized FA <= target + fa_tolerance (calibration transfer), else FAIL."""
-    rule, limit = cfg["pass_rule"], cfg["target_fa"] + cfg["fa_tolerance"]
-    hyp, fa_check = [], {}
+    """PRIMARY: every threshold is the frozen one (calibration split only); detection, FA and AUROC are read on the
+    fresh units at it, and the bootstrap holds it fixed. The candidate's realized FA must stay <= target + fa_tolerance
+    (calibration transfer; fa_check, else FAIL). A comparison candidate - baseline is comparable only if the baseline's
+    FA is within the same limit and (metric det) |FA candidate - FA baseline| <= fa_match_tolerance; else it is
+    INCONCLUSIVE. SECONDARY (reported, no verdict): the matched-rate comparison, see matched_rate."""
+    rule, limit, tol = cfg["pass_rule"], cfg["target_fa"] + cfg["fa_tolerance"], cfg["fa_match_tolerance"]
+    hyp, sec, fa_check = [], [], {}
     for c in cfg["candidates"]:
         fa_check[c] = {}
-        bases = cfg["candidates"][c]["baselines"]
         for src in sources:
-            sel, U, W = aux[src]
-            m, pos = unit_max(scores[c][sel], U), U["pos"]
-            fa_b = {b: tab[src][b]["fa"] for b in bases}
-            allowed = min([limit] + [f + rule["fa_match_tolerance"] for f in fa_b.values()])
-            thr = max(cfg["thresholds"][c], threshold_at_fa(m[~pos], allowed))
-            bm = boot_metrics(m, pos, thr, W)
-            fa, det = float(np.mean(m[~pos] > thr)), float(np.mean(m[pos] > thr))
-            frozen_ok = tab[src][c]["fa"] <= limit + 1e-12
-            fa_check[c][src] = dict(threshold=thr, fa=fa, det=det, allowed=allowed, limit=limit,
-                                    threshold_frozen=cfg["thresholds"][c], fa_frozen=tab[src][c]["fa"],
-                                    det_frozen=tab[src][c]["det"], ok=bool(frozen_ok and fa <= allowed + 1e-12))
-            point_c, cand = (det, bm["det"]) if rule["metric"] == "det" else (tab[src][c]["auroc"], draws[src, c]["auroc"])
-            for b in bases:
-                diff = cand - draws[src, b][rule["metric"]]
-                p = (1 + np.sum(~(diff > rule["margin"]))) / (1 + len(diff))
-                hyp.append(dict(candidate=c, baseline=b, source=src, threshold=thr, fa_candidate=fa, det_candidate=det,
-                                fa_baseline=fa_b[b], baseline_fa_ok=bool(fa_b[b] <= limit + 1e-12),
-                                diff=float(point_c - tab[src][b][rule["metric"]]), diff_ci=ci(diff), p=float(p)))
-    return hyp, fa_check
+            t, (sel, U, W) = tab[src], aux[src]
+            fa_c, thr_c = t[c]["fa"], cfg["thresholds"][c]
+            fa_check[c][src] = dict(threshold=thr_c, fa=fa_c, det=t[c]["det"], limit=limit, ok=bool(fa_c <= limit + 1e-12))
+            m = unit_max(scores[c][sel], U)
+            for b in cfg["candidates"][c]["baselines"]:
+                fa_b = t[b]["fa"]
+                diff = draws[src, c][rule["metric"]] - draws[src, b][rule["metric"]]
+                comparable = fa_b <= limit + 1e-12 and (rule["metric"] != "det" or abs(fa_c - fa_b) <= tol + 1e-12)
+                hyp.append(dict(candidate=c, baseline=b, source=src, threshold=thr_c, threshold_baseline=cfg["thresholds"][b],
+                                fa_candidate=fa_c, fa_baseline=fa_b, det_candidate=t[c]["det"], det_baseline=t[b]["det"],
+                                comparable=bool(comparable), diff=float(t[c][rule["metric"]] - t[b][rule["metric"]]),
+                                diff_ci=ci(diff), p=_p(diff, rule["margin"])))
+                sec.append(dict(candidate=c, baseline=b, source=src, **matched_rate(
+                    m, U["pos"], W, thr_c, fa_b, draws[src, b]["fa"], t[b]["det"], draws[src, b]["det"], limit, rule["margin"])))
+    return hyp, sec, fa_check
 
 
 def coverage(cfg, tab):
@@ -996,29 +1081,35 @@ def coverage(cfg, tab):
 
 
 def score_fresh(cfg, scores, rows):
-    """Table, coverage, hypotheses, false-alarm check and verdict of the frozen candidates on fresh rows.
-    Per source: INCONCLUSIVE if its coverage is short, else PASS iff the FA check holds and every hypothesis of the
-    candidate there is rejected (Holm over candidates x baselines x covered sources) with diff > margin, else FAIL.
-    Overall: INCONCLUSIVE if any planned source is INCONCLUSIVE, else PASS iff every source passes, else FAIL."""
+    """Table at the frozen thresholds, coverage, primary hypotheses, false-alarm check, verdict; secondary matched-rate
+    comparisons (reported only). Per source: INCONCLUSIVE if its coverage is short; FAIL if the candidate's frozen-
+    threshold FA is over target + fa_tolerance or a comparable hypothesis is not rejected (Holm over candidates x
+    baselines x covered sources) with diff > margin; INCONCLUSIVE if a comparison is not comparable (FA mismatch over
+    fa_match_tolerance, or the baseline over the limit); else PASS. Overall: INCONCLUSIVE if any planned source is
+    INCONCLUSIVE, else PASS iff every source passes, else FAIL."""
     names = sorted(cfg["thresholds"])
     tab, draws, aux = table(scores, rows, cfg["unit"], cfg["thresholds"], names, cfg["n_boot"], cfg["seed"])
     cov = coverage(cfg, tab)
     covered = [s for s in cov if cov[s]["ok"]]
-    hyp, fa_check = judge(cfg, scores, tab, draws, aux, covered)
+    hyp, sec, fa_check = judge(cfg, scores, tab, draws, aux, covered)
     rule = cfg["pass_rule"]
-    rej = holm([x["p"] for x in hyp], rule["alpha"])
-    for x, r in zip(hyp, rej):
-        x["rejected_holm"] = bool(r)
+    for fam in (hyp, sec):
+        for x, r in zip(fam, holm([x["p"] for x in fam], rule["alpha"])):
+            x["rejected_holm"] = bool(r)
+    for x in hyp:
+        x["outcome"] = ("INCONCLUSIVE" if not x["comparable"] else
+                        "PASS" if x["rejected_holm"] and x["diff"] > rule["margin"] else "FAIL")
     verdict = {}
     for c in cfg["candidates"]:
-        per = {s: "INCONCLUSIVE" if not cov[s]["ok"] else
-               "PASS" if fa_check[c][s]["ok"] and all(x["rejected_holm"] and x["diff"] > rule["margin"]
-                                                     for x in hyp if x["candidate"] == c and x["source"] == s) else "FAIL"
-               for s in cov}
+        per = {}
+        for s in cov:
+            out = {x["outcome"] for x in hyp if x["candidate"] == c and x["source"] == s}
+            per[s] = ("INCONCLUSIVE" if not cov[s]["ok"] else "FAIL" if not fa_check[c][s]["ok"] or "FAIL" in out else
+                      "INCONCLUSIVE" if "INCONCLUSIVE" in out else "PASS")
         overall = ("INCONCLUSIVE" if "INCONCLUSIVE" in per.values() else
                    "PASS" if all(v == "PASS" for v in per.values()) else "FAIL")
         verdict[c] = dict(overall=overall, sources=per)
-    return dict(table=tab, coverage=cov, hypotheses=hyp, fa_check=fa_check, verdict=verdict,
+    return dict(table=tab, coverage=cov, hypotheses=hyp, secondary=sec, fa_check=fa_check, verdict=verdict,
                 passed={c: v["overall"] == "PASS" for c, v in verdict.items()})
 
 
@@ -1027,7 +1118,7 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     if sha256(config) != config_sha:
         raise Refused(f"config sha256 {sha256(config)} != given {config_sha}: not the frozen config")
     cfg = json.loads(config.read_text())
-    lacking = [k for k in FROZEN_KEYS if k not in cfg] + [k for k in ("fa_match_tolerance",) if k not in cfg.get("pass_rule", {})]
+    lacking = [k for k in FROZEN_KEYS if k not in cfg] + [k for k in ("primary", "secondary") if k not in cfg.get("pass_rule", {})]
     if cfg.get("kind") != "t15 frozen config" or lacking:
         raise Refused(f"not a complete frozen config (kind {cfg.get('kind')!r}, lacking {lacking})")
     if cfg["code_sha256"] != sha256(__file__):
@@ -1316,6 +1407,12 @@ def report_text(rep):
                          f"{_f(e['spearman_fall'], 2)}/{_f(e['spearman_nonfall'], 2)}")
             top = sorted(r["auroc"].items(), key=lambda kv: -(kv[1] if kv[1] is not None else -1))[:8]
             L.append(f"  L{lead} window AUROC (top 8): " + ", ".join(f"{k} {_f(v)}" for k, v in top))
+    for src, cmp in (rep.get("planned_comparisons_dev") or {}).items():
+        L.append(f"PLANNED COMPARISONS {src} (dev units, calibration thresholds; (a) earns a policy test, (b) warning only)")
+        for x in cmp:
+            L.append(f"  {x['candidate']} - {x['baseline']}: det {_f(x['det_diff'])} [{_f(x['det_diff_ci'][0])}, "
+                     f"{_f(x['det_diff_ci'][1])}] AUROC {_f(x['auroc_diff'])} [{_f(x['auroc_diff_ci'][0])}, "
+                     f"{_f(x['auroc_diff_ci'][1])}] | FA {_f(x['fa'][0])} / {_f(x['fa'][1])}")
     if "surviving_episodes_all_heads_unstable" in rep:
         L.append(f"surviving dev episodes with a 5/5 unstable vote: {json.dumps(rep['surviving_episodes_all_heads_unstable'])}")
     if rep.get("probe_calibration"):
@@ -1328,14 +1425,20 @@ def report_text(rep):
                      f"{v['surviving_episodes']} (min {v['min_surviving']}) {'ok' if v['ok'] else 'SHORT -> INCONCLUSIVE'}")
         for c, per in rep["fa_check"].items():
             for src, v in per.items():
-                L.append(f"FA LIMIT {c} [{src}]: frozen threshold FA {_f(v['fa_frozen'])} (limit {_f(v['limit'])}); verdict "
-                         f"threshold {_f(v['threshold'])}: FA {_f(v['fa'])} (allowed {_f(v['allowed'])}), detection "
-                         f"{_f(v['det'])} {'ok' if v['ok'] else 'OVER -> FAIL'}")
+                L.append(f"FA LIMIT {c} [{src}]: frozen threshold {_f(v['threshold'])}: FA {_f(v['fa'])} (limit "
+                         f"{_f(v['limit'])}), detection {_f(v['det'])} {'ok' if v['ok'] else 'OVER -> FAIL'}")
+        L.append("PRIMARY (calibration-fixed thresholds; Holm over this family)")
         for x in rep["hypotheses"]:
-            L.append(f"  FA candidate (verdict threshold) / baseline {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}"
-                     f"{'' if x['baseline_fa_ok'] else ' (baseline over the limit)'}")
             L.append(f"HYP {x['candidate']} - {x['baseline']} [{x['source']}]: {_f(x['diff'])} "
-                     f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm {'REJECT' if x['rejected_holm'] else 'keep'}")
+                     f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm "
+                     f"{'REJECT' if x['rejected_holm'] else 'keep'} | FA {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}"
+                     f"{'' if x['comparable'] else ' NOT COMPARABLE'} -> {x['outcome']}")
+        L.append("SECONDARY (matched rate, threshold chosen inside every resample; reported only, no verdict)")
+        for x in rep.get("secondary", []):
+            L.append(f"  SEC {x['candidate']} - {x['baseline']} [{x['source']}]: det {_f(x['diff'])} "
+                     f"[{_f(x['diff_ci'][0])}, {_f(x['diff_ci'][1])}] p {_f(x['p'], 4)} Holm "
+                     f"{'REJECT' if x['rejected_holm'] else 'keep'} | threshold {_f(x['threshold'])} "
+                     f"[{_f(x['threshold_ci'][0])}, {_f(x['threshold_ci'][1])}] FA {_f(x['fa_candidate'])} / {_f(x['fa_baseline'])}")
         L += [f"VERDICT {c}: {v['overall']} (" + ", ".join(f"{s} {r}" for s, r in v["sources"].items()) + ")"
               for c, v in rep["verdict"].items()]
     return "\n".join(L) + "\n"
@@ -1379,8 +1482,8 @@ def main(argv=None):
                    help="every planned fresh source (required): the fresh split of a dev trace by its sha256, or a new "
                         "recording ('new:policy X, seed Y')")
     f.add_argument("--fa-tolerance", type=float, default=0.02)
-    f.add_argument("--fa-match-tolerance", type=float, default=0.0,
-                   help="comparability: candidate realized FA <= each baseline's realized FA + this")
+    f.add_argument("--fa-match-tolerance", type=float, required=True,
+                   help="primary comparability: |candidate - baseline| realized fresh FA <= this, else INCONCLUSIVE")
     f.add_argument("--min-episodes", required=True, metavar="FALL,SURVIVING",
                    help="minimum eligible fall and surviving episodes per fresh source, else INCONCLUSIVE")
     f.add_argument("--fresh-actor", action="append", default=[], metavar="NAME=SHA256",
