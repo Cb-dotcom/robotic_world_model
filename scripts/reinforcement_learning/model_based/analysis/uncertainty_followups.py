@@ -333,6 +333,10 @@ FC_SUBSETS = ("all", "fall_zone", "high_tilt_no_fall")
 FC_SCORES = ("cue_now", "kin_cue/h4", "kin_cue/h8", "cue/h4", "cue/h8", "cue/h8+u", "penalty_now")
 REC = "@rec"                      # suffix of the scores of the recorded-action rollout (future actions: diagnostic only)
 FC_SCORES_REC = tuple(f"{k}{REC}" for k in ("cue/h4", "cue/h8", "cue/h8+u"))
+# paired (candidate, baseline) on the same units and bootstrap draws: does a forecast / disagreement add over the controls
+FC_PAIRS = (("cue/h8", "cue_now"), ("cue/h8+u", "cue_now"), ("kin_cue/h8", "cue_now"),
+            ("cue/h8", "kin_cue/h8"), ("cue/h8+u", "kin_cue/h8"), ("cue/h8+u", "cue/h8"))
+FA_FLAG = 0.05                    # |realized FA candidate - baseline| above this: the det difference is partly an FA difference
 FC_MODELS = ("wm", "wm_recorded")
 HIGH_TILT_DEG = STABLE_TILT_DEG   # high tilt: recorded tilt >= 10 deg, outside the strict "stable gait" band
 FC_STRATA = 5                     # equal-count bins of cue_now over the batch's dev rows
@@ -534,7 +538,12 @@ def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev", recorded
     thr, n_cal = ur.thresholds(sc, rows, names, rep["unit"], rep["target_fa"])
     dev = rows["split"] == "dev"
     dev_rows = dict({k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}, stride=st["stride"])
-    tab, _, _ = ur.table({k: sc[k][dev] for k in names}, dev_rows, rep["unit"], thr, names, rep["n_boot"], rep["seed"])
+    tab, draws, _ = ur.table({k: sc[k][dev] for k in names}, dev_rows, rep["unit"], thr, names, rep["n_boot"], rep["seed"])
+    paired = {src: [dict(candidate=c, baseline=b, fa=[tab[src][c]["fa"], tab[src][b]["fa"]],
+                         fa_flag=bool(abs(tab[src][c]["fa"] - tab[src][b]["fa"]) > FA_FLAG),
+                         **{f"{k}_diff": tab[src][c][k] - tab[src][b][k] for k in ("det", "auroc", "fa")},
+                         **{f"{k}_diff_ci": ur.ci(draws[src, c][k] - draws[src, b][k]) for k in ("det", "auroc", "fa")})
+                    for c, b in FC_PAIRS] for src in tab}
     res = dict(kind="t15 fc forecast check (EXPLORATORY, development data only, no claim)", unit=rep["unit"],
                target_fa=rep["target_fa"], n_boot=rep["n_boot"], rule=rule, settings=st, model=rep["model"],
                traces={n: tr["_sha"] for n, tr in data.items()}, rows_sha256=rows_sha,
@@ -549,7 +558,7 @@ def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev", recorded
                                 near_fall=dict(tilt_deg=NEAR_TILT_DEG, rate_deg_s=NEAR_RATE_DEG_S, follow_rows=FOLLOW,
                                                calm_rows_before=ur.LEAD_MAX, recovery={m: dict(stable_tilt_deg=v[0],
                                                stable_rate_deg_s=v[1], rows=v[2]) for m, v in RECOVERY.items()})),
-               thresholds=thr, calibration_surviving_units=n_cal, table=tab, sources={},
+               thresholds=thr, calibration_surviving_units=n_cal, table=tab, sources={}, paired=paired, fa_flag=FA_FLAG,
                dev_report_sha256=ur.sha256(Path(dev_dir) / "replay_dev.json"),
                policies={n: p[2] for n, p in pols.items()} or None, code_sha256=ur.sha256(__file__))
     off = 0
@@ -616,7 +625,19 @@ def fc_text(res):
             L.append(f"  {name:12s} {f(res['thresholds'][name]):>8s} {f(r['fa'])} {ci(r['fa_ci'])} {f(r['det'])} "
                      f"{ci(r['det_ci'])} {f(r['auroc'])} {ci(r['auroc_ci'])} {f(r['lead_median'], 0):>4s} | " +
                      " / ".join(f"{f(v['mean'], 2)} {ci(v['ci'], 2)}" for v in nf["alarm"][name].values()))
+        L += paired_lines(res, src)
     return "\n".join(L) + "\n"
+
+
+def paired_lines(res, src, indent="  "):
+    f, ci = ur._f, lambda c: f"[{ur._f(c[0])}, {ur._f(c[1])}]"
+    L = [f"{indent}PAIRED {src} (candidate - baseline, same units and episode-bootstrap draws; ! = realized FA differ by > "
+         f"{res['fa_flag']}, so the det difference is partly an FA difference)"]
+    for p in res["paired"][src]:
+        L.append(f"{indent}  {p['candidate'] + ' - ' + p['baseline']:24s} det {f(p['det_diff'])} {ci(p['det_diff_ci'])} "
+                 f"AUROC {f(p['auroc_diff'])} {ci(p['auroc_diff_ci'])} FA {f(p['fa'][0])} / {f(p['fa'][1])} "
+                 f"{'!' if p['fa_flag'] else ' '}")
+    return L
 
 
 def fc_compare(items, out=None):
@@ -682,6 +703,7 @@ def fc_compare(items, out=None):
                 x = t[name]
                 L.append(f"    {name:14s} {f(x['fa'], 2)} {ci(x['fa_ci'])} | {f(x['det'], 2)} {ci(x['det_ci'])} | "
                          f"{f(x['auroc'], 2)} {ci(x['auroc_ci'])}")
+            L += paired_lines(r, src, "    ")
     text = "\n".join(L) + "\n"
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)

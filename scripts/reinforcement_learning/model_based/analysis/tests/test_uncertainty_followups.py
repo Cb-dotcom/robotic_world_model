@@ -313,6 +313,14 @@ def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_p
         np.testing.assert_array_equal(a["score/cue_now"], b["score/cue_now"])
     assert {r["name"]: r["splits"] for r in r2["read"]} == {"src": ["cal", "dev"]}
     f1 = uf.run_fc(wm, traces, tmp_path / "dev1", tmp_path / "fc1", cache, recorded=True)
+    for src, pairs in f1["paired"].items():                       # paired readout = table differences, same draws
+        assert [(p["candidate"], p["baseline"]) for p in pairs] == list(uf.FC_PAIRS)
+        for p in pairs:
+            t1 = f1["table"][src]
+            assert p["det_diff"] == t1[p["candidate"]]["det"] - t1[p["baseline"]]["det"]
+            assert p["fa"] == [t1[p["candidate"]]["fa"], t1[p["baseline"]]["fa"]]
+            assert p["fa_flag"] == (abs(p["fa"][0] - p["fa"][1]) > uf.FA_FLAG) and len(p["det_diff_ci"]) == 2
+    assert "PAIRED" in (tmp_path / "fc1" / "followup_fc.txt").read_text()
     modes.clear()
     f2 = uf.run_fc(str(wm2), traces, tmp_path / "dev2", tmp_path / "fc2", cache, recorded=True)
     assert [(m is m2, a) for m, a, _ in modes] == [(True, "recorded")]           # policy rollout: cache hit
