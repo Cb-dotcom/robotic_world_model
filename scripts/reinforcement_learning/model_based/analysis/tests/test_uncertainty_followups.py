@@ -308,6 +308,9 @@ def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_p
     assert modes and all(m is m2 for m, _, _ in modes)                # computed with the refit, nothing from model 1's keys
     assert r2["model"]["sha256"] == ur.sha256(wm2) != r1["model"]["sha256"] and r2["model"]["branch"] == {"kind": "shared"}
     assert r2["rows_sha256"] == r1["rows_sha256"] and r2["read"] == r1["read"]     # split keyed on the trace: same rows
+    assert r1["params"]["rule"] == r2["params"]["rule"]
+    with np.load(tmp_path / "dev1" / "dev_scores.npz") as a, np.load(tmp_path / "dev2" / "dev_scores.npz") as b:
+        np.testing.assert_array_equal(a["score/cue_now"], b["score/cue_now"])
     assert {r["name"]: r["splits"] for r in r2["read"]} == {"src": ["cal", "dev"]}
     f1 = uf.run_fc(wm, traces, tmp_path / "dev1", tmp_path / "fc1", cache, recorded=True)
     modes.clear()
@@ -317,6 +320,8 @@ def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_p
     ep = c0.episode_index(np.load(traces[0][1])["done"])
     assert {ur.split_of(sha, n, ep[t, n]) for t, n in modes[0][2]} <= {"dev", "cal"}
     assert f1["rows_sha256"] == f2["rows_sha256"] == r1["rows_sha256"] and f2["model"]["sha256"] == ur.sha256(wm2)
+    for cue in ("cue_now", "kin_cue/h4", "kin_cue/h8"):
+        assert f1["thresholds"][cue] == f2["thresholds"][cue]
     s1, s2 = f1["sources"]["src"], f2["sources"]["src"]
     assert s1["q1"]["persist/h4/tilt"] == s2["q1"]["persist/h4/tilt"] and s1["q1"]["wm/h4/tilt"] != s2["q1"]["wm/h4/tilt"]
     assert set(s2["q2"]) == {"wm", "wm_recorded"} and set(f2["thresholds"]) == set(uf.FC_SCORES) | set(uf.FC_SCORES_REC)
@@ -339,4 +344,9 @@ def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_p
     (tmp_path / "fc3").mkdir()
     (tmp_path / "fc3" / "followup_fc.json").write_text(json.dumps(bad))
     with pytest.raises(SystemExit, match="not on identical rows"):
+        uf.fc_compare([("ETH", tmp_path / "fc1"), ("other", tmp_path / "fc3")])
+    bad["rows_sha256"] = f2["rows_sha256"]
+    bad["rule"]["rate_deg_s"] *= 2
+    (tmp_path / "fc3" / "followup_fc.json").write_text(json.dumps(bad))
+    with pytest.raises(SystemExit, match="shared recorded tilt-rate rule"):
         uf.fc_compare([("ETH", tmp_path / "fc1"), ("other", tmp_path / "fc3")])

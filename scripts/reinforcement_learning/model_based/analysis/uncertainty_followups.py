@@ -299,6 +299,7 @@ def fb_scores(d, rule):
 
 def run_fb(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
     rep, model, stats, desc, data = dev_inputs(wm, traces, dev_dir, split)
+    rule = ur.recorded_rate_rule(rep["params"])
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     st = rep["settings"]
@@ -308,7 +309,7 @@ def run_fb(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
         raise SystemExit("[t15 follow-up] no dev row")
     assert set(np.unique(rows["split"])) == {"dev"}, "F-b read a row outside the dev split"
     rows["stride"] = st["stride"]
-    scores = fb_scores(d, rep["params"]["rule"])
+    scores = fb_scores(d, rule)
     U = ur.units(rows, rep["unit"])
     thr = {k: ur.threshold_at_fa(ur.unit_max(v, U)[~U["pos"]], rep["target_fa"]) for k, v in scores.items()}
     tab, _, _ = ur.table(scores, rows, rep["unit"], thr, list(FB_SCORES), rep["n_boot"], rep["seed"])
@@ -376,7 +377,7 @@ def fc_source(tr, o, ro, stats, rule, dt, rec=None):
     kin_u = np.maximum(ur.tilt_deg(kin_g) / rule["tilt_deg"], ur.tilt_rate(kin_g, w) / rule["rate_deg_s"])    # [H, W]
     scores = {}
     for m, r in ros.items():
-        d = ur.derive(r, stats, dt)
+        d = ur.derive(r, stats, dt, recorded_state=now)
         sc = ur.all_scores(d, dict(rule=rule))
         u = np.maximum(d["tilt"] / rule["tilt_deg"], d["rate"] / rule["rate_deg_s"]).max(0)                 # [P, W]
         if m == "wm":           # cue_now / penalty_now: row t and model step 1 from the recorded history, same in both
@@ -494,10 +495,11 @@ def fc_readout(rows, f, near, thr, C, inv, seed=0):
 
 def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev", recorded=False):
     rep, model, stats, desc, data = dev_inputs(wm, traces, dev_dir, split)
+    rule = ur.recorded_rate_rule(rep["params"])
     cal_read = {r["sha256"] for r in rep["read"] if "cal" in r["splits"]}
     if any(tr["_sha"] not in cal_read for tr in data.values()):
         raise SystemExit("[t15 follow-up] REFUSED: fc sets thresholds on calibration rows the dev run read; not this trace")
-    st, rule, key = rep["settings"], rep["params"]["rule"], base_key(rep, desc)
+    st, key = rep["settings"], base_key(rep, desc)
     grid = [(name, tr, ur.grid_rows(tr, name, tr["_sha"], ("dev", "cal"), st["stride"], st["split_seed"]))
             for name, tr in data.items()]
     grid = [g for g in grid if len(g[2]["t"])]
@@ -629,6 +631,8 @@ def fc_compare(items, out=None):
         diff = [k for k in ("rows_sha256", "traces", "unit", "target_fa", "n_boot", "settings") if r[k] != r0[k]]
         if diff:
             raise SystemExit(f"[t15 fc-compare] REFUSED: {lab} differs from {runs[0][0]} in {diff} (not on identical rows)")
+        if r["rule"].get("rate_source") != ur.RATE_SOURCE or r["rule"] != r0["rule"]:
+            raise SystemExit(f"[t15 fc-compare] REFUSED: {lab}: expected a shared recorded tilt-rate rule; rerun dev and fc")
         same = all(v == r0["sources"][src]["q1"][k] for src, x in r["sources"].items() for k, v in x["q1"].items()
                    if k.startswith(("persist/", "kin/")))
         if set(r["sources"]) != set(r0["sources"]) or not same:
@@ -643,9 +647,9 @@ def fc_compare(items, out=None):
     L = ["T15 fc-compare - EXPLORATORY, development data only, no claim | rows " + r0["rows_sha256"][:12] + " (identical) | " +
          "; ".join(f"{lab}: {r['model']['path']} {r['model']['sha256'][:12]}" for lab, r in runs),
          "wm[recorded] is primary for Q1 (the recorded future was produced by the recorded actions); @rec warning scores "
-         "read future actions (diagnostic only). persist / kin do not depend on the model (checked equal). The warning rule "
-         "(rate threshold, hence cue_now / kin_cue) is each dev run's own: " +
-         "; ".join(f"{lab} tilt {f(r['rule']['tilt_deg'], 1)} deg, rate {f(r['rule']['rate_deg_s'], 1)} deg/s" for lab, r in runs)]
+         "read future actions (diagnostic only). persist / kin do not depend on the model (checked equal). "
+         f"Shared warning rule calibrated on recorded states: tilt {f(r0['rule']['tilt_deg'], 1)} deg, "
+         f"rate {f(r0['rule']['rate_deg_s'], 1)} deg/s"]
     cols = [(c, h) for c in FC_COMPS for h in ur.STEPS]
     for src in r0["sources"]:
         S = {lab: r["sources"][src] for lab, r in runs}

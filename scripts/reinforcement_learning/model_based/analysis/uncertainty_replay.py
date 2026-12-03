@@ -155,6 +155,7 @@ LEADS = (10, 15, 20, 25)
 LEAD_MIN, LEAD_MAX = 10, 25
 COMPS = ("tilt", "ang_vel")
 TILT_THR = 30.0
+RATE_SOURCE = "recorded_state"
 SPLIT_FRAC = (0.5, 0.25)            # dev, cal; the rest is fresh
 BASE_TILT = "tilt_now"
 BASE_CUE = "cue_now"
@@ -364,13 +365,13 @@ def cached_rollout(cache, key, fn):
 
 
 # ---------------------------------------------------------------- features and scores
-def derive(ro, stats, dt):
+def derive(ro, stats, dt, *, recorded_state=None):
     """Physical quantities of a rollout: tilt / rate / w per path and step, spreads, stock disagreement."""
     sm, ss = (np.asarray(stats[k], np.float64) for k in ("state_mean", "state_std"))
     phys = ro["fed"] * ss + sm                                         # [H, P, W, 45]
     g, w = phys[..., 6:9], phys[..., 3:6]
     mh = ro["mean_heads"] * ss[3:9] + sm[3:9]                          # [H, heads, W, 6]
-    now = ro["now"] * ss + sm
+    now = ro["now"] * ss + sm if recorded_state is None else np.asarray(recorded_state, dtype=np.float64)
     sd = _sd
     return dict(tilt=tilt_deg(g), rate=tilt_rate(g, w), wn=np.linalg.norm(w, axis=-1), w=w,
                 tilt_now=tilt_deg(now[:, 6:9]), wn_now=np.linalg.norm(now[:, 3:6], axis=-1),
@@ -686,7 +687,7 @@ def grid_scores(model, stats, data, splits, settings, pols, cache, base_key, fre
         o = np.column_stack([r["t"], r["n"]])
         ro = rollouts(model, stats, tr, name, o, settings["actions"], pols.get(name), cache, base_key)
         rows.append(r)
-        ds.append(derive(ro, stats, tr["_meta"]["step_dt"]))
+        ds.append(derive(ro, stats, tr["_meta"]["step_dt"], recorded_state=tr["state"][r["t"], r["n"]]))
     return _cat_rows(rows), (_cat_derived(ds) if ds else None)
 
 
@@ -702,11 +703,12 @@ def pair_readouts(model, stats, data, settings, params, pols, cache, base_key, n
         for L, (of, on) in pr.items():
             o = np.concatenate([of, on])
             W = len(of)
+            now = tr["state"][o[:, 0], o[:, 1]]
             rec = derive(rollouts(model, stats, tr, f"{name} pairs L{L}", o, "recorded", None, cache, base_key),
-                         stats, tr["_meta"]["step_dt"])
+                         stats, tr["_meta"]["step_dt"], recorded_state=now)
             warn = rec if settings["actions"] == "recorded" else derive(
                 rollouts(model, stats, tr, f"{name} pairs L{L}", o, settings["actions"], pols.get(name), cache, base_key),
-                stats, tr["_meta"]["step_dt"])
+                stats, tr["_meta"]["step_dt"], recorded_state=now)
             res["leads"][L] = lead_readout(rec, warn, tr, o, W, stats, params, cf, cn, n_boot, seed)
         out[name] = res
     return out
@@ -761,8 +763,14 @@ def lead_readout(rec, warn, tr, o, W, stats, params, cf, cn, n_boot, seed):
 def dev_params(rows, d, rate_q, probe_l2):
     dev = rows["split"] == "dev"
     neg = dev & (rows["label"] == 0)
-    rule = dict(tilt_deg=TILT_THR, rate_deg_s=float(np.quantile(d["rate"][0, 0][neg], rate_q)), rate_quantile=rate_q,
-                fixed_on="dev grid rows without a fall in the label window, mean path, step 1")
+    rates = d["rate_now"][neg]
+    if not len(rates) or not np.isfinite(rates).all():
+        raise ValueError("rate calibration needs finite recorded tilt rates on dev rows without a fall in the label window")
+    rate_deg_s = float(np.quantile(rates, rate_q))
+    if rate_deg_s <= 0:
+        raise ValueError("the recorded tilt-rate quantile must be positive to scale the cues")
+    rule = dict(tilt_deg=TILT_THR, rate_deg_s=rate_deg_s, rate_quantile=rate_q, rate_source=RATE_SOURCE,
+                fixed_on="recorded tilt rates on dev grid rows without a fall in the label window")
     params = dict(rule=rule, scales={})
     X, y = probe_features(d), rows["label"]
     params["probe"] = fit_logistic(X[dev], y[dev], probe_l2) if len(np.unique(y[dev])) == 2 else None
@@ -785,6 +793,13 @@ def dev_params(rows, d, rate_q, probe_l2):
         score=CONTROL, cue=BASE_CUE, scale=float(d["penalty_now"][neg].std() / sc) if sc > 0 else 0.0,
         rule="s_c = sd(penalty_now) / sd(cue_now) on the same rows (equal spread); control for the combined score")
     return params
+
+
+def recorded_rate_rule(params):
+    rule = params["rule"]
+    if rule.get("rate_source") != RATE_SOURCE:
+        raise ValueError("rerun dev to calibrate the tilt-rate threshold on recorded states")
+    return rule
 
 
 def episode_content(trace, n, s, e):
@@ -941,6 +956,7 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
            fresh_sources=(), fa_tolerance=0.02, fa_match_tolerance=None, min_episodes=None, fresh_actors=()):
     dev_dir = Path(dev_dir)
     rep = json.loads((dev_dir / "replay_dev.json").read_text())
+    recorded_rate_rule(rep["params"])
     with np.load(dev_dir / "dev_scores.npz", allow_pickle=False) as z:
         scores = {k[6:]: z[k] for k in z.files if k.startswith("score/")}
         rows = {k[4:]: z[k] for k in z.files if k.startswith("row/")}

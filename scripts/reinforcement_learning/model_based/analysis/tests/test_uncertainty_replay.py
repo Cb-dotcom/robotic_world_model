@@ -67,6 +67,25 @@ def test_tilt_rate_known_answer():
     assert ur.tilt_rate(g, np.array([0.0, 0.0, 1.0])) == pytest.approx(0.0, abs=1e-6)   # yaw does not tilt
 
 
+def test_rate_calibration_uses_only_recorded_dev_negative_rows():
+    rows = dict(split=np.array(["dev", "dev", "dev", "dev", "cal", "fresh"]),
+                label=np.array([0, 0, 0, 1, 0, 0]))
+    n = len(rows["label"])
+    shape = (ur.H, 6, n)
+    zeros = np.zeros(n)
+    spreads = {c: np.zeros((ur.H, n)) for c in ur.COMPS}
+    d = dict(rate_now=np.array([4.0, 9.0, 14.0, 200.0, 300.0, 400.0]),
+             tilt_now=zeros, wn_now=zeros, penalty_now=zeros, tilt=np.zeros(shape), wn=np.zeros(shape),
+             stock=np.zeros((ur.H, n)), dis_mean=spreads, dis_paths=spreads)
+    a = dict(d, rate=np.full(shape, 25.7))
+    b = dict(d, rate=np.full(shape, 38.4))
+    params_a, params_b = (ur.dev_params(rows, x, rate_q=0.9, probe_l2=0.01) for x in (a, b))
+    assert params_a["rule"] == params_b["rule"]
+    assert params_a["rule"]["rate_source"] == ur.RATE_SOURCE
+    assert params_a["rule"]["rate_deg_s"] == pytest.approx(13.0)
+    np.testing.assert_array_equal(ur.all_scores(a, params_a)[ur.BASE_CUE], ur.all_scores(b, params_b)[ur.BASE_CUE])
+
+
 def test_perfect_model_gives_zero_error_and_zero_spread():
     torch.manual_seed(0)
     A = torch.eye(45) * 0.9 + torch.randn(45, 45) * 0.01
@@ -539,6 +558,16 @@ def test_fresh_read_validates_code_config_actors_and_sources_before_the_ledger(t
     ur.freeze(tmp_path / "dev", ["cue/h8"], good, target_fa=0.2, fresh_sources=[f"src={tsha}"], min_episodes=(1, 1), fa_match_tolerance=0.05)
     frozen = json.loads(good.read_text())
     assert frozen["planned_fresh_sources"]["src"]["actor_sha256"] == rep["policies"]["src"]["sha256"]
+    assert frozen["params"]["rule"]["rate_source"] == ur.RATE_SOURCE
+
+    legacy_report = copy.deepcopy(rep)
+    legacy_report["params"]["rule"].pop("rate_source")
+    legacy_dev = tmp_path / "legacy_dev"
+    legacy_dev.mkdir()
+    (legacy_dev / "replay_dev.json").write_text(json.dumps(legacy_report))
+    with pytest.raises(ValueError, match="rerun dev.*recorded states"):
+        ur.freeze(legacy_dev, ["cue/h8"], tmp_path / "legacy.json", fresh_sources=[f"src={tsha}"],
+                  min_episodes=(1, 1), fa_match_tolerance=0.05)
 
     def tampered(name, edit):
         cfg = copy.deepcopy(frozen)
