@@ -713,10 +713,204 @@ def fc_compare(items, out=None):
     return text
 
 
+# ---------------------------------------------------------------- fm (#10): one-step tilt prediction error
+FM_CONTROLS = ("cue_now", "kin_cue/h8")
+FM_ERRORS = ("err_wm", "err_kin")
+FM_SCORES = FM_CONTROLS + FM_ERRORS + tuple(f"{c}+{e}" for c in FM_CONTROLS for e in FM_ERRORS)
+FM_PAIRS = tuple(x for c in FM_CONTROLS for x in ((f"{c}+err_wm", c), (f"{c}+err_kin", c), (f"{c}+err_wm", f"{c}+err_kin")))
+FM_EARLY = 20                     # rows: an "early" alarm fires at lead >= 20 rows inside the fall zone (lead 10..25)
+
+
+def prev_pairing(tr, name, rows):
+    """Row t pairs with step t-1 when t-1 has a full model history in the same episode (t - 1 - (HISTORY-1) >= start).
+    -> ok [R] bool, max |next_state[t-1] - state[t]| over the paired rows (must be 0: same episode, no reset)."""
+    start = {f"{name}/{n}/{k}": s for n, k, s, e, _ in ur.episodes(tr)}
+    s0 = np.array([start[e] for e in rows["episode"]])
+    ok = rows["t"] - ur.HISTORY >= s0
+    t, n = rows["t"][ok], rows["n"][ok]
+    gap = float(np.abs(tr["next_state"][t - 1, n].astype(np.float64) - tr["state"][t, n].astype(np.float64)).max()) if ok.any() else 0.0
+    return ok, gap
+
+
+def one_step_errors(tr, o, rp, stats, dt):
+    """|tilt| error at row t of the one-step forecasts made at t-1: world model (mean of heads, recorded history and
+    the applied action at t-1) and kinematic (rotate g_{t-1} by w_{t-1} over one step). Target: next_state[t-1]."""
+    sm, ss = (np.asarray(stats[k], np.float64) for k in ("state_mean", "state_std"))
+    prev = tr["state"][o[:, 0] - 1, o[:, 1]].astype(np.float64)
+    truth = ur.tilt_deg(tr["next_state"][o[:, 0] - 1, o[:, 1]].astype(np.float64)[:, 6:9])
+    wm_g = (rp["fed"][0, 0] * ss + sm)[:, 6:9]
+    kin_g = kin_gravity(prev[:, 6:9], prev[:, 3:6], dt)
+    return dict(err_wm=np.abs(ur.tilt_deg(wm_g) - truth), err_kin=np.abs(ur.tilt_deg(kin_g) - truth))
+
+
+def early_draws(score, rows, U, W, thr, early=FM_EARLY):
+    """Point and bootstrap draws of the share of fall units with an alarm at lead >= early rows."""
+    pos = np.flatnonzero(U["pos"])
+    hit = np.array([float(((score[U["idx"][j]] > thr) & (rows["lead"][U["idx"][j]] >= early)).any()) for j in pos])
+    Wp = W[:, pos]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return float(hit.mean()) if len(hit) else float("nan"), (Wp * hit).sum(1) / Wp.sum(1)
+
+
+def run_fm(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
+    rep, model, stats, desc, data = dev_inputs(wm, traces, dev_dir, split)
+    rule = ur.recorded_rate_rule(rep["params"])
+    cal_read = {r["sha256"] for r in rep["read"] if "cal" in r["splits"]}
+    if any(tr["_sha"] not in cal_read for tr in data.values()):
+        raise SystemExit("[t15 follow-up] REFUSED: fm sets thresholds on calibration rows the dev run read; not this trace")
+    st, key = rep["settings"], base_key(rep, desc)
+    grid = [(name, tr, ur.grid_rows(tr, name, tr["_sha"], ("dev", "cal"), st["stride"], st["split_seed"]))
+            for name, tr in data.items()]
+    grid = [g for g in grid if len(g[2]["t"])]
+    if not grid:
+        raise SystemExit("[t15 follow-up] no dev row")
+    rows_all = ur._cat_rows([r for _, _, r in grid])
+    rows_sha = hashlib.sha256(np.ascontiguousarray(np.column_stack([rows_all["t"], rows_all["n"]]), np.int64).tobytes()
+                              + "".join(tr["_sha"] for tr in data.values()).encode()).hexdigest()
+    if rows_sha != rep["rows_sha256"]:
+        raise SystemExit("[t15 follow-up] REFUSED: fm rows differ from the dev run's rows (traces, their order or settings)")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    pols = {n: ur.policy_for(n, tr, stats, policies or {}, rep["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
+    parts, near, pairing = [], {}, {}
+    for name, tr, r in grid:
+        ok, gap = prev_pairing(tr, name, r)
+        dev, fz = r["split"] == "dev", (r["outcome"] == "fall") & (r["lead"] >= ur.LEAD_MIN) & (r["lead"] <= ur.LEAD_MAX)
+        pairing[name] = dict(rows=int(len(ok)), paired=int(ok.sum()), unpaired=int((~ok).sum()),
+                             unpaired_dev=int((~ok & dev).sum()), unpaired_fall_zone=int((~ok & fz).sum()),
+                             max_abs_next_state_vs_state=gap)
+        if gap > 1e-6:
+            raise SystemExit(f"[t15 follow-up] REFUSED: {name}: next_state[t-1] != state[t] on a paired row ({gap})")
+        r = {k: (v[ok] if isinstance(v, np.ndarray) and len(v) == len(ok) else v) for k, v in r.items()}
+        o = np.column_stack([r["t"], r["n"]])
+        ro = ur.rollouts(model, stats, tr, name, o, st["actions"], pols.get(name), cache, key)
+        rp = ur.rollouts(model, stats, tr, f"{name} previous step", o - [1, 0], "recorded", None, cache, key)
+        f = fc_source(tr, o, ro, stats, rule, tr["_meta"]["step_dt"])
+        sc = {c: f["scores"][c] for c in FM_CONTROLS}
+        sc.update(one_step_errors(tr, o, rp, stats, tr["_meta"]["step_dt"]))
+        parts.append((r, sc))
+        near[name] = near_fall_onsets(tr, name, tr["_sha"], st["split_seed"])
+    rows = ur._cat_rows([r for r, _ in parts])
+    rows["stride"] = st["stride"]
+    sc = {k: np.concatenate([x[k] for _, x in parts]) for k in parts[0][1]}
+    neg = (rows["split"] == "dev") & (rows["label"] == 0)
+    scales = {}
+    for c in FM_CONTROLS:
+        for e in FM_ERRORS:
+            sd_e = sc[e][neg].std()
+            scales[f"{c}+{e}"] = float(sc[c][neg].std() / sd_e) if sd_e > 0 else 0.0
+            sc[f"{c}+{e}"] = sc[c] + scales[f"{c}+{e}"] * sc[e]
+    names = list(FM_SCORES)
+    thr, n_cal = ur.thresholds(sc, rows, names, rep["unit"], rep["target_fa"])
+    dev = rows["split"] == "dev"
+    dev_rows = dict({k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}, stride=st["stride"])
+    dsc = {k: sc[k][dev] for k in names}
+    tab, draws, aux = ur.table(dsc, dev_rows, rep["unit"], thr, names, rep["n_boot"], rep["seed"])
+    early, paired, strata_auc, recovery = {}, {}, {}, {}
+    rng = np.random.default_rng(rep["seed"])
+    for src, (sel, U, W) in aux.items():
+        sub = {k: v[sel] for k, v in dev_rows.items() if isinstance(v, np.ndarray)}
+        e_pt, e_dr = {}, {}
+        for k in names:
+            e_pt[k], e_dr[k] = early_draws(dsc[k][sel], sub, U, W, thr[k])
+        early[src] = {k: dict(point=e_pt[k], ci=ur.ci(e_dr[k])) for k in names}
+        paired[src] = [dict(candidate=c, baseline=b, fa=[tab[src][c]["fa"], tab[src][b]["fa"]],
+                            fa_flag=bool(abs(tab[src][c]["fa"] - tab[src][b]["fa"]) > FA_FLAG),
+                            early_diff=e_pt[c] - e_pt[b], early_diff_ci=ur.ci(e_dr[c] - e_dr[b]),
+                            **{f"{k}_diff": tab[src][c][k] - tab[src][b][k] for k in ("det", "auroc", "fa")},
+                            **{f"{k}_diff_ci": ur.ci(draws[src, c][k] - draws[src, b][k]) for k in ("det", "auroc", "fa")})
+                       for c, b in FM_PAIRS]
+        # information beyond the current state: within cue_now strata, does the error rank fall-zone rows higher?
+        strata = strata_of(dsc["cue_now"][sel])
+        bad = sub["label"] == 1
+        C, inv = episode_counts(sub["episode"], rep["n_boot"], rep["seed"])
+        strata_auc[src] = {}
+        for e in FM_ERRORS:
+            x = dsc[e][sel]
+            null = x.copy()
+            for s_ in np.unique(strata):
+                null[strata == s_] = rng.permutation(x[strata == s_])
+            cell = {}
+            for k, v in ((e, x), ("null", null)):
+                per, pooled = pooled_auroc(v, bad, strata)
+                cell[k] = dict(per_stratum=per, pooled=pooled, ci=ur.ci([pooled_auroc(v, bad, strata, wb[inv])[1] for wb in C]))
+            strata_auc[src][e] = cell
+        strata_auc[src]["fall_zone_rows_per_stratum"] = [int((bad & (strata == s_)).sum()) for s_ in range(FC_STRATA)]
+        groups = {f"{m}_{'recovered' if rr else 'unresolved'}": [x for x in near[src] if x["recovered"][m] == rr]
+                  for m in RECOVERY for rr in (True, False)}
+        idx = {g: [np.flatnonzero((sub["episode"] == x["episode"]) & (x["r"] - sub["t"] >= ur.LEAD_MIN) &
+                                  (x["r"] - sub["t"] <= ur.LEAD_MAX)) for x in xs] for g, xs in groups.items()}
+        recovery[src] = dict(counts={g: dict(onsets=len(xs), with_scored_rows=sum(len(i) > 0 for i in idx[g]))
+                                     for g, xs in groups.items()},
+                             alarm={k: {g: [bool((dsc[k][sel][i] > thr[k]).any()) for i in ii if len(i)]
+                                        for g, ii in idx.items()} for k in names})
+    res = dict(kind="t15 fm one-step tilt prediction error (EXPLORATORY, development data only, no claim)",
+               unit=rep["unit"], target_fa=rep["target_fa"], n_boot=rep["n_boot"], rule=rule, settings=st,
+               model=rep["model"], traces={n: tr["_sha"] for n, tr in data.items()}, rows_sha256_dev_run=rows_sha,
+               pairing=pairing, scales=scales, thresholds=thr, calibration_surviving_units=n_cal, table=tab,
+               early=early, early_rows=FM_EARLY, paired=paired, fa_flag=FA_FLAG, strata_auroc=strata_auc,
+               recovery=recovery, dev_report_sha256=ur.sha256(Path(dev_dir) / "replay_dev.json"),
+               definitions=dict(err_wm="|tilt(world-model mean-of-heads prediction of row t, made at t-1 from the recorded "
+                                       "history and the applied action at t-1) - tilt(row t)| (deg)",
+                                err_kin="|tilt(g_{t-1} rotated by w_{t-1} over one step) - tilt(row t)| (deg)",
+                                combination="control + s x error, s = sd(control) / sd(error) on dev rows without a fall "
+                                            "in the label window",
+                                strata=f"{FC_STRATA} equal-count bins of cue_now over the batch's dev rows; label = fall "
+                                       f"zone (lead {ur.LEAD_MIN}..{ur.LEAD_MAX} rows)",
+                                early=f"alarm at lead >= {FM_EARLY} rows inside the fall zone"),
+               policies={n: p[2] for n, p in pols.items()} or None, code_sha256=ur.sha256(__file__))
+    (out / "followup_fm.json").write_text(json.dumps(ur._safe(res), indent=1))
+    text = fm_text(res)
+    (out / "followup_fm.txt").write_text(text)
+    print(text, flush=True)
+    return res
+
+
+def fm_text(res):
+    f, ci = ur._f, lambda c: f"[{ur._f(c[0])}, {ur._f(c[1])}]"
+    D = res["definitions"]
+    L = ["T15 fm ONE-STEP TILT PREDICTION ERROR - EXPLORATORY, development data only, no claim (thresholds from the "
+         "calibration split, readout on dev rows; 95 % episode-cluster bootstrap)",
+         f"model {res['model']['path']} sha256 {res['model']['sha256'][:12]}; rule tilt {f(res['rule']['tilt_deg'], 1)} deg, "
+         f"rate {f(res['rule']['rate_deg_s'], 2)} deg/s ({res['rule'].get('rate_source')})",
+         f"err_wm: {D['err_wm']}; err_kin: {D['err_kin']}; {D['combination']}: " +
+         ", ".join(f"{k} s={f(v, 4)}" for k, v in res["scales"].items()),
+         "PAIRING (row t with step t-1 in the same episode, full history): " + "; ".join(
+             f"{n}: {p['paired']} / {p['rows']} rows paired, unpaired {p['unpaired']} (dev {p['unpaired_dev']}, fall zone "
+             f"{p['unpaired_fall_zone']}), max |next_state[t-1] - state[t]| {p['max_abs_next_state_vs_state']:.2e}"
+             for n, p in res["pairing"].items()) + " (unpaired rows dropped from every score)"]
+    for src, t in res["table"].items():
+        L.append(f"WARNING {src}: fall units {t['fall_units']}, surviving units {t['surviving_units']} | FA [95%] | det [95%] | "
+                 f"early det (lead >= {res['early_rows']} rows) [95%] | AUROC [95%] | median lead | det at lead 10/15/20/25")
+        for k in res["thresholds"]:
+            x, e = t[k], res["early"][src][k]
+            L.append(f"  {k:22s} {f(x['fa'])} {ci(x['fa_ci'])} | {f(x['det'])} {ci(x['det_ci'])} | {f(e['point'])} "
+                     f"{ci(e['ci'])} | {f(x['auroc'])} {ci(x['auroc_ci'])} | {f(x['lead_median'], 0)} | " +
+                     " ".join(f(x[f'det_L{l}'], 2) for l in ur.LEADS))
+        L.append(f"  PAIRED {src} (candidate - baseline; ! = realized FA differ by > {res['fa_flag']}: inconclusive)")
+        for p in res["paired"][src]:
+            L.append(f"    {p['candidate'] + ' - ' + p['baseline']:34s} det {f(p['det_diff'])} {ci(p['det_diff_ci'])} "
+                     f"early {f(p['early_diff'])} {ci(p['early_diff_ci'])} AUROC {f(p['auroc_diff'])} {ci(p['auroc_diff_ci'])} "
+                     f"FA {f(p['fa'][0])} / {f(p['fa'][1])} {'!' if p['fa_flag'] else ''}")
+        sa = res["strata_auroc"][src]
+        L.append(f"  WITHIN cue_now STRATA {src}: pooled AUROC of the error for fall-zone rows [95%] (shuffled null); "
+                 f"fall-zone rows per stratum {sa['fall_zone_rows_per_stratum']}")
+        for e in FM_ERRORS:
+            L.append(f"    {e:8s} {f(sa[e][e]['pooled'])} {ci(sa[e][e]['ci'])} (null {f(sa[e]['null']['pooled'])} "
+                     f"{ci(sa[e]['null']['ci'])}) per stratum " + " ".join(f(x, 2) for x in sa[e][e]["per_stratum"]))
+        rc = res["recovery"][src]
+        L.append(f"  RECOVERY COVERAGE {src}: near-fall onsets (with scored rows 10..25 before onset): " +
+                 ", ".join(f"{g} {v['onsets']} ({v['with_scored_rows']})" for g, v in rc["counts"].items()))
+        for k in res["thresholds"]:
+            L.append(f"    alarm before onset {k:22s} " + ", ".join(
+                f"{g} {sum(v)}/{len(v)}" for g, v in rc["alarm"][k].items()))
+    return "\n".join(L) + "\n"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("fa", "fb", "fc"):
+    for name in ("fa", "fb", "fc", "fm"):
         s = sub.add_parser(name)
         s.add_argument("--wm", required=True, help="the dev run's shared checkpoint")
         s.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
@@ -724,7 +918,7 @@ def main(argv=None):
         s.add_argument("--out", type=Path, required=True)
         s.add_argument("--cache", type=Path, required=True)
         s.add_argument("--split", default="dev", help="dev only; anything else is refused")
-        if name in ("fb", "fc"):
+        if name in ("fb", "fc", "fm"):
             s.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
         if name == "fc":
             s.add_argument("--recorded", action="store_true",
@@ -742,6 +936,8 @@ def main(argv=None):
         run_fa(a.wm, traces, a.dev, a.out, a.cache, a.split)
     elif a.cmd == "fb":
         run_fb(a.wm, traces, a.dev, a.out, a.cache, pols, a.split)
+    elif a.cmd == "fm":
+        run_fm(a.wm, traces, a.dev, a.out, a.cache, pols, a.split)
     else:
         run_fc(a.wm, traces, a.dev, a.out, a.cache, pols, a.split, a.recorded)
     return 0

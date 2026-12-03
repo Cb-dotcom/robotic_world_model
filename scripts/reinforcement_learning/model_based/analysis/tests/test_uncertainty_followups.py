@@ -358,3 +358,49 @@ def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_p
     (tmp_path / "fc3" / "followup_fc.json").write_text(json.dumps(bad))
     with pytest.raises(SystemExit, match="shared recorded tilt-rate rule"):
         uf.fc_compare([("ETH", tmp_path / "fc1"), ("other", tmp_path / "fc3")])
+
+
+# ---------------------------------------------------------------- fm (one-step tilt prediction error, #10)
+def test_fm_pairing_and_perfect_model_zero_one_step_error():
+    torch.manual_seed(0)
+    A = torch.eye(45) * 0.9 + torch.randn(45, 45) * 0.01
+    B = torch.randn(45, 12) * 0.05
+    tr = linear_trace(A, B, T=300, N=4)
+    r = ur.grid_rows(tr, "s", "0" * 64, ("dev", "cal", "fresh"))
+    ok, gap = uf.prev_pairing(tr, "s", r)
+    start = {f"s/{n}/{k}": s for n, k, s, e, _ in ur.episodes(tr)}
+    s0 = np.array([start[e] for e in r["episode"]])
+    np.testing.assert_array_equal(ok, r["t"] - 1 - (ur.HISTORY - 1) >= s0)     # previous step has a full history
+    assert (r["t"] - (ur.HISTORY - 1) >= s0).all() and gap == 0.0              # every grid row has its own history
+    o = np.column_stack([r["t"], r["n"]])[ok]
+    rp = ur.rollout(Perfect(A, B), STATS, tr, o - [1, 0])                     # recorded history + applied action at t-1
+    e = uf.one_step_errors(tr, o, rp, STATS, 0.02)
+    assert len(e["err_wm"]) == len(o) and e["err_wm"].max() < 1e-3             # perfect model: no one-step error
+    assert e["err_kin"].mean() > 1e-3                                         # linear dynamics are not a rigid rotation
+
+
+def test_fm_end_to_end_dev_rows_pairs_and_recovery(tmp_path, monkeypatch):
+    wm, traces = _saved(tmp_path, monkeypatch)
+    cache = tmp_path / "cache"
+    ur.run_dev(wm, traces, tmp_path / "dev", cache, actions="policy", n_boot=20, target_fa=0.2, unit="segment")
+    seen = _spy(monkeypatch)
+    res = uf.run_fm(wm, traces, tmp_path / "dev", tmp_path / "fm", cache)
+    sha = ur.sha256(traces[0][1])
+    assert seen                                                       # the previous-step rollouts are new (not cached)
+    for done, o in seen:                                              # dev rows + calibration rows for thresholds, never fresh
+        ep = c0.episode_index(done)
+        assert {ur.split_of(sha, n, ep[t, n]) for t, n in o} <= {"dev", "cal"}
+    p = res["pairing"]["src"]
+    assert p["paired"] + p["unpaired"] == p["rows"] and p["max_abs_next_state_vs_state"] == 0.0
+    assert set(res["thresholds"]) == set(uf.FM_SCORES) and set(res["scales"]) == {s for s in uf.FM_SCORES if "+" in s}
+    t = res["table"]["src"]
+    for q in res["paired"]["src"]:
+        assert q["det_diff"] == t[q["candidate"]]["det"] - t[q["baseline"]]["det"]
+        assert q["fa_flag"] == (abs(q["fa"][0] - q["fa"][1]) > uf.FA_FLAG)
+    assert [(q["candidate"], q["baseline"]) for q in res["paired"]["src"]] == list(uf.FM_PAIRS)
+    assert set(res["strata_auroc"]["src"]) >= set(uf.FM_ERRORS)
+    assert set(res["recovery"]["src"]["counts"]) == {"strict_recovered", "strict_unresolved", "loose_recovered", "loose_unresolved"}
+    txt = (tmp_path / "fm" / "followup_fm.txt").read_text()
+    assert "EXPLORATORY, development data only, no claim" in txt and "RECOVERY COVERAGE" in txt and "PAIRING" in txt
+    with pytest.raises(SystemExit, match="dev split only"):
+        uf.run_fm(wm, traces, tmp_path / "dev", tmp_path / "fm_fresh", cache, split="fresh")
