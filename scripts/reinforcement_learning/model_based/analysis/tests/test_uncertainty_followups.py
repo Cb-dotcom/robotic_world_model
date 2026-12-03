@@ -144,7 +144,15 @@ def test_followups_read_dev_only_and_refuse_other_splits_and_unread_traces(tmp_p
     assert all(res["table"]["src"][k]["fa"] <= 0.2 + 1e-12 for k in uf.FB_SCORES)      # common budget, one source
     uf.run_fa(wm, traces, tmp_path / "dev", tmp_path / "fa", cache, n_boot=20)
     assert _all_dev(seen, sha) and (tmp_path / "fa" / "followup_fa.txt").exists()
+    n_seen = len(seen)
+    res = uf.run_fc(wm, traces, tmp_path / "dev", tmp_path / "fc", cache)
+    assert len(seen) == n_seen                                        # fc: the dev run's rows, every rollout from the cache
+    assert res["recorded_rollouts_in_cache"] == {"src": False} and set(res["table"]["src"]) >= set(uf.FC_SCORES)
+    assert "EXPLORATORY, development data only, no claim" in (tmp_path / "fc" / "followup_fc.txt").read_text()
+    assert set(res["sources"]["src"]["q2"]) == {f"{c}/h{h}" for c in uf.FC_COMPS for h in ur.STEPS}
     for split in ("fresh", "cal"):
+        with pytest.raises(SystemExit, match="dev split only"):
+            uf.run_fc(wm, traces, tmp_path / "dev", tmp_path / f"w_{split}", cache, split=split)
         with pytest.raises(SystemExit, match="dev split only"):
             uf.run_fb(wm, traces, tmp_path / "dev", tmp_path / f"x_{split}", cache, split=split)
         with pytest.raises(SystemExit, match="dev split only"):
@@ -156,4 +164,88 @@ def test_followups_read_dev_only_and_refuse_other_splits_and_unread_traces(tmp_p
     np.savez(other, **tr)
     with pytest.raises(SystemExit, match="not read by this dev run"):
         uf.run_fa(wm, [("new", other)], tmp_path / "dev", tmp_path / "z", cache)
+    with pytest.raises(SystemExit, match="not read by this dev run"):
+        uf.run_fc(wm, [("new", other)], tmp_path / "dev", tmp_path / "z", cache)
     assert not (tmp_path / "z").exists() and not list(tmp_path.glob("**/*ledger*"))
+
+
+# ---------------------------------------------------------------- fc (forecast check)
+def test_fc_kinematic_projection_known_answer():
+    g, w = np.array([[0.0, 0.0, -1.0]]), np.array([[0.5, 0.0, 0.0]])
+    assert ur.tilt_deg(uf.kin_gravity(g, w, 0.4))[0] == pytest.approx(np.degrees(0.2))     # roll 0.5 rad/s for 0.4 s
+    np.testing.assert_array_equal(uf.kin_gravity(g, np.zeros((1, 3)), 0.4), g)              # no rotation: unchanged
+    rng = np.random.default_rng(0)
+    g0, w0 = rng.normal(size=(50, 3)), rng.normal(size=(50, 3))
+    ge = g0.copy()
+    for _ in range(4000):                                         # g_dot = g x w, small Euler steps
+        ge = ge + 1e-4 * np.cross(ge, w0)
+    got = uf.kin_gravity(g0, w0, 0.4)
+    np.testing.assert_allclose(got, ge, atol=2e-3)
+    np.testing.assert_allclose(np.linalg.norm(got, axis=-1), np.linalg.norm(g0, axis=-1))
+    dt = 1e-6                                                     # same rule as ur.tilt_rate
+    np.testing.assert_allclose((ur.tilt_deg(uf.kin_gravity(g0, w0, dt)) - ur.tilt_deg(g0)) / dt, ur.tilt_rate(g0, w0, dt),
+                               rtol=1e-3, atol=1e-3)
+
+
+def test_fc_strata_top_decile_and_pooled_auroc():
+    rng = np.random.default_rng(0)
+    cue = rng.random(2000)
+    strata = uf.strata_of(cue)
+    assert np.bincount(strata).tolist() == [400] * uf.FC_STRATA
+    err = 10 * cue + rng.random(2000)
+    bad = uf.top_error(err, strata)
+    assert [int(bad[strata == s].sum()) for s in range(uf.FC_STRATA)] == [40] * uf.FC_STRATA
+    per, pooled = uf.pooled_auroc(err, bad, strata)
+    assert per == [1.0] * uf.FC_STRATA and pooled == 1.0
+    _, pooled = uf.pooled_auroc(strata.astype(float), bad, strata)        # ranks strata only: 0.5 within them
+    assert pooled == 0.5
+    shuffled = err.copy()
+    for s in range(uf.FC_STRATA):
+        shuffled[strata == s] = rng.permutation(err[strata == s])
+    assert abs(uf.pooled_auroc(shuffled, bad, strata)[1] - 0.5) < 0.06
+
+
+def test_fc_near_fall_onsets_strict_and_loose_recovery():
+    T, N = 400, 4
+    tr = random_trace(T=T, N=N, falls=((180, 3),), timeouts=(), seed=0)
+    tr["state"][..., 0:6] = 0
+    tr["state"][..., 6:9] = [0, 0, -1]
+    tilted = lambda deg: [np.sin(np.radians(deg)), 0, -np.cos(np.radians(deg))]
+    tr["state"][100:102, 0, 6:9] = tilted(25)                   # env 0: near-fall, then 12 deg to the window end
+    tr["state"][102:300, 0, 6:9] = tilted(12)                   #   -> unresolved (strict 10 deg), recovered (loose 15)
+    tr["state"][100, 1, 6:9] = tilted(25)                       # env 1: near-fall, again 10 rows later, then calm
+    tr["state"][110, 1, 6:9] = tilted(25)                       #   -> one onset (110 has a near-fall row before it)
+    tr["state"][10, 2, 6:9] = tilted(25)                        # env 2: < 25 calm rows before it -> no onset
+    tr["state"][350, 2, 6:9] = tilted(25)                       #   follow-up not observed -> no onset
+    tr["state"][100, 3, 6:9] = tilted(25)                       # env 3: falls 80 rows later -> not a near-fall
+    sha = _dev_sha([(0, 0), (1, 0), (2, 0), (3, 0), (3, 1)])
+    got = {(x["n"], x["r"]): x["recovered"] for x in uf.near_fall_onsets(tr, "s", sha)}
+    assert got == {(0, 100): dict(strict=False, loose=True), (1, 100): dict(strict=True, loose=True)}
+    assert uf.RECOVERY["strict"] == (uf.STABLE_TILT_DEG, uf.STABLE_RATE_DEG_S, uf.RECOVER_ROWS) == (10.0, 60.0, 25)
+    assert uf.RECOVERY["loose"] == (15.0, 90.0, 15)
+
+
+def test_fc_perfect_model_same_rows_zero_wm_error():
+    torch.manual_seed(0)
+    A = torch.eye(45) * 0.9 + torch.randn(45, 45) * 0.01
+    B = torch.randn(45, 12) * 0.05
+    tr = linear_trace(A, B, T=300, N=4)
+    r = ur.grid_rows(tr, "s", "0" * 64, ("dev", "cal", "fresh"))
+    o = np.column_stack([r["t"], r["n"]])
+    ro = ur.rollout(Perfect(A, B), STATS, tr, o)                              # recorded actions
+    f = uf.fc_source(tr, o, ro, STATS, dict(tilt_deg=30.0, rate_deg_s=50.0), 0.02, rec=ro)
+    assert set(f["fc"]) == {"persist", "kin", "wm", "wm_recorded"}
+    for h in ur.STEPS:
+        for c in uf.FC_COMPS:
+            assert all(len(f["fc"][m][h][c]) == len(o) for m in f["fc"])         # every method on the same rows
+            assert np.abs(f["fc"]["wm"][h][c] - f["truth"][h][c]).max() < 1e-3
+            assert np.abs(f["dis"][h][c]).max() < 1e-3
+        assert np.abs(f["fc"]["persist"][h]["vx"] - f["truth"][h]["vx"]).mean() > 1e-2
+    assert all(len(v) == len(o) and np.isfinite(v).all() for v in f["scores"].values())
+    f["scores"]["cue/h8+u"] = f["scores"]["cue/h8"]
+    C, inv = uf.episode_counts(r["episode"], 20)
+    out = uf.fc_readout(r, f, [], {k: 0.0 for k in uf.FC_SCORES}, C, inv)
+    assert out["rows"] == len(o) and out["subsets"]["fall_zone"] > 0
+    assert out["q1"]["wm/h8/tilt"]["all"]["abs"]["mean"] < 1e-3 and out["q1"]["persist/h8/vx"]["all"]["abs"]["mean"] > 1e-2
+    assert set(out["near_fall"]["alarm"]["cue_now"]) == {"strict_recovered", "strict_unresolved", "loose_recovered",
+                                                         "loose_unresolved"}

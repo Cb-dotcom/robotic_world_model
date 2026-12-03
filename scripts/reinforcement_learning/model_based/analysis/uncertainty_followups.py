@@ -33,6 +33,34 @@ F-b  (EXPLORATORY, development data only; no claim) second-most-unstable of the 
      the head paths), worst_path/h8, mean_of_paths/h8, mean_rule/h8 and cue/h8 (ensemble-mean path), tilt_now,
      stock/h8. Common false-alarm budget: every score is thresholded on the pooled DEV surviving units at the dev
      run's target rate (exploratory: thresholds and readout on the same dev units).
+fc   (EXPLORATORY, development data only; no claim) forecast check. The dev run's grid rows (dev + calibration splits,
+     the same rows, so the dev run's policy rollouts are loaded from the cache); calibration rows only set the warning
+     thresholds (as the dev run does), every readout is on dev rows. Every method starts from the same rows t.
+     Methods, horizons h = 1, 4, 8 (state of row t + h):
+       persist  the recorded state of row t held (tilt, body rates, vx, vy).
+       kin      gravity turned with the recorded body angular velocity of row t held: g_dot = g x w (body frame, the
+                rule of ur.tilt_rate), integrated exactly (g turns about -w by |w| h dt; dt = the trace's step_dt, the
+                control step); body rates and velocities held (= persist for them).
+       wm       ensemble-mean path of the dev run's rollout (--actions of the dev run, policy); wm_recorded = the same
+                with recorded actions, reported only if those rollouts are already in the cache (never computed here).
+       wm+u     wm with per-component disagreement: std (ddof 1) over the five head-driven paths at step h of tilt,
+                roll / pitch / yaw rate, vx, vy (the cache keeps per-head mean-path predictions only for ang vel and
+                gravity, so the path spread is used for every component; at h1 it equals the per-head spread).
+     Q1 prediction: forecast - recorded (signed, absolute) per component on all dev rows, on fall-zone rows (fall within
+        LEAD_MAX rows) and on high-tilt rows without a fall within LEAD_MAX rows (recorded tilt >= HIGH_TILT_DEG).
+     Q2 uncertainty: strata = FC_STRATA equal-count bins of cue_now (quantiles over the batch's dev rows); in each stratum
+        "badly wrong" = |wm error| above its TOP_ERR_Q quantile; AUROC of the disagreement of that component and step;
+        pooled within strata (pairs inside a stratum only, weight n_bad x n_ok); null = disagreement shuffled within
+        each stratum (seed 0).
+     Q3 warning: cue_now, kin_cue/h4, kin_cue/h8 (cue rule on the kinematic path), cue/h4, cue/h8 (wm), cue/h8+u =
+        cue/h8 + s_u x cue_sd/h8 (cue_sd = std over the five head paths of each path's cue over steps 1..8; s_u = sd(cue/h8)
+        / sd(cue_sd/h8) on dev rows without a fall in the label window, as combined_scale), penalty_now. Thresholds on the
+        calibration units at the dev run's target rate; detection, realized FA, AUROC, lead on dev units. Near-falls:
+        onset r = a recorded row with tilt >= NEAR_TILT_DEG or tilt rate >= NEAR_RATE_DEG_S and none in the LEAD_MAX rows
+        before it, no fall within FOLLOW rows after r, all FOLLOW rows observed; recovered per RECOVERY (strict = F-a's
+        rule, loose = 15 deg / 90 deg/s / 15 rows), applied to rows r .. r + FOLLOW as in F-a; a unit = the dev grid rows
+        LEAD_MIN..LEAD_MAX rows before r; alarm fraction per score at its calibration threshold.
+     Intervals: 95 % episode-cluster bootstrap per batch (Q2: the top-decile labels are held fixed).
 """
 from __future__ import annotations
 
@@ -118,12 +146,12 @@ def fa_events(tr, sha, split_seed=0):
     return out
 
 
-def recovered(tilt, rate, hi):
-    """RECOVER_ROWS consecutive stable rows (tilt < STABLE_TILT_DEG, |tilt rate| < STABLE_RATE_DEG_S) after the last
-    near-fall row hi, inside the observed window."""
+def recovered(tilt, rate, hi, stable_tilt=STABLE_TILT_DEG, stable_rate=STABLE_RATE_DEG_S, rows=RECOVER_ROWS):
+    """`rows` consecutive stable rows (tilt < stable_tilt, |tilt rate| < stable_rate) after the last near-fall row hi,
+    inside the observed window (defaults: F-a's rule)."""
     after = np.flatnonzero(hi)[-1] + 1
-    ok = (tilt[after:] < STABLE_TILT_DEG) & (np.abs(rate[after:]) < STABLE_RATE_DEG_S)
-    return len(ok) >= RECOVER_ROWS and np.convolve(ok, np.ones(RECOVER_ROWS), "valid").max() >= RECOVER_ROWS
+    ok = (tilt[after:] < stable_tilt) & (np.abs(rate[after:]) < stable_rate)
+    return len(ok) >= rows and np.convolve(ok, np.ones(rows), "valid").max() >= rows
 
 
 def match_nonfalls(events, seed=0):
@@ -155,11 +183,17 @@ def signed_errors(ro, tr, o, stats, dcmd=None):
                 velocity=np.linalg.norm(phys[..., 0:3], axis=-1) - np.linalg.norm(y[..., 0:3], axis=-1))
 
 
-def episode_weights(episodes, n_boot, seed=0):
-    """Episode-cluster bootstrap multiplicities [n_boot, events]: the events of one episode are resampled together."""
+def episode_counts(episodes, n_boot, seed=0):
+    """Episode-cluster bootstrap: per-episode multiplicities [n_boot, episodes] and each item's episode index."""
     eps, inv = np.unique(episodes, return_inverse=True)
     rng = np.random.default_rng(seed)
-    return np.stack([np.bincount(rng.integers(0, len(eps), len(eps)), minlength=len(eps)) for _ in range(n_boot)])[:, inv]
+    return np.stack([np.bincount(rng.integers(0, len(eps), len(eps)), minlength=len(eps)) for _ in range(n_boot)]), inv
+
+
+def episode_weights(episodes, n_boot, seed=0):
+    """Episode-cluster bootstrap multiplicities [n_boot, events]: the events of one episode are resampled together."""
+    C, inv = episode_counts(episodes, n_boot, seed)
+    return C[:, inv]
 
 
 def _wmean(W, x, sel):
@@ -281,10 +315,273 @@ def run_fb(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
     return res
 
 
+# ---------------------------------------------------------------- fc (forecast check)
+FC_COMPS = ("tilt", "roll_rate", "pitch_rate", "yaw_rate", "vx", "vy")
+FC_SUBSETS = ("all", "fall_zone", "high_tilt_no_fall")
+FC_SCORES = ("cue_now", "kin_cue/h4", "kin_cue/h8", "cue/h4", "cue/h8", "cue/h8+u", "penalty_now")
+HIGH_TILT_DEG = STABLE_TILT_DEG   # high tilt: recorded tilt >= 10 deg, outside the strict "stable gait" band
+FC_STRATA = 5                     # equal-count bins of cue_now over the batch's dev rows
+TOP_ERR_Q = 0.9                   # badly wrong: |error| above the stratum's 0.9 quantile (top decile)
+LOOSE_STABLE_TILT_DEG, LOOSE_STABLE_RATE_DEG_S, LOOSE_RECOVER_ROWS = 15.0, 90.0, 15
+RECOVERY = dict(strict=(STABLE_TILT_DEG, STABLE_RATE_DEG_S, RECOVER_ROWS),            # F-a's rule
+                loose=(LOOSE_STABLE_TILT_DEG, LOOSE_STABLE_RATE_DEG_S, LOOSE_RECOVER_ROWS))
+
+
+def kin_gravity(g, w, t):
+    """Body-frame gravity after t s of constant body angular velocity w under g_dot = g x w (ur.tilt_rate's rule),
+    exact: g turns about -w by |w| t (Rodrigues)."""
+    wn = np.linalg.norm(w, axis=-1, keepdims=True)
+    k, th = -w / np.maximum(wn, 1e-12), wn * t
+    return g * np.cos(th) + np.cross(k, g) * np.sin(th) + k * (k * g).sum(-1, keepdims=True) * (1 - np.cos(th))
+
+
+def _comps(x):
+    """{component: [...]} of physical states [..., 45]: tilt (deg), body rates (rad/s), vx, vy (m/s)."""
+    return dict(tilt=ur.tilt_deg(x[..., 6:9]), roll_rate=x[..., 3], pitch_rate=x[..., 4], yaw_rate=x[..., 5],
+                vx=x[..., 0], vy=x[..., 1])
+
+
+def fc_source(tr, o, ro, stats, rule, dt, rec=None):
+    """Forecasts of every method on the same rows o, the recorded truth, the head-path disagreement and the warning
+    scores. ro: the rollout of the dev run's actions; rec: recorded-action rollout (optional)."""
+    sm, ss = (np.asarray(stats[k], np.float64) for k in ("state_mean", "state_std"))
+    now = tr["state"][o[:, 0], o[:, 1]].astype(np.float64)                      # [W, 45] row t
+    y = gather(tr["next_state"], o, 0, ur.H).astype(np.float64)                  # [W, H, 45]: [:, k-1] = row t + k
+    g, w = now[:, 6:9], now[:, 3:6]
+    kin_g = np.stack([kin_gravity(g, w, k * dt) for k in range(1, ur.H + 1)])     # [H, W, 3]
+    paths = {m: r["fed"] * ss + sm for m, r in (("wm", ro), ("wm_recorded", rec)) if r is not None}   # [H, P, W, 45]
+    persist = _comps(now)
+    truth, fc, dis = {}, {m: {} for m in ("persist", "kin", *paths)}, {}
+    for h in ur.STEPS:
+        truth[h] = _comps(y[:, h - 1])
+        fc["persist"][h], fc["kin"][h] = persist, dict(persist, tilt=ur.tilt_deg(kin_g[h - 1]))
+        for m, ph in paths.items():
+            fc[m][h] = _comps(ph[h - 1, 0])
+        dis[h] = {c: ur._sd(v, 0) for c, v in _comps(paths["wm"][h - 1, 1:]).items()}
+    d = ur.derive(ro, stats, dt)
+    sc = ur.all_scores(d, dict(rule=rule))
+    kin_u = np.maximum(ur.tilt_deg(kin_g) / rule["tilt_deg"], ur.tilt_rate(kin_g, w) / rule["rate_deg_s"])    # [H, W]
+    u = np.maximum(d["tilt"] / rule["tilt_deg"], d["rate"] / rule["rate_deg_s"]).max(0)                     # [P, W]
+    scores = {"cue_now": sc["cue_now"], "kin_cue/h4": kin_u[:4].max(0), "kin_cue/h8": kin_u.max(0), "cue/h4": sc["cue/h4"],
+              "cue/h8": sc["cue/h8"], "cue_sd/h8": ur._sd(u[1:], 0), "penalty_now": sc["penalty_now"]}
+    return dict(truth=truth, fc=fc, dis=dis, scores=scores, tilt_now=persist["tilt"])
+
+
+def near_fall_onsets(tr, name, sha, split_seed=0):
+    """Recorded near-fall onsets in dev episodes (see the module docstring, fc) with both recovery verdicts."""
+    st = tr["state"].astype(np.float64)
+    tilt, rate = ur.tilt_deg(st[..., 6:9]), ur.tilt_rate(st[..., 6:9], st[..., 3:6])
+    out = []
+    for n, k, s, e, outcome in ur.episodes(tr):
+        if ur.split_of(sha, n, k, split_seed) != "dev":
+            continue
+        ti, ra = tilt[s:e + 1, n], rate[s:e + 1, n]
+        hi = (ti >= NEAR_TILT_DEG) | (ra >= NEAR_RATE_DEG_S)
+        for i in np.flatnonzero(hi):
+            if i < ur.LEAD_MAX or hi[i - ur.LEAD_MAX:i].any() or e - (s + i) < FOLLOW + (outcome == "fall"):
+                continue
+            w = slice(i, i + FOLLOW + 1)
+            out.append(dict(n=int(n), r=int(s + i), episode=f"{name}/{n}/{k}",
+                            recovered={m: bool(recovered(ti[w], ra[w], hi[w], *v)) for m, v in RECOVERY.items()}))
+    return out
+
+
+def _boot_mean(C, inv, x, sel):
+    """Episode-cluster bootstrap draws of the mean of x[sel] (C [n_boot, episodes], inv: episode of each item)."""
+    E = C.shape[1]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (C @ np.bincount(inv[sel], x[sel], E)) / (C @ np.bincount(inv[sel], minlength=E))
+
+
+def _cell(C, inv, x, sel):
+    return dict(n=int(sel.sum()), mean=float(x[sel].mean()) if sel.any() else float("nan"), ci=ur.ci(_boot_mean(C, inv, x, sel)))
+
+
+def strata_of(x, k=FC_STRATA):
+    """Equal-count bins 0..k-1 of x (its quantiles)."""
+    return np.searchsorted(np.quantile(x, np.linspace(0, 1, k + 1)[1:-1]), x, "right")
+
+
+def top_error(err, strata, q=TOP_ERR_Q):
+    bad = np.zeros(len(err), bool)
+    for s in np.unique(strata):
+        m = strata == s
+        bad[m] = err[m] > np.quantile(err[m], q)
+    return bad
+
+
+def pooled_auroc(score, bad, strata, w=None):
+    """Per-stratum AUROC of score for `bad`, and the pooled within-strata AUROC (pairs inside a stratum only)."""
+    w = np.ones(len(score)) if w is None else w
+    per, num, den = [], 0.0, 0.0
+    for s in np.unique(strata):
+        p, q = (strata == s) & bad, (strata == s) & ~bad
+        a = ur.auroc(score[p], score[q], w[p], w[q])
+        per.append(a)
+        if np.isfinite(a):
+            num, den = num + a * w[p].sum() * w[q].sum(), den + w[p].sum() * w[q].sum()
+    return per, num / den if den > 0 else float("nan")
+
+
+def fc_readout(rows, f, near, thr, C, inv, seed=0):
+    """Q1, Q2 and the near-fall part of Q3 for one batch; rows / f / near: its dev rows, fc_source output, onsets."""
+    fall_zone = (rows["outcome"] == "fall") & (rows["lead"] >= 0) & (rows["lead"] <= ur.LEAD_MAX)
+    subsets = dict(all=np.ones(len(fall_zone), bool), fall_zone=fall_zone,
+                   high_tilt_no_fall=(f["tilt_now"] >= HIGH_TILT_DEG) & ~fall_zone)
+    q1 = {}
+    for m, by_h in f["fc"].items():
+        for h, pred in by_h.items():
+            for c in FC_COMPS:
+                e = pred[c] - f["truth"][h][c]
+                q1[f"{m}/h{h}/{c}"] = {k: dict(signed=_cell(C, inv, e, sel), abs=_cell(C, inv, np.abs(e), sel))
+                                       for k, sel in subsets.items()}
+    strata = strata_of(f["scores"]["cue_now"])
+    rng = np.random.default_rng(seed)
+    q2 = {}
+    for h in ur.STEPS:
+        for c in FC_COMPS:
+            err, u = np.abs(f["fc"]["wm"][h][c] - f["truth"][h][c]), f["dis"][h][c]
+            bad = top_error(err, strata)
+            null = u.copy()
+            for s in np.unique(strata):
+                null[strata == s] = rng.permutation(u[strata == s])
+            cell = {}
+            for k, x in (("dis", u), ("null", null)):
+                per, pooled = pooled_auroc(x, bad, strata)
+                boot = [pooled_auroc(x, bad, strata, wb[inv])[1] for wb in C]
+                cell[k] = dict(per_stratum=per, pooled=pooled, ci=ur.ci(boot))
+            q2[f"{c}/h{h}"] = cell
+    groups = {f"{m}_{'recovered' if r else 'unresolved'}": [x for x in near if x["recovered"][m] == r]
+              for m in RECOVERY for r in (True, False)}
+    units = {g: [np.flatnonzero((rows["episode"] == x["episode"]) & (x["r"] - rows["t"] >= ur.LEAD_MIN) &
+                                (x["r"] - rows["t"] <= ur.LEAD_MAX)) for x in xs] for g, xs in groups.items()}
+    eps = {e: i for i, e in enumerate(np.unique(rows["episode"]))}
+    q3n = {}
+    for name in FC_SCORES:
+        q3n[name] = {}
+        for g, idx in units.items():
+            idx = [i for i in idx if len(i)]
+            a = np.array([float((f["scores"][name][i] > thr[name]).any()) for i in idx])
+            ui = np.array([eps[rows["episode"][i[0]]] for i in idx], int)
+            q3n[name][g] = _cell(C, ui, a, np.ones(len(a), bool))
+    counts = {g: dict(onsets=len(xs), with_grid_rows=sum(len(i) > 0 for i in units[g])) for g, xs in groups.items()}
+    return dict(rows=int(len(rows["t"])), subsets={k: int(v.sum()) for k, v in subsets.items()}, q1=q1, q2=q2,
+                near_fall=dict(counts=counts, alarm=q3n), strata_edges=np.quantile(
+                    f["scores"]["cue_now"], np.linspace(0, 1, FC_STRATA + 1)).tolist())
+
+
+def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
+    rep, model, stats, desc, data = dev_inputs(wm, traces, dev_dir, split)
+    cal_read = {r["sha256"] for r in rep["read"] if "cal" in r["splits"]}
+    if any(tr["_sha"] not in cal_read for tr in data.values()):
+        raise SystemExit("[t15 follow-up] REFUSED: fc sets thresholds on calibration rows the dev run read; not this trace")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    st, rule, key = rep["settings"], rep["params"]["rule"], base_key(rep, desc)
+    pols = {n: ur.policy_for(n, tr, stats, policies or {}, rep["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
+    parts, near, rec_used = [], {}, {}
+    for name, tr in data.items():                     # the dev run's rows and rollouts (cache), source by source
+        r = ur.grid_rows(tr, name, tr["_sha"], ("dev", "cal"), st["stride"], st["split_seed"])
+        if not len(r["t"]):
+            continue
+        assert set(np.unique(r["split"])) <= {"dev", "cal"}, "fc read a row outside dev / cal"
+        o = np.column_stack([r["t"], r["n"]])
+        ro = ur.rollouts(model, stats, tr, name, o, st["actions"], pols.get(name), cache, key)
+        rec_used[name] = st["actions"] != "recorded" and ur.cache_path(cache, ur.rollout_key(tr, o, "recorded", None, key)).exists()
+        rec = ur.rollouts(model, stats, tr, f"{name} recorded", o, "recorded", None, cache, key) if rec_used[name] else None
+        parts.append((r, fc_source(tr, o, ro, stats, rule, tr["_meta"]["step_dt"], rec)))
+        near[name] = near_fall_onsets(tr, name, tr["_sha"], st["split_seed"])
+    if not parts:
+        raise SystemExit("[t15 follow-up] no dev row")
+    rows = ur._cat_rows([r for r, _ in parts])
+    rows["stride"] = st["stride"]
+    sc = {k: np.concatenate([f["scores"][k] for _, f in parts]) for k in parts[0][1]["scores"]}
+    neg = (rows["split"] == "dev") & (rows["label"] == 0)
+    sd_u = sc["cue_sd/h8"][neg].std()
+    s_u = float(sc["cue/h8"][neg].std() / sd_u) if sd_u > 0 else 0.0
+    sc["cue/h8+u"] = sc["cue/h8"] + s_u * sc["cue_sd/h8"]
+    thr, n_cal = ur.thresholds(sc, rows, list(FC_SCORES), rep["unit"], rep["target_fa"])
+    dev = rows["split"] == "dev"
+    dev_rows = dict({k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}, stride=st["stride"])
+    tab, _, _ = ur.table({k: sc[k][dev] for k in FC_SCORES}, dev_rows, rep["unit"], thr, list(FC_SCORES), rep["n_boot"], rep["seed"])
+    res = dict(kind="t15 fc forecast check (EXPLORATORY, development data only, no claim)", unit=rep["unit"],
+               target_fa=rep["target_fa"], n_boot=rep["n_boot"], rule=rule, settings=st,
+               wm_actions=st["actions"], recorded_rollouts_in_cache=rec_used,
+               definitions=dict(kin="g_dot = g x w (body frame, ur.tilt_rate), exact rotation over h x step_dt; rates and "
+                                    "velocities held", disagreement="std (ddof 1) over the five head-driven paths at step h",
+                                strata=f"{FC_STRATA} equal-count bins of cue_now over the batch's dev rows",
+                                badly_wrong=f"|wm error| > the stratum's {TOP_ERR_Q} quantile", high_tilt_deg=HIGH_TILT_DEG,
+                                combination=dict(score="cue/h8 + s_u x cue_sd/h8", s_u=s_u,
+                                                 rule="s_u = sd(cue/h8) / sd(cue_sd/h8) on dev rows without a fall in the label window"),
+                                near_fall=dict(tilt_deg=NEAR_TILT_DEG, rate_deg_s=NEAR_RATE_DEG_S, follow_rows=FOLLOW,
+                                               calm_rows_before=ur.LEAD_MAX, recovery={m: dict(stable_tilt_deg=v[0],
+                                               stable_rate_deg_s=v[1], rows=v[2]) for m, v in RECOVERY.items()})),
+               thresholds=thr, calibration_surviving_units=n_cal, table=tab, sources={},
+               dev_report_sha256=ur.sha256(Path(dev_dir) / "replay_dev.json"),
+               policies={n: p[2] for n, p in pols.items()} or None, code_sha256=ur.sha256(__file__))
+    off = 0
+    for r, f in parts:                                # Q1, Q2, near-falls: each batch's dev rows (rows are in parts order)
+        blk = slice(off, off + len(r["t"]))
+        off = blk.stop
+        d = dev[blk]
+        per_h = lambda by_h: {h: {c: v[d] for c, v in x.items()} for h, x in by_h.items()}
+        fd = dict(scores={k: sc[k][blk][d] for k in FC_SCORES}, tilt_now=f["tilt_now"][d], truth=per_h(f["truth"]),
+                  fc={m: per_h(by) for m, by in f["fc"].items()}, dis=per_h(f["dis"]))
+        rd = {k: v[d] for k, v in r.items()}
+        C, inv = episode_counts(rd["episode"], rep["n_boot"], rep["seed"])
+        res["sources"][r["source"][0]] = fc_readout(rd, fd, near[r["source"][0]], thr, C, inv, rep["seed"])
+    (out / "followup_fc.json").write_text(json.dumps(ur._safe(res), indent=1))
+    text = fc_text(res)
+    (out / "followup_fc.txt").write_text(text)
+    print(text, flush=True)
+    return res
+
+
+def fc_text(res):
+    f, ci = ur._f, lambda c, nd=3: f"[{ur._f(c[0], nd)}, {ur._f(c[1], nd)}]"
+    D = res["definitions"]
+    L = ["T15 fc FORECAST CHECK - EXPLORATORY, development data only, no claim (thresholds from the calibration split, "
+         "readout on dev rows; 95 % episode-cluster bootstrap)",
+         f"wm actions: {res['wm_actions']}; recorded-action rollouts in the cache: {json.dumps(res['recorded_rollouts_in_cache'])}",
+         f"kin: {D['kin']}; disagreement: {D['disagreement']}; strata: {D['strata']}; badly wrong: {D['badly_wrong']}; "
+         f"high tilt: recorded tilt >= {D['high_tilt_deg']} deg, no fall within {ur.LEAD_MAX} rows",
+         f"cue/h8+u: {D['combination']['score']}, s_u = {f(D['combination']['s_u'], 4)} ({D['combination']['rule']})",
+         f"near-fall onset: tilt >= {D['near_fall']['tilt_deg']} deg or tilt rate >= {D['near_fall']['rate_deg_s']} deg/s after "
+         f"{D['near_fall']['calm_rows_before']} calm rows, no fall within {D['near_fall']['follow_rows']} rows; recovered: " +
+         "; ".join(f"{m} tilt < {v['stable_tilt_deg']} deg, |rate| < {v['stable_rate_deg_s']} deg/s for {v['rows']} rows"
+                   for m, v in D["near_fall"]["recovery"].items())]
+    for src, s in res["sources"].items():
+        L.append(f"Q1 PREDICTION {src}: forecast - recorded, signed mean [95%] / mean |err| [95%] (tilt deg, rates rad/s, "
+                 f"v m/s; kin = persist except tilt) | rows " + ", ".join(f"{k} {v}" for k, v in s["subsets"].items()))
+        L.append(f"  {'method/h/comp':22s} " + " | ".join(f"{k:^32s}" for k in FC_SUBSETS))
+        for k, cell in s["q1"].items():
+            if k.startswith("kin/") and not k.endswith("/tilt"):
+                continue
+            L.append(f"  {k:22s} " + " | ".join(
+                f"{f(cell[g]['signed']['mean'], 2)} {ci(cell[g]['signed']['ci'], 2)} / {f(cell[g]['abs']['mean'], 2)} "
+                f"{ci(cell[g]['abs']['ci'], 2)}" for g in FC_SUBSETS))
+        L.append(f"Q2 UNCERTAINTY {src}: AUROC of head-path disagreement for a top-decile |wm error| within cue_now strata "
+                 f"(edges {', '.join(f(x) for x in s['strata_edges'])}) | per stratum | pooled [95%] | shuffled null [95%]")
+        for k, cell in s["q2"].items():
+            L.append(f"  {k:16s} " + " ".join(f(x, 2) for x in cell["dis"]["per_stratum"]) +
+                     f" | {f(cell['dis']['pooled'])} {ci(cell['dis']['ci'])} | {f(cell['null']['pooled'])} {ci(cell['null']['ci'])}")
+        t, nf = res["table"][src], s["near_fall"]
+        L.append(f"Q3 WARNING {src}: fall units {t['fall_units']}, surviving units {t['surviving_units']} | near-fall onsets "
+                 "(with grid rows) " + ", ".join(f"{g} {v['onsets']} ({v['with_grid_rows']})" for g, v in nf["counts"].items()))
+        L.append(f"  {'score':12s} {'thr':>8s} {'FA [95%]':>22s} {'det [95%]':>22s} {'AUROC [95%]':>22s} lead | alarm on near-falls: "
+                 + " / ".join(nf["counts"]))
+        for name in FC_SCORES:
+            r = t[name]
+            L.append(f"  {name:12s} {f(res['thresholds'][name]):>8s} {f(r['fa'])} {ci(r['fa_ci'])} {f(r['det'])} "
+                     f"{ci(r['det_ci'])} {f(r['auroc'])} {ci(r['auroc_ci'])} {f(r['lead_median'], 0):>4s} | " +
+                     " / ".join(f"{f(v['mean'], 2)} {ci(v['ci'], 2)}" for v in nf["alarm"][name].values()))
+    return "\n".join(L) + "\n"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("fa", "fb"):
+    for name in ("fa", "fb", "fc"):
         s = sub.add_parser(name)
         s.add_argument("--wm", required=True, help="the dev run's shared checkpoint")
         s.add_argument("--trace", action="append", required=True, metavar="NAME=PATH")
@@ -292,14 +589,14 @@ def main(argv=None):
         s.add_argument("--out", type=Path, required=True)
         s.add_argument("--cache", type=Path, required=True)
         s.add_argument("--split", default="dev", help="dev only; anything else is refused")
-        if name == "fb":
+        if name in ("fb", "fc"):
             s.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
     a = p.parse_args(argv)
     traces = [tuple(x.split("=", 1)) for x in a.trace]
     if a.cmd == "fa":
         run_fa(a.wm, traces, a.dev, a.out, a.cache, a.split)
     else:
-        run_fb(a.wm, traces, a.dev, a.out, a.cache, dict(x.split("=", 1) for x in a.policy), a.split)
+        (run_fb if a.cmd == "fb" else run_fc)(a.wm, traces, a.dev, a.out, a.cache, dict(x.split("=", 1) for x in a.policy), a.split)
     return 0
 
 

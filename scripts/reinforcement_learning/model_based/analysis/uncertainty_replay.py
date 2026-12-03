@@ -77,16 +77,21 @@ Freeze and one-shot confirmation:
   fresh     run --split fresh needs --config and --config-sha256 equal to the file's sha256; the model, branch set and
             rollout settings must match the config. The traces given must be exactly the planned fresh sources (none
             missing, none extra). A trace read before (by sha256) is refused as --fresh-trace and as a new recording;
-            only its hashed fresh split, never rolled out, may be read. Any fresh episode whose content equals a dev /
-            cal episode is refused. The ledger entry (fresh episode keys) is written BEFORE scoring; a second fresh
-            read of any of the same episodes is refused. All frozen candidates are scored in one read.
+            only its hashed fresh split, never rolled out, may be read. Any fresh episode whose content (sha256 of its
+            state / action / next_state rows as float32; not the file, metadata or episode index) equals a dev / cal
+            episode or another fresh episode of this read is refused. The ledger entry (fresh episode keys and
+            contents) is written BEFORE scoring; a later fresh read of any of the same episodes, by key or by content
+            (e.g. repackaged in another file), is refused. All frozen candidates are scored in one read.
             Before the ledger entry the read also refuses: an incomplete config, a code sha256 other than the frozen
             one, a policy whose sha256 differs from the planned actor (--fresh-actor at freeze; a dev trace's split
             uses the dev run's policy) or that fails its reproduction check.
             Coverage: each planned source needs >= min_episodes (fall, surviving) eligible episodes (fall units,
             surviving episodes with a unit), else that source and the candidate overall are INCONCLUSIVE.
-            Baselines: penalty_now+X vs penalty_now (the comparison that earns a policy test); a warning score vs
-            cue_now and tilt_now (a warning question only).
+            Baselines: penalty_now+X (a forecast cue X) vs penalty_now AND vs penalty_now+cue_now (it passes only by
+            beating the same addition from the current state directly); penalty_now+cue_now vs penalty_now; a warning
+            score vs cue_now and tilt_now (a warning question only).
+            Rows: every score is read on the same rows (a grid row has its 31 history rows and >= 10 future rows in
+            its episode, so horizons 1..8 never drop a row); table refuses a non-finite score and records the rows.
             PRIMARY: every threshold is the frozen one (calibration split only); fresh labels never move it. Detection,
             FA and AUROC of candidate and baseline are read on fresh units at their frozen thresholds. The candidate's
             realized FA must stay <= target + fa_tolerance (calibration transfer), else FAIL. A comparison is
@@ -340,9 +345,13 @@ def rollout(model, stats, trace, origins, actions="recorded", policy=None, build
     return {k: np.concatenate([p[k] for p in parts], axis=0 if k == "now" else 2) for k in parts[0]}
 
 
+def cache_path(cache, key):
+    return Path(cache) / (hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24] + ".npz")
+
+
 def cached_rollout(cache, key, fn):
     """Load <cache>/<sha256(key)>.npz or compute fn() and save it. Returns (arrays, hit)."""
-    path = Path(cache) / (hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24] + ".npz")
+    path = cache_path(cache, key)
     if path.exists():
         with np.load(path, allow_pickle=False) as z:
             return {k: z[k] for k in z.files if k != "key"}, True
@@ -453,10 +462,13 @@ def all_scores(d, params):
 
 
 def baselines_of(name):
-    """penalty_now + X (a training signal) vs the deployed penalty; stock + X vs stock (dev only); a warning score
-    vs the current tilt + rotation cue and the current tilt."""
-    if name.startswith(PENALTY + "+"):
+    """penalty_now + X (a training signal) vs the deployed penalty and, for a forecast X, vs the same addition from
+    the current state (penalty_now+cue_now); stock + X vs stock (dev only); a warning score vs the current tilt +
+    rotation cue and the current tilt."""
+    if name == CONTROL:
         return [PENALTY]
+    if name.startswith(PENALTY + "+"):
+        return [PENALTY, CONTROL]
     if name.startswith("stock+"):
         return [f"stock/h{horizon_of(name.removeprefix('stock+'))}", BASE_TILT]
     return [BASE_CUE, BASE_TILT]
@@ -572,13 +584,16 @@ def table(scores, rows, unit, thr, names, n_boot, seed):
     """Per source: {name: metrics with intervals}, the bootstrap draws of det / auroc / fa for the pass rule, and
     {source: (row mask, units, bootstrap weights)}."""
     res, draws, aux = {}, {}, {}
+    bad = [n for n in names if len(scores[n]) != len(rows["t"]) or not np.isfinite(scores[n]).all()]
+    if bad:                                          # a NaN row would drop out of one score only: unequal coverage
+        raise ValueError(f"scores not defined on every row: {bad}")
     for src in np.unique(rows["source"]):
         sel = rows["source"] == src
         sub = {k: v[sel] for k, v in rows.items() if isinstance(v, np.ndarray) and len(v) == len(sel)}
         U = units(dict(sub, stride=rows.get("stride", 5)), unit)
         W = cluster_weights(U, n_boot, seed)
         aux[src] = (sel, U, W)
-        res[src] = dict(fall_units=int(U["pos"].sum()), surviving_units=int((~U["pos"]).sum()),
+        res[src] = dict(rows=int(sel.sum()), fall_units=int(U["pos"].sum()), surviving_units=int((~U["pos"]).sum()),
                         surviving_episodes=int(len(np.unique(U["episode"][~U["pos"]]))))
         for name in names:
             s = scores[name][sel]
@@ -631,11 +646,16 @@ def policy_for(name, tr, stats, overrides, seed=0):
     return pol, builder, dict(pol.describe(), checks=checks)
 
 
-def rollouts(model, stats, tr, name, origins, mode, pol, cache, base_key):
+def rollout_key(tr, origins, mode, pol, base_key):
     key = dict(base_key, trace=tr["_sha"], rows=hashlib.sha256(np.ascontiguousarray(origins, np.int64).tobytes()).hexdigest(),
                actions=mode, policy=pol[2]["sha256"] if (mode == "policy" and pol) else None)
     if mode == "policy":
         key["command"] = "held at the scoring row"        # new key: policy rollouts before this fix are not reused
+    return key
+
+
+def rollouts(model, stats, tr, name, origins, mode, pol, cache, base_key):
+    key = rollout_key(tr, origins, mode, pol, base_key)
     fn = lambda: rollout(model, stats, tr, origins, mode, *(pol[:2] if mode == "policy" else (None, None)))
     ro, hit = cached_rollout(cache, key, fn)
     print(f"[t15] {name}: {len(origins)} rows, {mode} actions, cache {'hit' if hit else 'written'}", flush=True)
@@ -768,19 +788,24 @@ def dev_params(rows, d, rate_q, probe_l2):
 
 
 def episode_content(trace, n, s, e):
-    """sha256 of one episode's state, action and next_state rows: the same episode in another file has the same hash."""
+    """sha256 of one episode's state, action and next_state rows (as little-endian float32): the same episode in
+    another file, under other metadata, another env / episode index or another float dtype has the same hash."""
     h = hashlib.sha256()
     for k in ("state", "action", "next_state"):
-        h.update(np.ascontiguousarray(trace[k][s:e + 1, n]).tobytes())
+        h.update(np.ascontiguousarray(trace[k][s:e + 1, n], "<f4").tobytes())
     return h.hexdigest()
+
+
+def contents(trace, splits, split_seed, all_fresh=False):
+    """Content hashes of the episodes of `trace` in `splits` (one per episode, repeats kept)."""
+    return [episode_content(trace, n, s, e) for n, k, s, e, _ in episodes(trace)
+            if ("fresh" if all_fresh else split_of(trace["_sha"], n, k, split_seed)) in splits]
 
 
 def read_record(trace, name, splits, split_seed, all_fresh=False):
     """What a run read from one trace: sha256, splits, content hashes of those episodes."""
-    eps = [(n, s, e) for n, k, s, e, _ in episodes(trace)
-           if ("fresh" if all_fresh else split_of(trace["_sha"], n, k, split_seed)) in splits]
     return dict(name=name, sha256=trace["_sha"], splits=sorted(splits),
-                episode_content=sorted({episode_content(trace, n, s, e) for n, s, e in eps}))
+                episode_content=sorted(set(contents(trace, splits, split_seed, all_fresh))))
 
 
 def cal_unit_max(scores, rows, names, unit):
@@ -945,6 +970,8 @@ def freeze(dev_dir, candidates, out, target_fa=0.1, unit="episode", metric="det"
     dev_pol = {n: dict(sha256=rep["traces"][n]["sha256"], policy=v["sha256"]) for n, v in (rep["policies"] or {}).items()}
     plan = plan_fresh(fresh_sources, read, fresh_actors, dev_pol)
     names = sorted(set(candidates) | {b for c in candidates for b in baselines_of(c)})
+    if set(names) - set(scores):
+        raise ValueError(f"planned baselines not in this dev report: {sorted(set(names) - set(scores))} (rerun the dev run)")
     thr, n_cal = thresholds(scores, rows, names, unit, target_fa)
     cfg = dict(kind="t15 frozen config", created=time.strftime("%Y-%m-%d %H:%M:%S"), dev_report_sha256=sha256(dev_dir / "replay_dev.json"),
                model=rep["model"], settings=rep["settings"], params=rep["params"], unit=unit, target_fa=target_fa,
@@ -995,12 +1022,14 @@ class Refused(RuntimeError):
 
 
 def check_fresh_sources(cfg, data, fresh_traces):
-    """Exactly the planned sources; no trace read before except its hashed fresh split; no copied episode."""
+    """Exactly the planned sources; no trace read before except its hashed fresh split; no copied episode (content
+    equal to a dev / cal episode or to another fresh episode of this read). -> the fresh content hashes."""
     plan, read = cfg["planned_fresh_sources"], cfg["read_before_fresh"]
     missing, extra = sorted(set(plan) - set(data)), sorted(set(data) - set(plan))
     if missing or extra:
         raise Refused(f"fresh sources differ from the plan: missing {missing}, extra {extra}")
     seen = {h for r in read.values() for h in r["episode_content"]}
+    fresh = []
     for name, tr in data.items():
         p, whole = plan[name], name in fresh_traces
         if p["sha256"] and tr["_sha"] != p["sha256"]:
@@ -1010,9 +1039,31 @@ def check_fresh_sources(cfg, data, fresh_traces):
                           "only its hashed fresh split may be read")
         if p["kind"] == "new recording" and not whole:
             raise Refused(f"{name}: a new recording is read whole: pass --fresh-trace {name}")
-        dup = set(read_record(tr, name, ("fresh",), cfg["settings"]["split_seed"], whole)["episode_content"]) & seen
+        c = contents(tr, ("fresh",), cfg["settings"]["split_seed"], whole)
+        dup = set(c) & seen
         if dup:
             raise Refused(f"{name}: {len(dup)} fresh episodes have the same content as dev / calibration episodes")
+        fresh += c
+    if len(set(fresh)) != len(fresh):
+        raise Refused(f"{len(fresh) - len(set(fresh))} fresh episodes have the same content as another fresh episode "
+                      "of this read (a repackaged copy)")
+    return set(fresh)
+
+
+def reserve(ledger, config_sha, out, keys, fresh_content):
+    """The ledger entry, written before any score: refuses an episode read before, by key or by content."""
+    ledger = Path(ledger)
+    book = json.loads(ledger.read_text()) if ledger.exists() else []
+    seen = {k for e in book for k in e["episode_keys"]}
+    if seen & set(keys):
+        raise Refused(f"{len(seen & set(keys))} of these fresh episodes were already read (ledger {ledger})")
+    same = {h for e in book for h in e.get("episode_content", [])} & set(fresh_content)
+    if same:
+        raise Refused(f"{len(same)} of these fresh episodes have the content of episodes already read (ledger {ledger})")
+    book.append(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), config_sha256=config_sha, out=str(out), episode_keys=keys,
+                     episode_content=sorted(fresh_content)))
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps(book, indent=1))
 
 
 def threshold_at_fa_w(values, weights, target):
@@ -1148,7 +1199,7 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
     if _safe(branch_desc) != fb:
         raise Refused("the rebuilt branch set differs from the frozen one")
     st = cfg["settings"]
-    check_fresh_sources(cfg, data, fresh_traces)
+    fresh_content = check_fresh_sources(cfg, data, fresh_traces)
     import policy_loop
     try:                                              # actors: checksum and reproduction check, before the ledger
         pols = {n: policy_for(n, tr, stats, policies or {}, cfg["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
@@ -1163,14 +1214,7 @@ def run_fresh(wm, traces, out, cache, config, config_sha, ledger, policies=None,
                                       name in fresh_traces)["episode_key"]})
     if not keys:
         raise Refused("no fresh episode in these traces")
-    ledger = Path(ledger)
-    book = json.loads(ledger.read_text()) if ledger.exists() else []
-    seen = {k for e in book for k in e["episode_keys"]}
-    if seen & set(keys):
-        raise Refused(f"{len(seen & set(keys))} of these fresh episodes were already read (ledger {ledger})")
-    book.append(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), config_sha256=config_sha, out=str(out), episode_keys=keys))
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps(book, indent=1))                    # written before any score is computed
+    reserve(ledger, config_sha, out, keys, fresh_content)            # written before any score is computed
     base_key = dict(version=CACHE_VERSION, model=cfg["model"]["sha256"], branch=branch_desc, horizon=H, history=HISTORY)
     rows, d = grid_scores(model, stats, data, ("fresh",), st, pols, cache, base_key, fresh_traces)
     rows["stride"] = st["stride"]

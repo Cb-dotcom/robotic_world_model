@@ -196,8 +196,8 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
                   min_episodes=(1, 1), fa_match_tolerance=0.05)
     assert h == ur.sha256(cfg)
     frozen = json.loads(cfg.read_text())
-    assert set(frozen["thresholds"]) == {ur.COMBINED, "cue/h8", "penalty_now", "cue_now", "tilt_now"}
-    assert frozen["candidates"][ur.COMBINED] == dict(baselines=["penalty_now"], horizon=8,
+    assert set(frozen["thresholds"]) == {ur.COMBINED, ur.CONTROL, "cue/h8", "penalty_now", "cue_now", "tilt_now"}
+    assert frozen["candidates"][ur.COMBINED] == dict(baselines=["penalty_now", ur.CONTROL], horizon=8,
                                                      scale=frozen["params"]["combined_scale"]["scale"])
     assert frozen["candidates"]["cue/h8"]["baselines"] == ["cue_now", "tilt_now"] and frozen["fa_match_tolerance"] == 0.05
     assert frozen["read_before_fresh"][tsha]["splits"] == ["cal", "dev"] and frozen["fa_tolerance"] == 0.02
@@ -208,7 +208,7 @@ def test_dev_freeze_fresh_ledger(tmp_path, monkeypatch):
     assert not ledger.exists()
     res = ur.run_fresh(str(wm), [("src", p)], tmp_path / "f1", tmp_path / "cache", cfg, h, ledger)
     assert set(res["passed"]) == {ur.COMBINED, "cue/h8"}
-    assert len(res["hypotheses"]) == len(res["secondary"]) == 3 and all("rejected_holm" in x for x in res["hypotheses"])
+    assert len(res["hypotheses"]) == len(res["secondary"]) == 4 and all("rejected_holm" in x for x in res["hypotheses"])
     assert set(res["fa_check"]["cue/h8"]) == {"src"} and "FA LIMIT cue/h8 [src]" in (tmp_path / "f1" / "replay_fresh.txt").read_text()
     with pytest.raises(ur.Refused, match="already read"):
         ur.run_fresh(str(wm), [("src", p)], tmp_path / "f2", tmp_path / "cache", cfg, h, ledger)
@@ -494,7 +494,7 @@ def test_penalty_now_is_the_deployed_penalty_and_cue_now_the_current_cue():
     np.testing.assert_allclose(sc[ur.COMBINED], sc["penalty_now"] + 2.0 * sc["cue/h8"])
     np.testing.assert_allclose(sc[ur.CONTROL], sc["penalty_now"] + 3.0 * sc["cue_now"])   # same addition, current state
     assert ur.baselines_of(ur.CONTROL) == ["penalty_now"] and (ur.COMBINED, ur.CONTROL) in ur.PLANNED
-    assert ur.baselines_of(ur.COMBINED) == ["penalty_now"] and ur.baselines_of("cue/h8") == ["cue_now", "tilt_now"]
+    assert ur.baselines_of(ur.COMBINED) == ["penalty_now", ur.CONTROL] and ur.baselines_of("cue/h8") == ["cue_now", "tilt_now"]
     assert ur.COMBINED not in ur.all_scores(d, dict(rule=rule, scales={}))   # a v2 dev report: not computed
     assert ur.CONTROL not in ur.all_scores(d, dict(rule=rule, scales={}, combined_scale=dict(scale=2.0)))   # v3: not computed
 
@@ -565,3 +565,58 @@ def test_fresh_read_validates_code_config_actors_and_sources_before_the_ledger(t
     with pytest.raises(ur.Refused, match="actor check failed"):
         ur.run_fresh(wm, traces, tmp_path / "o_repro", cache, good, ur.sha256(good), ledger)
     assert not ledger.exists()                                           # nothing was reserved
+
+
+def test_every_score_is_read_on_the_same_rows():
+    """2b: a grid row has its 31 history rows and >= LEAD_MIN future rows (so every horizon 1..8) inside its episode,
+    so every score is defined on every row; the table reads all of them and refuses a score missing a row."""
+    tr = random_trace(T=300, N=6, falls=((40, 0), (75, 1), (200, 1), (120, 3), (299, 4)), timeouts=((60, 2), (250, 5)))
+    r = ur.grid_rows(tr, "s", "0" * 64, ("dev", "cal", "fresh"))
+    span = {f"s/{n}/{k}": (s, e) for n, k, s, e, _ in ur.episodes(tr)}
+    for t, ep in zip(r["t"], r["episode"]):
+        s, e = span[ep]
+        assert s <= t - (ur.HISTORY - 1) and t + ur.H - 1 < t + ur.LEAD_MIN <= e
+    assert "s/0/0" not in set(r["episode"])                     # 41 rows: too short for history + lead, no row at all
+    o = np.column_stack([r["t"], r["n"]])
+    d = ur.derive(ur.rollout(real_model(), STATS, tr, o), STATS, 0.02)
+    rule = dict(tilt_deg=30.0, rate_deg_s=float(np.median(d["rate"][0, 0])))
+    params = dict(rule=rule, scales={k: 1.0 for k in ur.additions(d, rule)}, combined_scale=dict(scale=2.0),
+                  control_scale=dict(scale=3.0), probe=ur.fit_logistic(ur.probe_features(d), r["label"].astype(float)))
+    sc = ur.all_scores(d, params)
+    assert {ur.COMBINED, ur.CONTROL, "probe", "cue/h1", "cue/h8", "stock+cue/h8"} <= set(sc)
+    assert all(len(v) == len(o) and np.isfinite(v).all() for v in sc.values())
+    rows = dict(r, stride=5)
+    thr = {k: float(np.median(v)) for k, v in sc.items()}
+    tab, _, _ = ur.table(sc, rows, "segment", thr, sorted(sc), 20, 0)
+    assert tab["s"]["rows"] == len(o)
+    bad = dict(sc, **{"cue/h8": np.where(np.arange(len(o)) == 0, np.nan, sc["cue/h8"])})
+    with pytest.raises(ValueError, match="not defined on every row"):
+        ur.table(bad, rows, "segment", thr, sorted(sc), 20, 0)
+
+
+def test_fresh_copy_in_another_file_is_refused_by_content(tmp_path):
+    """2c: the same episodes repackaged in a second file (other metadata, env columns reversed so other episode
+    indices, state saved as float64) have the same content hashes: refused within one read and by the ledger."""
+    tr = random_trace(T=300, N=4, falls=((200, 0), (150, 2)), timeouts=((99, 1),))
+    p1, p2 = tmp_path / "rec1.npz", tmp_path / "rec2.npz"
+    np.savez(p1, **tr)
+    rev = {k: (v[:, ::-1] if v.ndim >= 2 else v) for k, v in tr.items()}
+    rev["state"] = rev["state"].astype(np.float64)
+    rev["metadata"] = np.array(json.dumps(dict(json.loads(str(tr["metadata"])), note="re-packaged", seed=7)))
+    np.savez(p2, **rev)
+    load = lambda p: dict(dict(np.load(p)), _sha=ur.sha256(p))
+    a, b = load(p1), load(p2)
+    assert a["_sha"] != b["_sha"]
+    ca, cb = (sorted(ur.contents(x, ("fresh",), 0, True)) for x in (a, b))
+    assert ca == cb and len(set(ca)) == len(ur.episodes(a))
+    new = dict(kind="new recording", sha256=None, note="", actor_sha256="0" * 64)
+    cfg = lambda *names: dict(planned_fresh_sources={n: new for n in names}, read_before_fresh={}, settings=dict(split_seed=0))
+    with pytest.raises(ur.Refused, match="another fresh episode"):
+        ur.check_fresh_sources(cfg("r1", "r2"), {"r1": a, "r2": b}, ["r1", "r2"])
+    ledger = tmp_path / "ledger.json"
+    ur.reserve(ledger, "c1", tmp_path / "o1", ["k1"], ur.check_fresh_sources(cfg("r1"), {"r1": a}, ["r1"]))
+    with pytest.raises(ur.Refused, match="content of episodes already read"):
+        ur.reserve(ledger, "c2", tmp_path / "o2", ["k2"], ur.check_fresh_sources(cfg("r2"), {"r2": b}, ["r2"]))
+    with pytest.raises(ur.Refused, match="already read"):
+        ur.reserve(ledger, "c3", tmp_path / "o3", ["k1"], set())
+    assert len(json.loads(ledger.read_text())) == 1
