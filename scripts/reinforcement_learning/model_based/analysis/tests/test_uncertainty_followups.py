@@ -14,7 +14,7 @@ pytest.importorskip("rsl_rl.modules")
 import c0_battery as c0  # noqa: E402
 import uncertainty_followups as uf  # noqa: E402
 import uncertainty_replay as ur  # noqa: E402
-from test_c0_battery import random_trace, real_model  # noqa: E402
+from test_c0_battery import identity_contract, random_trace, real_model  # noqa: E402
 from test_uncertainty_replay import STATS, Perfect, _saved, linear_trace  # noqa: E402
 
 
@@ -149,7 +149,8 @@ def test_followups_read_dev_only_and_refuse_other_splits_and_unread_traces(tmp_p
     assert len(seen) == n_seen                                        # fc: the dev run's rows, every rollout from the cache
     assert res["recorded_rollouts_in_cache"] == {"src": False} and set(res["table"]["src"]) >= set(uf.FC_SCORES)
     assert "EXPLORATORY, development data only, no claim" in (tmp_path / "fc" / "followup_fc.txt").read_text()
-    assert set(res["sources"]["src"]["q2"]) == {f"{c}/h{h}" for c in uf.FC_COMPS for h in ur.STEPS}
+    assert set(res["sources"]["src"]["q2"]) == {"wm"}                   # no --recorded: policy rollout only
+    assert set(res["sources"]["src"]["q2"]["wm"]) == {f"{c}/h{h}" for c in uf.FC_COMPS for h in ur.STEPS}
     for split in ("fresh", "cal"):
         with pytest.raises(SystemExit, match="dev split only"):
             uf.run_fc(wm, traces, tmp_path / "dev", tmp_path / f"w_{split}", cache, split=split)
@@ -239,7 +240,7 @@ def test_fc_perfect_model_same_rows_zero_wm_error():
         for c in uf.FC_COMPS:
             assert all(len(f["fc"][m][h][c]) == len(o) for m in f["fc"])         # every method on the same rows
             assert np.abs(f["fc"]["wm"][h][c] - f["truth"][h][c]).max() < 1e-3
-            assert np.abs(f["dis"][h][c]).max() < 1e-3
+            assert np.abs(f["dis"]["wm"][h][c]).max() < 1e-3
         assert np.abs(f["fc"]["persist"][h]["vx"] - f["truth"][h]["vx"]).mean() > 1e-2
     assert all(len(v) == len(o) and np.isfinite(v).all() for v in f["scores"].values())
     f["scores"]["cue/h8+u"] = f["scores"]["cue/h8"]
@@ -249,3 +250,93 @@ def test_fc_perfect_model_same_rows_zero_wm_error():
     assert out["q1"]["wm/h8/tilt"]["all"]["abs"]["mean"] < 1e-3 and out["q1"]["persist/h8/vx"]["all"]["abs"]["mean"] > 1e-2
     assert set(out["near_fall"]["alarm"]["cue_now"]) == {"strict_recovered", "strict_unresolved", "loose_recovered",
                                                          "loose_unresolved"}
+
+
+def test_fc_recorded_rollout_is_the_recorded_path_under_its_own_cache_key(tmp_path):
+    torch.manual_seed(0)
+    A = torch.eye(45) * 0.9 + torch.randn(45, 45) * 0.01
+    B = torch.randn(45, 12) * 0.05
+    tr = dict(linear_trace(A, B, T=300, N=4), _sha="0" * 64, _meta=dict(step_dt=0.02))
+    r = ur.grid_rows(tr, "s", tr["_sha"], ("dev", "cal", "fresh"))
+    o = np.column_stack([r["t"], r["n"]])
+    model, key = Perfect(A, B), dict(version=ur.CACHE_VERSION, model="m" * 64)
+    pol = (lambda obs: torch.zeros(len(obs), 12), lambda flat, last_a, cmd: flat, dict(sha256="p" * 64))   # zero actions
+    kp, kr = ur.rollout_key(tr, o, "policy", pol, key), ur.rollout_key(tr, o, "recorded", None, key)
+    assert ur.cache_path(tmp_path, kp) != ur.cache_path(tmp_path, kr)
+    ro = ur.rollouts(model, STATS, tr, "s", o, "policy", pol, tmp_path, key)
+    rec = ur.rollouts(model, STATS, tr, "s recorded", o, "recorded", None, tmp_path, key)        # what run_fc calls
+    direct = ur.rollout(model, STATS, tr, o, "recorded")                       # F-a / error readout / pairs rollout
+    assert set(rec) == set(direct) and all(np.array_equal(rec[k], direct[k]) for k in rec)
+    assert sorted(x.name for x in tmp_path.glob("*.npz")) == sorted(ur.cache_path(tmp_path, k).name for k in (kp, kr))
+    f = uf.fc_source(tr, o, ro, STATS, dict(tilt_deg=30.0, rate_deg_s=50.0), 0.02, rec=rec)
+    assert set(f["dis"]) == {"wm", "wm_recorded"} and {"cue/h4@rec", "cue/h8@rec", "cue_sd/h8@rec"} <= set(f["scores"])
+    np.testing.assert_array_equal(f["fc"]["wm"][1]["vx"], f["fc"]["wm_recorded"][1]["vx"])   # action at t recorded in both
+    assert np.abs(f["fc"]["wm_recorded"][8]["vx"] - f["truth"][8]["vx"]).max() < 1e-3          # perfect model, true actions
+    assert np.abs(f["fc"]["wm"][8]["vx"] - f["truth"][8]["vx"]).mean() > 1e-3                  # other actions: other future
+    np.testing.assert_array_equal(f["scores"]["cue/h8@rec"], ur.all_scores(ur.derive(direct, STATS, 0.02),
+                                                                          dict(rule=dict(tilt_deg=30.0, rate_deg_s=50.0)))["cue/h8"])
+    f0 = uf.fc_source(tr, o, ro, STATS, dict(tilt_deg=30.0, rate_deg_s=50.0), 0.02)        # without --recorded
+    C, inv = uf.episode_counts(r["episode"], 20)
+    thr = {k: 0.5 for k in uf.FC_SCORES}
+    for g in (f, f0):
+        g["scores"]["cue/h8+u"] = g["scores"]["cue/h8"]
+    a, b = uf.fc_readout(r, f0, [], thr, C, inv), uf.fc_readout(r, f, [], thr, C, inv)
+    assert set(a["q2"]) == {"wm"} and a["q2"]["wm"] == b["q2"]["wm"]       # adding wm[recorded] changes no policy number
+    assert all(b["q1"][k] == v for k, v in a["q1"].items()) and set(b["q1"]) - set(a["q1"]) == {
+        f"wm_recorded/h{h}/{c}" for h in ur.STEPS for c in uf.FC_COMPS}
+
+
+def test_second_checkpoint_runs_its_own_dev_report_and_fc_on_the_same_rows(tmp_path, monkeypatch):
+    import analyse_transition_fidelity as fidelity
+    wm, traces = _saved(tmp_path, monkeypatch)
+    wm2 = tmp_path / "e1v_wm.pt"
+    wm2.write_bytes(b"refit")                                         # another checkpoint (other sha256), same architecture
+    m1, m2 = real_model(), real_model(seed=1)
+    monkeypatch.setattr(fidelity, "load_model", lambda path: (m2 if Path(path) == wm2 else m1, identity_contract()))
+    cache = tmp_path / "cache"                                        # one cache on purpose: the keys hold the model sha256
+    kw = dict(actions="policy", n_boot=20, target_fa=0.2, unit="segment")
+    r1 = ur.run_dev(wm, traces, tmp_path / "dev1", cache, **kw)
+    modes = []
+    inner = ur.rollout
+
+    def spy(model, stats, tr, origins, actions="recorded", *a, **k):
+        modes.append((model, actions, origins.copy()))
+        return inner(model, stats, tr, origins, actions, *a, **k)
+
+    monkeypatch.setattr(ur, "rollout", spy)
+    r2 = ur.run_dev(str(wm2), traces, tmp_path / "dev2", cache, **kw)
+    assert modes and all(m is m2 for m, _, _ in modes)                # computed with the refit, nothing from model 1's keys
+    assert r2["model"]["sha256"] == ur.sha256(wm2) != r1["model"]["sha256"] and r2["model"]["branch"] == {"kind": "shared"}
+    assert r2["rows_sha256"] == r1["rows_sha256"] and r2["read"] == r1["read"]     # split keyed on the trace: same rows
+    assert {r["name"]: r["splits"] for r in r2["read"]} == {"src": ["cal", "dev"]}
+    f1 = uf.run_fc(wm, traces, tmp_path / "dev1", tmp_path / "fc1", cache, recorded=True)
+    modes.clear()
+    f2 = uf.run_fc(str(wm2), traces, tmp_path / "dev2", tmp_path / "fc2", cache, recorded=True)
+    assert [(m is m2, a) for m, a, _ in modes] == [(True, "recorded")]           # policy rollout: cache hit
+    sha = ur.sha256(traces[0][1])
+    ep = c0.episode_index(np.load(traces[0][1])["done"])
+    assert {ur.split_of(sha, n, ep[t, n]) for t, n in modes[0][2]} <= {"dev", "cal"}
+    assert f1["rows_sha256"] == f2["rows_sha256"] == r1["rows_sha256"] and f2["model"]["sha256"] == ur.sha256(wm2)
+    s1, s2 = f1["sources"]["src"], f2["sources"]["src"]
+    assert s1["q1"]["persist/h4/tilt"] == s2["q1"]["persist/h4/tilt"] and s1["q1"]["wm/h4/tilt"] != s2["q1"]["wm/h4/tilt"]
+    assert set(s2["q2"]) == {"wm", "wm_recorded"} and set(f2["thresholds"]) == set(uf.FC_SCORES) | set(uf.FC_SCORES_REC)
+    with pytest.raises(SystemExit, match="not the dev run's shared checkpoint"):
+        uf.run_fc(wm, traces, tmp_path / "dev2", tmp_path / "fc_x", cache, recorded=True)
+    import shutil
+    shutil.copytree(tmp_path / "dev2", tmp_path / "dev2x")
+    rep = json.loads((tmp_path / "dev2x" / "replay_dev.json").read_text())
+    (tmp_path / "dev2x" / "replay_dev.json").write_text(json.dumps(dict(rep, rows_sha256="0" * 64)))
+    with pytest.raises(SystemExit, match="fc rows differ from the dev run's rows"):
+        uf.run_fc(str(wm2), traces, tmp_path / "dev2x", tmp_path / "fc_y", cache, recorded=True)
+    assert not (tmp_path / "fc_y").exists()
+    text = uf.fc_compare([("ETH", tmp_path / "fc1"), ("refit", tmp_path / "fc2")], tmp_path / "cmp.txt")
+    assert "EXPLORATORY, development data only" in text and (tmp_path / "cmp.txt").read_text() == text
+    for name in ("ETH wm[recorded]", "refit wm[recorded]", "ETH wm[policy]", "refit wm[policy]", "persist", "kin",
+                 "cue/h8@rec", "fall_zone", "high_tilt_no_fall"):
+        assert name in text
+    bad = json.loads((tmp_path / "fc2" / "followup_fc.json").read_text())
+    bad["rows_sha256"] = "0" * 64
+    (tmp_path / "fc3").mkdir()
+    (tmp_path / "fc3" / "followup_fc.json").write_text(json.dumps(bad))
+    with pytest.raises(SystemExit, match="not on identical rows"):
+        uf.fc_compare([("ETH", tmp_path / "fc1"), ("other", tmp_path / "fc3")])

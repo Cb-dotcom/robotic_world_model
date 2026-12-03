@@ -41,11 +41,17 @@ fc   (EXPLORATORY, development data only; no claim) forecast check. The dev run'
        kin      gravity turned with the recorded body angular velocity of row t held: g_dot = g x w (body frame, the
                 rule of ur.tilt_rate), integrated exactly (g turns about -w by |w| h dt; dt = the trace's step_dt, the
                 control step); body rates and velocities held (= persist for them).
-       wm       ensemble-mean path of the dev run's rollout (--actions of the dev run, policy); wm_recorded = the same
-                with recorded actions, reported only if those rollouts are already in the cache (never computed here).
+       wm       wm[policy]: ensemble-mean path of the dev run's rollout (--actions of the dev run, policy; available at
+                rollout time).
+       wm_recorded  wm[recorded] (--recorded): the same rows rolled out by ur.rollouts(..., "recorded") (the rollout of
+                F-a and of the dev run's error readout and pairs): recorded actions of rows t .. t+h-1 (the action at
+                t is recorded in both). PRIMARY for Q1 prediction accuracy: the recorded future was produced by these
+                actions. Its warning scores (suffix @rec) read future actions: diagnostic only. Computed if missing
+                and cached under its own key (actions "recorded", policy None; the policy key differs).
        wm+u     wm with per-component disagreement: std (ddof 1) over the five head-driven paths at step h of tilt,
                 roll / pitch / yaw rate, vx, vy (the cache keeps per-head mean-path predictions only for ang vel and
-                gravity, so the path spread is used for every component; at h1 it equals the per-head spread).
+                gravity, so the path spread is used for every component; at h1 it equals the per-head spread); per
+                rollout (wm and wm_recorded each with its own paths).
      Q1 prediction: forecast - recorded (signed, absolute) per component on all dev rows, on fall-zone rows (fall within
         LEAD_MAX rows) and on high-tilt rows without a fall within LEAD_MAX rows (recorded tilt >= HIGH_TILT_DEG).
      Q2 uncertainty: strata = FC_STRATA equal-count bins of cue_now (quantiles over the batch's dev rows); in each stratum
@@ -60,7 +66,12 @@ fc   (EXPLORATORY, development data only; no claim) forecast check. The dev run'
         before it, no fall within FOLLOW rows after r, all FOLLOW rows observed; recovered per RECOVERY (strict = F-a's
         rule, loose = 15 deg / 90 deg/s / 15 rows), applied to rows r .. r + FOLLOW as in F-a; a unit = the dev grid rows
         LEAD_MIN..LEAD_MAX rows before r; alarm fraction per score at its calibration threshold.
+        With --recorded, Q2 and Q3 are also read for wm[recorded] (cue/h4@rec, cue/h8@rec, cue/h8+u@rec, own s_u).
      Intervals: 95 % episode-cluster bootstrap per batch (Q2: the top-decile labels are held fixed).
+     Rows: fc rebuilds the dev run's grid rows and refuses unless their sha256 (rows + trace hashes, as run_dev) equals
+        the dev report's rows_sha256. Any checkpoint runs with its own dev report (model sha256 checked against it).
+fc-compare  side by side of two or more fc outputs on identical rows (rows_sha256, traces, unit, target FA): Q1 mean
+     |err| and signed tilt bias, Q2 pooled AUROC, Q3 FA / det / AUROC, per batch (EXPLORATORY, dev only).
 """
 from __future__ import annotations
 
@@ -319,6 +330,9 @@ def run_fb(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
 FC_COMPS = ("tilt", "roll_rate", "pitch_rate", "yaw_rate", "vx", "vy")
 FC_SUBSETS = ("all", "fall_zone", "high_tilt_no_fall")
 FC_SCORES = ("cue_now", "kin_cue/h4", "kin_cue/h8", "cue/h4", "cue/h8", "cue/h8+u", "penalty_now")
+REC = "@rec"                      # suffix of the scores of the recorded-action rollout (future actions: diagnostic only)
+FC_SCORES_REC = tuple(f"{k}{REC}" for k in ("cue/h4", "cue/h8", "cue/h8+u"))
+FC_MODELS = ("wm", "wm_recorded")
 HIGH_TILT_DEG = STABLE_TILT_DEG   # high tilt: recorded tilt >= 10 deg, outside the strict "stable gait" band
 FC_STRATA = 5                     # equal-count bins of cue_now over the batch's dev rows
 TOP_ERR_Q = 0.9                   # badly wrong: |error| above the stratum's 0.9 quantile (top decile)
@@ -349,21 +363,28 @@ def fc_source(tr, o, ro, stats, rule, dt, rec=None):
     y = gather(tr["next_state"], o, 0, ur.H).astype(np.float64)                  # [W, H, 45]: [:, k-1] = row t + k
     g, w = now[:, 6:9], now[:, 3:6]
     kin_g = np.stack([kin_gravity(g, w, k * dt) for k in range(1, ur.H + 1)])     # [H, W, 3]
-    paths = {m: r["fed"] * ss + sm for m, r in (("wm", ro), ("wm_recorded", rec)) if r is not None}   # [H, P, W, 45]
+    ros = {m: r for m, r in zip(FC_MODELS, (ro, rec)) if r is not None}
+    paths = {m: r["fed"] * ss + sm for m, r in ros.items()}                      # [H, P, W, 45]
     persist = _comps(now)
-    truth, fc, dis = {}, {m: {} for m in ("persist", "kin", *paths)}, {}
+    truth, fc, dis = {}, {m: {} for m in ("persist", "kin", *paths)}, {m: {} for m in paths}
     for h in ur.STEPS:
         truth[h] = _comps(y[:, h - 1])
         fc["persist"][h], fc["kin"][h] = persist, dict(persist, tilt=ur.tilt_deg(kin_g[h - 1]))
         for m, ph in paths.items():
             fc[m][h] = _comps(ph[h - 1, 0])
-        dis[h] = {c: ur._sd(v, 0) for c, v in _comps(paths["wm"][h - 1, 1:]).items()}
-    d = ur.derive(ro, stats, dt)
-    sc = ur.all_scores(d, dict(rule=rule))
+            dis[m][h] = {c: ur._sd(v, 0) for c, v in _comps(ph[h - 1, 1:]).items()}
     kin_u = np.maximum(ur.tilt_deg(kin_g) / rule["tilt_deg"], ur.tilt_rate(kin_g, w) / rule["rate_deg_s"])    # [H, W]
-    u = np.maximum(d["tilt"] / rule["tilt_deg"], d["rate"] / rule["rate_deg_s"]).max(0)                     # [P, W]
-    scores = {"cue_now": sc["cue_now"], "kin_cue/h4": kin_u[:4].max(0), "kin_cue/h8": kin_u.max(0), "cue/h4": sc["cue/h4"],
-              "cue/h8": sc["cue/h8"], "cue_sd/h8": ur._sd(u[1:], 0), "penalty_now": sc["penalty_now"]}
+    scores = {}
+    for m, r in ros.items():
+        d = ur.derive(r, stats, dt)
+        sc = ur.all_scores(d, dict(rule=rule))
+        u = np.maximum(d["tilt"] / rule["tilt_deg"], d["rate"] / rule["rate_deg_s"]).max(0)                 # [P, W]
+        if m == "wm":           # cue_now / penalty_now: row t and model step 1 from the recorded history, same in both
+            scores.update({"cue_now": sc["cue_now"], "kin_cue/h4": kin_u[:4].max(0), "kin_cue/h8": kin_u.max(0)})
+        x = "" if m == "wm" else REC
+        scores.update({f"cue/h4{x}": sc["cue/h4"], f"cue/h8{x}": sc["cue/h8"], f"cue_sd/h8{x}": ur._sd(u[1:], 0)})
+        if m == "wm":
+            scores["penalty_now"] = sc["penalty_now"]
     return dict(truth=truth, fc=fc, dis=dis, scores=scores, tilt_now=persist["tilt"])
 
 
@@ -437,27 +458,28 @@ def fc_readout(rows, f, near, thr, C, inv, seed=0):
                                        for k, sel in subsets.items()}
     strata = strata_of(f["scores"]["cue_now"])
     rng = np.random.default_rng(seed)
-    q2 = {}
-    for h in ur.STEPS:
-        for c in FC_COMPS:
-            err, u = np.abs(f["fc"]["wm"][h][c] - f["truth"][h][c]), f["dis"][h][c]
-            bad = top_error(err, strata)
-            null = u.copy()
-            for s in np.unique(strata):
-                null[strata == s] = rng.permutation(u[strata == s])
-            cell = {}
-            for k, x in (("dis", u), ("null", null)):
-                per, pooled = pooled_auroc(x, bad, strata)
-                boot = [pooled_auroc(x, bad, strata, wb[inv])[1] for wb in C]
-                cell[k] = dict(per_stratum=per, pooled=pooled, ci=ur.ci(boot))
-            q2[f"{c}/h{h}"] = cell
+    q2 = {m: {} for m in f["dis"]}       # wm first: its null draws are the same with or without wm_recorded
+    for m in q2:
+        for h in ur.STEPS:
+            for c in FC_COMPS:
+                err, u = np.abs(f["fc"][m][h][c] - f["truth"][h][c]), f["dis"][m][h][c]
+                bad = top_error(err, strata)
+                null = u.copy()
+                for s in np.unique(strata):
+                    null[strata == s] = rng.permutation(u[strata == s])
+                cell = {}
+                for k, x in (("dis", u), ("null", null)):
+                    per, pooled = pooled_auroc(x, bad, strata)
+                    boot = [pooled_auroc(x, bad, strata, wb[inv])[1] for wb in C]
+                    cell[k] = dict(per_stratum=per, pooled=pooled, ci=ur.ci(boot))
+                q2[m][f"{c}/h{h}"] = cell
     groups = {f"{m}_{'recovered' if r else 'unresolved'}": [x for x in near if x["recovered"][m] == r]
               for m in RECOVERY for r in (True, False)}
     units = {g: [np.flatnonzero((rows["episode"] == x["episode"]) & (x["r"] - rows["t"] >= ur.LEAD_MIN) &
                                 (x["r"] - rows["t"] <= ur.LEAD_MAX)) for x in xs] for g, xs in groups.items()}
     eps = {e: i for i, e in enumerate(np.unique(rows["episode"]))}
     q3n = {}
-    for name in FC_SCORES:
+    for name in thr:
         q3n[name] = {}
         for g, idx in units.items():
             idx = [i for i in idx if len(i)]
@@ -470,48 +492,57 @@ def fc_readout(rows, f, near, thr, C, inv, seed=0):
                     f["scores"]["cue_now"], np.linspace(0, 1, FC_STRATA + 1)).tolist())
 
 
-def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
+def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev", recorded=False):
     rep, model, stats, desc, data = dev_inputs(wm, traces, dev_dir, split)
     cal_read = {r["sha256"] for r in rep["read"] if "cal" in r["splits"]}
     if any(tr["_sha"] not in cal_read for tr in data.values()):
         raise SystemExit("[t15 follow-up] REFUSED: fc sets thresholds on calibration rows the dev run read; not this trace")
+    st, rule, key = rep["settings"], rep["params"]["rule"], base_key(rep, desc)
+    grid = [(name, tr, ur.grid_rows(tr, name, tr["_sha"], ("dev", "cal"), st["stride"], st["split_seed"]))
+            for name, tr in data.items()]
+    grid = [g for g in grid if len(g[2]["t"])]
+    if not grid:
+        raise SystemExit("[t15 follow-up] no dev row")
+    rows = ur._cat_rows([r for _, _, r in grid])
+    assert set(np.unique(rows["split"])) <= {"dev", "cal"}, "fc read a row outside dev / cal"
+    rows_sha = hashlib.sha256(np.ascontiguousarray(np.column_stack([rows["t"], rows["n"]]), np.int64).tobytes()   # as run_dev
+                              + "".join(tr["_sha"] for tr in data.values()).encode()).hexdigest()
+    if rows_sha != rep["rows_sha256"]:              # checked before any rollout
+        raise SystemExit("[t15 follow-up] REFUSED: fc rows differ from the dev run's rows (traces, their order or settings)")
+    rows["stride"] = st["stride"]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
-    st, rule, key = rep["settings"], rep["params"]["rule"], base_key(rep, desc)
     pols = {n: ur.policy_for(n, tr, stats, policies or {}, rep["seed"]) for n, tr in data.items()} if st["actions"] == "policy" else {}
-    parts, near, rec_used = [], {}, {}
-    for name, tr in data.items():                     # the dev run's rows and rollouts (cache), source by source
-        r = ur.grid_rows(tr, name, tr["_sha"], ("dev", "cal"), st["stride"], st["split_seed"])
-        if not len(r["t"]):
-            continue
-        assert set(np.unique(r["split"])) <= {"dev", "cal"}, "fc read a row outside dev / cal"
+    parts, near, rec_cached = [], {}, {}
+    for name, tr, r in grid:                          # the dev run's rows and rollouts (cache), source by source
         o = np.column_stack([r["t"], r["n"]])
         ro = ur.rollouts(model, stats, tr, name, o, st["actions"], pols.get(name), cache, key)
-        rec_used[name] = st["actions"] != "recorded" and ur.cache_path(cache, ur.rollout_key(tr, o, "recorded", None, key)).exists()
-        rec = ur.rollouts(model, stats, tr, f"{name} recorded", o, "recorded", None, cache, key) if rec_used[name] else None
+        rec_cached[name] = ur.cache_path(cache, ur.rollout_key(tr, o, "recorded", None, key)).exists()   # before this run
+        rec = ur.rollouts(model, stats, tr, f"{name} recorded", o, "recorded", None, cache, key) if recorded else None
         parts.append((r, fc_source(tr, o, ro, stats, rule, tr["_meta"]["step_dt"], rec)))
         near[name] = near_fall_onsets(tr, name, tr["_sha"], st["split_seed"])
-    if not parts:
-        raise SystemExit("[t15 follow-up] no dev row")
-    rows = ur._cat_rows([r for r, _ in parts])
-    rows["stride"] = st["stride"]
     sc = {k: np.concatenate([f["scores"][k] for _, f in parts]) for k in parts[0][1]["scores"]}
     neg = (rows["split"] == "dev") & (rows["label"] == 0)
-    sd_u = sc["cue_sd/h8"][neg].std()
-    s_u = float(sc["cue/h8"][neg].std() / sd_u) if sd_u > 0 else 0.0
-    sc["cue/h8+u"] = sc["cue/h8"] + s_u * sc["cue_sd/h8"]
-    thr, n_cal = ur.thresholds(sc, rows, list(FC_SCORES), rep["unit"], rep["target_fa"])
+    s_u = {}
+    for x in ("", REC) if recorded else ("",):
+        sd_u = sc[f"cue_sd/h8{x}"][neg].std()
+        s_u[x] = float(sc[f"cue/h8{x}"][neg].std() / sd_u) if sd_u > 0 else 0.0
+        sc[f"cue/h8+u{x}"] = sc[f"cue/h8{x}"] + s_u[x] * sc[f"cue_sd/h8{x}"]
+    names = list(FC_SCORES) + (list(FC_SCORES_REC) if recorded else [])
+    thr, n_cal = ur.thresholds(sc, rows, names, rep["unit"], rep["target_fa"])
     dev = rows["split"] == "dev"
     dev_rows = dict({k: v[dev] for k, v in rows.items() if isinstance(v, np.ndarray)}, stride=st["stride"])
-    tab, _, _ = ur.table({k: sc[k][dev] for k in FC_SCORES}, dev_rows, rep["unit"], thr, list(FC_SCORES), rep["n_boot"], rep["seed"])
+    tab, _, _ = ur.table({k: sc[k][dev] for k in names}, dev_rows, rep["unit"], thr, names, rep["n_boot"], rep["seed"])
     res = dict(kind="t15 fc forecast check (EXPLORATORY, development data only, no claim)", unit=rep["unit"],
-               target_fa=rep["target_fa"], n_boot=rep["n_boot"], rule=rule, settings=st,
-               wm_actions=st["actions"], recorded_rollouts_in_cache=rec_used,
+               target_fa=rep["target_fa"], n_boot=rep["n_boot"], rule=rule, settings=st, model=rep["model"],
+               traces={n: tr["_sha"] for n, tr in data.items()}, rows_sha256=rows_sha,
+               wm_actions=st["actions"], recorded=bool(recorded), recorded_rollouts_in_cache=rec_cached,
                definitions=dict(kin="g_dot = g x w (body frame, ur.tilt_rate), exact rotation over h x step_dt; rates and "
                                     "velocities held", disagreement="std (ddof 1) over the five head-driven paths at step h",
                                 strata=f"{FC_STRATA} equal-count bins of cue_now over the batch's dev rows",
                                 badly_wrong=f"|wm error| > the stratum's {TOP_ERR_Q} quantile", high_tilt_deg=HIGH_TILT_DEG,
-                                combination=dict(score="cue/h8 + s_u x cue_sd/h8", s_u=s_u,
+                                combination=dict(score="cue/h8 + s_u x cue_sd/h8", s_u=s_u[""],
+                                                 s_u_recorded=s_u.get(REC),
                                                  rule="s_u = sd(cue/h8) / sd(cue_sd/h8) on dev rows without a fall in the label window"),
                                 near_fall=dict(tilt_deg=NEAR_TILT_DEG, rate_deg_s=NEAR_RATE_DEG_S, follow_rows=FOLLOW,
                                                calm_rows_before=ur.LEAD_MAX, recovery={m: dict(stable_tilt_deg=v[0],
@@ -525,8 +556,8 @@ def run_fc(wm, traces, dev_dir, out, cache, policies=None, split="dev"):
         off = blk.stop
         d = dev[blk]
         per_h = lambda by_h: {h: {c: v[d] for c, v in x.items()} for h, x in by_h.items()}
-        fd = dict(scores={k: sc[k][blk][d] for k in FC_SCORES}, tilt_now=f["tilt_now"][d], truth=per_h(f["truth"]),
-                  fc={m: per_h(by) for m, by in f["fc"].items()}, dis=per_h(f["dis"]))
+        fd = dict(scores={k: sc[k][blk][d] for k in names}, tilt_now=f["tilt_now"][d], truth=per_h(f["truth"]),
+                  fc={m: per_h(by) for m, by in f["fc"].items()}, dis={m: per_h(by) for m, by in f["dis"].items()})
         rd = {k: v[d] for k, v in r.items()}
         C, inv = episode_counts(rd["episode"], rep["n_boot"], rep["seed"])
         res["sources"][r["source"][0]] = fc_readout(rd, fd, near[r["source"][0]], thr, C, inv, rep["seed"])
@@ -542,10 +573,17 @@ def fc_text(res):
     D = res["definitions"]
     L = ["T15 fc FORECAST CHECK - EXPLORATORY, development data only, no claim (thresholds from the calibration split, "
          "readout on dev rows; 95 % episode-cluster bootstrap)",
-         f"wm actions: {res['wm_actions']}; recorded-action rollouts in the cache: {json.dumps(res['recorded_rollouts_in_cache'])}",
+         f"model {res['model']['path']} sha256 {res['model']['sha256'][:12]} ({res['model']['branch']['kind']}); rows "
+         f"{res['rows_sha256'][:12]} (= the dev run's)",
+         f"wm = wm[policy]: rollout under the dev run's actions ({res['wm_actions']}); " + (
+             "wm_recorded = wm[recorded]: rollout under the recorded actions t..t+h-1, PRIMARY for Q1 prediction accuracy "
+             "(the recorded future was produced by the recorded actions); its warning scores (@rec) read future actions: "
+             "diagnostic only" if res["recorded"] else "wm[recorded] not computed (--recorded not given)") +
+         f"; recorded-action rollouts in the cache before this run: {json.dumps(res['recorded_rollouts_in_cache'])}",
          f"kin: {D['kin']}; disagreement: {D['disagreement']}; strata: {D['strata']}; badly wrong: {D['badly_wrong']}; "
          f"high tilt: recorded tilt >= {D['high_tilt_deg']} deg, no fall within {ur.LEAD_MAX} rows",
-         f"cue/h8+u: {D['combination']['score']}, s_u = {f(D['combination']['s_u'], 4)} ({D['combination']['rule']})",
+         f"cue/h8+u: {D['combination']['score']}, s_u = {f(D['combination']['s_u'], 4)} (@rec: "
+         f"{f(D['combination']['s_u_recorded'], 4)}) ({D['combination']['rule']})",
          f"near-fall onset: tilt >= {D['near_fall']['tilt_deg']} deg or tilt rate >= {D['near_fall']['rate_deg_s']} deg/s after "
          f"{D['near_fall']['calm_rows_before']} calm rows, no fall within {D['near_fall']['follow_rows']} rows; recovered: " +
          "; ".join(f"{m} tilt < {v['stable_tilt_deg']} deg, |rate| < {v['stable_rate_deg_s']} deg/s for {v['rows']} rows"
@@ -562,20 +600,91 @@ def fc_text(res):
                 f"{ci(cell[g]['abs']['ci'], 2)}" for g in FC_SUBSETS))
         L.append(f"Q2 UNCERTAINTY {src}: AUROC of head-path disagreement for a top-decile |wm error| within cue_now strata "
                  f"(edges {', '.join(f(x) for x in s['strata_edges'])}) | per stratum | pooled [95%] | shuffled null [95%]")
-        for k, cell in s["q2"].items():
-            L.append(f"  {k:16s} " + " ".join(f(x, 2) for x in cell["dis"]["per_stratum"]) +
-                     f" | {f(cell['dis']['pooled'])} {ci(cell['dis']['ci'])} | {f(cell['null']['pooled'])} {ci(cell['null']['ci'])}")
+        for m, q2 in s["q2"].items():
+            for k, cell in q2.items():
+                L.append(f"  {m + '/' + k:28s} " + " ".join(f(x, 2) for x in cell["dis"]["per_stratum"]) +
+                         f" | {f(cell['dis']['pooled'])} {ci(cell['dis']['ci'])} | {f(cell['null']['pooled'])} {ci(cell['null']['ci'])}")
         t, nf = res["table"][src], s["near_fall"]
         L.append(f"Q3 WARNING {src}: fall units {t['fall_units']}, surviving units {t['surviving_units']} | near-fall onsets "
                  "(with grid rows) " + ", ".join(f"{g} {v['onsets']} ({v['with_grid_rows']})" for g, v in nf["counts"].items()))
         L.append(f"  {'score':12s} {'thr':>8s} {'FA [95%]':>22s} {'det [95%]':>22s} {'AUROC [95%]':>22s} lead | alarm on near-falls: "
                  + " / ".join(nf["counts"]))
-        for name in FC_SCORES:
+        for name in res["thresholds"]:
             r = t[name]
             L.append(f"  {name:12s} {f(res['thresholds'][name]):>8s} {f(r['fa'])} {ci(r['fa_ci'])} {f(r['det'])} "
                      f"{ci(r['det_ci'])} {f(r['auroc'])} {ci(r['auroc_ci'])} {f(r['lead_median'], 0):>4s} | " +
                      " / ".join(f"{f(v['mean'], 2)} {ci(v['ci'], 2)}" for v in nf["alarm"][name].values()))
     return "\n".join(L) + "\n"
+
+
+def fc_compare(items, out=None):
+    """items [(label, fc output dir)]: Q1 / Q2 / Q3 of two or more fc runs side by side (identical rows required)."""
+    runs = [(lab, json.loads((Path(d) / "followup_fc.json").read_text())) for lab, d in items]
+    if len(runs) < 2:
+        raise SystemExit("[t15 fc-compare] give two or more fc outputs")
+    r0 = runs[0][1]
+    for lab, r in runs:
+        if not str(r.get("kind", "")).startswith("t15 fc forecast check") or "rows_sha256" not in r:
+            raise SystemExit(f"[t15 fc-compare] REFUSED: {lab} is not an fc output with recorded rows")
+        diff = [k for k in ("rows_sha256", "traces", "unit", "target_fa", "n_boot", "settings") if r[k] != r0[k]]
+        if diff:
+            raise SystemExit(f"[t15 fc-compare] REFUSED: {lab} differs from {runs[0][0]} in {diff} (not on identical rows)")
+        same = all(v == r0["sources"][src]["q1"][k] for src, x in r["sources"].items() for k, v in x["q1"].items()
+                   if k.startswith(("persist/", "kin/")))
+        if set(r["sources"]) != set(r0["sources"]) or not same:
+            raise SystemExit(f"[t15 fc-compare] REFUSED: {lab}: persist / kin differ from {runs[0][0]} (not on identical rows)")
+    f, ci = ur._f, lambda c, nd=2: f"[{ur._f(c[0], nd)}, {ur._f(c[1], nd)}]"
+    def g(d, *ks):                                    # nested lookup, None where a run lacks the entry
+        for k in ks:
+            d = d.get(k) if isinstance(d, dict) else None
+        return d
+
+    tag = {"wm": "wm[policy]", "wm_recorded": "wm[recorded]"}
+    L = ["T15 fc-compare - EXPLORATORY, development data only, no claim | rows " + r0["rows_sha256"][:12] + " (identical) | " +
+         "; ".join(f"{lab}: {r['model']['path']} {r['model']['sha256'][:12]}" for lab, r in runs),
+         "wm[recorded] is primary for Q1 (the recorded future was produced by the recorded actions); @rec warning scores "
+         "read future actions (diagnostic only). persist / kin do not depend on the model (checked equal). The warning rule "
+         "(rate threshold, hence cue_now / kin_cue) is each dev run's own: " +
+         "; ".join(f"{lab} tilt {f(r['rule']['tilt_deg'], 1)} deg, rate {f(r['rule']['rate_deg_s'], 1)} deg/s" for lab, r in runs)]
+    cols = [(c, h) for c in FC_COMPS for h in ur.STEPS]
+    for src in r0["sources"]:
+        S = {lab: r["sources"][src] for lab, r in runs}
+        methods = [(m, None, m) for m in ("persist", "kin")] + [
+            (m, lab, f"{lab} {tag[m]}") for m in ("wm_recorded", "wm") for lab, _ in runs]
+        for sub in FC_SUBSETS:
+            L.append(f"Q1 {src} {sub} (rows {S[runs[0][0]]['subsets'][sub]}): mean |err| " +
+                     " | ".join(f"{c} h{'/'.join(map(str, ur.STEPS))}" for c in FC_COMPS) + " || signed tilt bias h1/h4/h8")
+            for m, lab, name in methods:
+                q1 = S[lab or runs[0][0]]["q1"]
+                v = lambda c, h, k: g(q1, f"{m}/h{h}/{c}", sub, k, "mean")
+                L.append(f"  {name:24s} " + " | ".join(" ".join(f"{f(v(c, h, 'abs'), 2):>6s}" for h in ur.STEPS)
+                                                    for c in FC_COMPS) +
+                         " || " + " ".join(f"{f(v('tilt', h, 'signed'), 2):>6s}" for h in ur.STEPS))
+        L.append(f"Q2 {src}: pooled within-strata AUROC [95%] of head-path disagreement for a top-decile |error| (null)")
+        keys = [(lab, m) for lab, _ in runs for m in FC_MODELS]
+        L.append(f"  {'comp/h':14s} " + " | ".join(f"{lab + ' ' + tag[m]:^26s}" for lab, m in keys))
+        for c, h in cols:
+            cell = lambda lab, m: g(S[lab], "q2", m, f"{c}/h{h}")
+            L.append(f"  {c + '/h' + str(h):14s} " + " | ".join(
+                f"{'n/a':^26s}" if cell(lab, m) is None else
+                f"{f(cell(lab, m)['dis']['pooled'], 2)} {ci(cell(lab, m)['dis']['ci'])} ({f(cell(lab, m)['null']['pooled'], 2)})"
+                for lab, m in keys))
+        L.append(f"Q3 {src}: warning at the calibration threshold (target FA {r0['target_fa']}, unit {r0['unit']}) | "
+                 "FA [95%] | det [95%] | AUROC [95%]")
+        for lab, r in runs:
+            t = r["table"][src]
+            L.append(f"  {lab}: fall units {t['fall_units']}, surviving units {t['surviving_units']}")
+            for name in r["thresholds"]:
+                x = t[name]
+                L.append(f"    {name:14s} {f(x['fa'], 2)} {ci(x['fa_ci'])} | {f(x['det'], 2)} {ci(x['det_ci'])} | "
+                         f"{f(x['auroc'], 2)} {ci(x['auroc_ci'])}")
+    text = "\n".join(L) + "\n"
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "x") as fh:                    # never overwritten
+            fh.write(text)
+    print(text, flush=True)
+    return text
 
 
 def main(argv=None):
@@ -591,12 +700,24 @@ def main(argv=None):
         s.add_argument("--split", default="dev", help="dev only; anything else is refused")
         if name in ("fb", "fc"):
             s.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
+        if name == "fc":
+            s.add_argument("--recorded", action="store_true",
+                           help="also roll out the recorded actions on the same rows (computed if not in the cache)")
+    s = sub.add_parser("fc-compare")
+    s.add_argument("--fc", action="append", required=True, metavar="LABEL=DIR", help="fc output directory (two or more)")
+    s.add_argument("--out", type=Path, help="text file (never overwritten)")
     a = p.parse_args(argv)
+    if a.cmd == "fc-compare":
+        fc_compare([tuple(x.split("=", 1)) for x in a.fc], a.out)
+        return 0
     traces = [tuple(x.split("=", 1)) for x in a.trace]
+    pols = dict(x.split("=", 1) for x in getattr(a, "policy", []))
     if a.cmd == "fa":
         run_fa(a.wm, traces, a.dev, a.out, a.cache, a.split)
+    elif a.cmd == "fb":
+        run_fb(a.wm, traces, a.dev, a.out, a.cache, pols, a.split)
     else:
-        (run_fb if a.cmd == "fb" else run_fc)(a.wm, traces, a.dev, a.out, a.cache, dict(x.split("=", 1) for x in a.policy), a.split)
+        run_fc(a.wm, traces, a.dev, a.out, a.cache, pols, a.split, a.recorded)
     return 0
 
 
