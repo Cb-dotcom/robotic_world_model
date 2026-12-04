@@ -250,3 +250,60 @@ def test_archive_relative_policy_paths_resolve_against_policy_root(tmp_path, mon
                 runner=fake_runner(calls), gpu_free_mb=lambda: 10 ** 6)
     d7 = [c for c, _, _ in calls if "D7_cmd10_s44" in " ".join(c)][0]
     assert d7[d7.index("--checkpoint") + 1] == str(tmp_path / man["inputs"]["d7_policy"]["path"])
+
+
+# ---------------------------------------------------------------- T16 lanes at nominal friction (decision 4 Dec 09:56)
+def test_candidates_scored_against_saved_s2_cells(tmp_path):
+    """T16 lanes in a new folder, S2 from the saved Stage 2 nominal cells; s2 bars; a failing lane is reported."""
+    ck = policies(tmp_path, ("S2", "T16A", "T16B"))
+    ref, new = tmp_path / "stage2" / "eval", tmp_path / "t16n" / "eval"
+    s2 = sum(cell(ref, "S2", s, 1, ck["S2"], friction=1.0) for s in (44, 45))
+    a = sum(cell(new, "T16A", s, 2, ck["T16A"], friction=1.0) for s in (44, 45))
+    cell(new, "T16B", 44, 20, ck["T16B"], friction=1.0, speed=0.7)
+    cell(new, "T16B", 45, 20, ck["T16B"], friction=1.0, speed=0.7)
+    exp = {t: sha256(p) for t, p in ck.items()}
+    p = q.score(new, 1.0, 10, [44, 45], exp, ENVS, STEPS, candidates=["T16A", "T16B"], ref_cells=ref)
+    assert set(p) == {"T16A", "T16B", "S2"} and p["S2"]["falls"] == s2 and p["T16A"]["falls"] == a
+    r = q.readout_candidates(p, ["T16A", "T16B"])
+    assert r["bars"]["fall_bar"] == 1.25 * s2 + 3
+    assert r["candidates"]["T16A"]["passes"] is (a <= 1.25 * s2 + 3 and r["candidates"]["T16A"]["kept"])
+    assert not r["candidates"]["T16B"]["passes"] and "DOES NOT PASS" in r["candidates"]["T16B"]["result"]
+    with pytest.raises(sc.CellInvalid, match="S2_cmd10_s44"):           # S2 is read from the reference folder only
+        q.score(new, 1.0, 10, [44, 45], exp, ENVS, STEPS, candidates=["T16A", "T16B"])
+    with pytest.raises(sc.CellInvalid, match="candidates"):
+        q.score(new, 1.0, 10, [44, 45], exp, ENVS, STEPS, candidates=["U8"], ref_cells=ref)
+    with pytest.raises(sc.CellInvalid, match="no friction read-back|expected null"):   # x0.30 reference refused
+        q.score(new, 0.3, 10, [44, 45], exp, ENVS, STEPS, candidates=["T16A", "T16B"], ref_cells=ref)
+    out = tmp_path / "n.json"
+    args = ["--cells", str(new), "--ref-cells", str(ref), "--candidates", "T16A", "T16B", "--friction", "1.0",
+            "--cmd", "10", "--seeds", "44", "45", "--envs", str(ENVS), "--steps", str(STEPS), "--out", str(out)] + \
+        [f"--expect-ckpt={t}={exp[t]}" for t in ("T16A", "T16B", "S2")]
+    assert q.main(args) == 0
+    txt = out.with_suffix(".txt").read_text()
+    assert "T16 nominal-friction check" in txt and "nominal friction (no shift)" in txt and "T16B DOES NOT PASS" in txt
+    assert json.loads(out.read_text())["readout"]["candidates"]["T16B"]["passes"] is False
+
+
+def test_runner_extra_checkpoints_without_archive(tmp_path):
+    ck = policies(tmp_path, ("T16A",))
+    h = sha256(ck["T16A"])
+    calls, ok = [], dict(gpu_free_mb=lambda: 10 ** 6)
+    cells = R.run_cells(None, None, tmp_path / "n", 1.0, 10, [44, 45], [], runner=fake_runner(calls),
+                        extra=dict(T16A=(ck["T16A"], h)), **ok)
+    assert [c.name for c in cells] == ["T16A_cmd10_s44", "T16A_cmd10_s45"]
+    assert calls[0][0][calls[0][0].index("--checkpoint") + 1] == str(ck["T16A"])
+    assert "--friction-scale 1.0" in " ".join(calls[0][0])
+    rec = json.loads((tmp_path / "n" / "policies.json").read_text())
+    assert rec["archive"] is None and rec["policies"]["T16A"]["sha256"] == h
+    with pytest.raises(R.Refused, match="64-hex"):
+        R.run_cells(None, None, tmp_path / "e1", 1.0, 10, [44, 45], [], extra=dict(T16A=(ck["T16A"], h[:12])), **ok)
+    with pytest.raises(R.Refused, match="sha256 !="):
+        R.run_cells(None, None, tmp_path / "e2", 1.0, 10, [44, 45], [], extra=dict(T16A=(ck["T16A"], "0" * 64)), **ok)
+    with pytest.raises(R.Refused, match="archive tag"):
+        R.run_cells(None, None, tmp_path / "e3", 1.0, 10, [44, 45], [], extra=dict(U8=(ck["T16A"], h)), **ok)
+    with pytest.raises(R.Refused, match="nothing to evaluate"):
+        R.run_cells(None, None, tmp_path / "e4", 1.0, 10, [44, 45], [], **ok)
+    with pytest.raises(sc.CellInvalid, match="not held out"):
+        R.run_cells(None, None, tmp_path / "e5", 1.0, 10, [42, 43], [], extra=dict(T16A=(ck["T16A"], h)), **ok)
+    assert not any((tmp_path / f"e{i}").exists() for i in range(1, 6))
+    assert R.main(["--out", str(tmp_path / "m"), "--friction", "1.0", "--cmd", "10", "--seeds", "44", "45"]) == 2

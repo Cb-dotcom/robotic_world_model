@@ -19,6 +19,10 @@ Reading rule (written before data): per policy falls per 1000 s (Poisson 95 % CI
 within 40 steps of a reset. Movement kept = speed_ratio >= 0.80 and track_per_step >= s2's - 0.030.
 U8 HOLDS = movement kept and U8 falls <= 1.25 x s2 falls + 3 (the D8 B2 bar). U8 vs D7 is reported (falls ratio,
 U8 <= 0.80 x D7, D7 movement).
+
+Candidate mode (decision 4 Dec 09:56: the online-Go2 starting policy must walk at nominal friction): --candidates TAG ...
+scores those cells (e.g. T16 lanes) against S2 cells read from --ref-cells (the saved Stage 2 nominal s2 cells), same
+condition, seeds and validation. A candidate PASSES = movement kept (s2 bars) and falls <= 1.25 x s2 falls + 3.
 """
 from __future__ import annotations
 
@@ -91,19 +95,27 @@ def validate(folder, cmd, seed, friction, envs=sc.ENVS, steps=sc.STEPS):
     return c
 
 
-def score(cells_dir, friction, cmd, seeds, expect, envs=sc.ENVS, steps=sc.STEPS):
-    """expect: {tag: sha256 or prefix (>= 8 hex)}. Returns {tag: go2_d8_score.policy(...)} with checkpoint hashes."""
+def score(cells_dir, friction, cmd, seeds, expect, envs=sc.ENVS, steps=sc.STEPS, candidates=None, ref_cells=None):
+    """expect: {tag: sha256 or prefix (>= 8 hex)}. Returns {tag: go2_d8_score.policy(...)} with checkpoint hashes.
+    candidates: score these tags from cells_dir and S2 from ref_cells (default cells_dir) instead of U8 / D7 / S2."""
     seeds = check_seeds(seeds)
     if not 0.0 < friction <= 1.0:
         raise CellInvalid(f"friction factor {friction} not in (0, 1]")
     d = Path(cells_dir)
-    tags = list(REQUIRED) + [t for t in OPTIONAL if any((d / f"{t}_cmd{cmd}_s{s}").exists() for s in seeds)]
+    if candidates:
+        if len(set(candidates)) != len(candidates) or set(candidates) & set(REQUIRED + OPTIONAL):
+            raise CellInvalid(f"candidates {candidates}: distinct tags, not {REQUIRED + OPTIONAL}")
+        tags = list(candidates) + ["S2"]
+        where = dict({t: d for t in candidates}, S2=Path(ref_cells) if ref_cells else d)
+    else:
+        tags = list(REQUIRED) + [t for t in OPTIONAL if any((d / f"{t}_cmd{cmd}_s{s}").exists() for s in seeds)]
+        where = {t: d for t in tags}
     for t in tags:
         if not re.fullmatch(r"[0-9a-f]{8,64}", expect.get(t, "")):
             raise CellInvalid(f"no expected policy sha256 for {t} (need --expect-ckpt {t}=<hex, >= 8 chars>)")
     cells = {}
     for t in tags:
-        rows = [validate(d / f"{t}_cmd{cmd}_s{s}", cmd, s, friction, envs, steps) for s in seeds]
+        rows = [validate(where[t] / f"{t}_cmd{cmd}_s{s}", cmd, s, friction, envs, steps) for s in seeds]
         for c in rows:
             if not c["checkpoint_sha256"].startswith(expect[t]):
                 raise CellInvalid(f"{c['folder']}: {t} checkpoint sha256 {c['checkpoint_sha256'][:12]} != expected "
@@ -139,6 +151,35 @@ def readout(p):
                               d7_movement_kept=move["D7"]["kept"]))
 
 
+def readout_candidates(p, candidates):
+    s2 = p["S2"]
+    bars = dict(speed_min=sc.SPEED_MIN, tracking_bar=s2["track_per_step"] - sc.TRACK_MARGIN,
+                fall_bar=sc.FALL_FACTOR * s2["falls"] + sc.FALL_SLACK)
+    res = {}
+    for t in candidates:
+        sp, tr = p[t]["speed_ratio"] >= bars["speed_min"], p[t]["track_per_step"] >= bars["tracking_bar"]
+        fo = p[t]["falls"] <= bars["fall_bar"]
+        why = (["movement not kept"] if not (sp and tr) else []) + ([f"falls {p[t]['falls']} > {bars['fall_bar']:g}"]
+                                                                    if not fo else [])
+        res[t] = dict(speed=sp, tracking=tr, kept=sp and tr, falls_within_bar=fo, passes=sp and tr and fo,
+                      result=f"{t} PASSES" if not why else f"{t} DOES NOT PASS ({'; '.join(why)})")
+    return dict(bars=bars, candidates=res)
+
+
+def text_candidates(p, r, cond, label):
+    L = [label, f"condition: {cond}; {p['S2']['exposure_s']:.0f} s per policy; S2 = saved reference cells"]
+    for t in list(r["candidates"]) + ["S2"]:
+        x, st = p[t], p[t]["startup"]["within_40_rows"]
+        mv = "" if t == "S2" else f"; movement {'kept' if r['candidates'][t]['kept'] else 'NOT kept'}"
+        L.append(f"  {t} ({x['checkpoint_sha256'][:8]}): falls {x['falls']} ({x['rate_per_1000s']:.2f} per 1000 s "
+                 f"[{x['ci95'][0]:.2f}, {x['ci95'][1]:.2f}]); speed_ratio {x['speed_ratio']:.3f}; track_per_step "
+                 f"{x['track_per_step']:.4f}; within 40 steps of a reset {st['falls']}{mv}")
+    b = r["bars"]
+    L.append(f"  bars: speed >= {b['speed_min']}, track >= {b['tracking_bar']:.4f}, falls <= {b['fall_bar']:g}")
+    L += [f"RESULT ({cond}): {v['result']}" for v in r["candidates"].values()]
+    return "\n".join(L) + "\n"
+
+
 def condition_name(friction, cmd, seeds):
     fr = "nominal friction (no shift)" if friction == 1.0 else f"friction x{friction:g}"
     return f"{fr}, {cmd} s commands, seeds {' + '.join(str(s) for s in seeds)}"
@@ -171,15 +212,31 @@ def main(argv=None):
     pa.add_argument("--envs", type=int, default=sc.ENVS)
     pa.add_argument("--steps", type=int, default=sc.STEPS)
     pa.add_argument("--out", type=Path, required=True)
+    pa.add_argument("--candidates", nargs="+", default=None, help="candidate mode: score these tags against S2")
+    pa.add_argument("--ref-cells", type=Path, default=None, help="candidate mode: folder holding the S2 cells")
+    pa.add_argument("--label", default="T16 nominal-friction check: DEVELOPMENT EVIDENCE (decision 4 Dec 09:56)",
+                    help="candidate mode: first line of the readout")
     a = pa.parse_args(argv)
     expect = dict(s.split("=", 1) for s in a.expect_ckpt)
     try:
-        p = score(a.cells, a.friction, a.cmd, a.seeds, expect, a.envs, a.steps)
+        p = score(a.cells, a.friction, a.cmd, a.seeds, expect, a.envs, a.steps, a.candidates, a.ref_cells)
     except CellInvalid as e:
         print(f"[d8-qualify] REFUSED: {e}", flush=True)
         return 3
-    r = readout(p)
     cond = condition_name(a.friction, a.cmd, a.seeds)
+    if a.candidates:
+        r = readout_candidates(p, a.candidates)
+        out = dict(label=a.label, protocol="candidate check vs saved s2 cells (decision 4 Dec 09:56)", condition=cond,
+                   friction=a.friction, cmd=a.cmd, seeds=a.seeds, envs=a.envs, steps=a.steps, expect_ckpt=expect,
+                   ref_cells=str(a.ref_cells), policies=p, readout=r, analysis_sha256=sha256(__file__),
+                   d8_scorer_sha256=sha256(sc.__file__))
+        with a.out.open("x") as f:
+            json.dump(out, f, indent=1, default=float)
+        t = text_candidates(p, r, cond, a.label)
+        a.out.with_suffix(".txt").write_text(t)
+        print(t, end="")
+        return 0
+    r = readout(p)
     out = dict(label=LABEL, protocol="D8 qualification scorer (draft 2 Dec 2026)", condition=cond, friction=a.friction,
                cmd=a.cmd, seeds=a.seeds, envs=a.envs, steps=a.steps, expect_ckpt=expect, policies=p, readout=r,
                analysis_sha256=sha256(__file__), d8_scorer_sha256=sha256(sc.__file__))
