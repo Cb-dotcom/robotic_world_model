@@ -201,9 +201,10 @@ def start_table(items, norm, H, rule):
     """Episodes, starts and the start-time controls (physical units)."""
     import go2_g0_replay as rp
     eps, starts, rows = [], [], []
-    traces = {}
-    for i, e in enumerate(items):
-        tr = traces.setdefault(e["path"], sel.load_trace(e["path"]))
+    cur, tr = None, None
+    for i, e in enumerate(items):                       # items come grouped by recording: one trace in memory
+        if e["path"] != cur:
+            cur, tr = e["path"], sel.load_trace(e["path"])
         eps.append(rp.Episode(tr, dict(env=e["env"], first=e["first"], last=e["last"], kind=e["kind"]), norm))
         for j in range(H, eps[-1].L - rule["horizon"] + 1, rule["stride"]):
             now = eps[-1].S[j - 1] * norm["state_std"] + norm["state_mean"]
