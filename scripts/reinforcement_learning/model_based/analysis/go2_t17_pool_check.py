@@ -201,25 +201,25 @@ def main(argv=None):
     p.add_argument("--start-data", default=None, help="the data folder the start model was fitted on")
     a = p.parse_args(argv)
     if a.out.exists():
-        print(f"[t17 pool] ERROR: {a.out} exists: use a fresh folder")
+        print(f"t17pool: ERROR: {a.out} exists: use a fresh folder")
         return 2
     try:
         res = check_pool(a.t16_out, a.root, a.forbid, a.start_model, a.start_model_sha, a.start_data)
     except (OSError, KeyError, ValueError) as e:
-        print(f"[t17 pool] ERROR: {type(e).__name__}: {e}")
+        print(f"t17pool: ERROR: {type(e).__name__}: {e}")
         return 2
     a.out.mkdir(parents=True)
     f = a.out / "pool_check.json"
     f.write_text(json.dumps(res, indent=1))
     for name, c in res["checks"].items():
         detail = {k: v for k, v in c.items() if k not in ("ok", "census", "stages", "recordings")}
-        print(f"[t17 pool] {name:9s} {'ok  ' if c['ok'] else 'FAIL'} {json.dumps(detail)[:400]}")
+        print(f"t17pool: {name:9s} {'ok  ' if c['ok'] else 'FAIL'} {json.dumps(detail)[:400]}")
     for tag, c in res["checks"]["counts"]["census"].items():
-        print(f"[t17 pool] {tag:8s} it {c['iteration']:4d} x{c['friction']:.2f} seed {c['seed']} {c['kind']:5s} "
+        print(f"t17pool: {tag:8s} it {c['iteration']:4d} x{c['friction']:.2f} seed {c['seed']} {c['kind']:5s} "
               f"episodes {c['episodes']} falls {c['startup_falls'] + c['later_falls']} time_outs {c['time_outs']} "
               f"withheld {c.get('withheld', '-')} ({c.get('withheld_falls', '-')} falls)")
-    print(f"[t17 pool] {f} sha256 {hashlib.sha256(f.read_bytes()).hexdigest()[:12]}")
-    print(f"[t17 pool] POOL CHECK: {'PASS' if res['ok'] else 'FAIL'}")
+    print(f"t17pool: {f} sha256 {hashlib.sha256(f.read_bytes()).hexdigest()[:12]}")
+    print(f"t17pool: POOL CHECK: {'PASS' if res['ok'] else 'FAIL'}")
     return 0 if res["ok"] else 1
 
 
