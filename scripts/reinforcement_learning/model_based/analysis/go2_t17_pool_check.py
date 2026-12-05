@@ -9,7 +9,7 @@ Reads a finished T16 launch folder (go2_t16_launch.py) and writes one JSON verdi
               manifest's s2_policy, bb9d1241); every recording's metadata names its stage's checkpoint sha256
   metadata    per recording: task, seed (stage seed rule), envs, steps, state shape, recorder commit = launch HEAD,
               friction shift present exactly when friction != 1.0; the trace passes validate_trace
-  counts      the episode census (go2_d8_prepare.probe_counts) equals the stored <tag>_counts.json
+  counts      the episode census (go2_d8_prepare.probe_counts) and recording sha256 equal the stored <tag>_counts.json
   prepare     prepare/data/manifest.json names the same recording and checkpoint sha256 per fit source; split check ok;
               each source's withheld list (the untouched scoring candidates) is reported
   seeds       recording seeds distinct and outside the registered seeds and the reserved evaluation seeds (44, 45)
@@ -131,7 +131,8 @@ def check_pool(t16_out, root, forbid=(), start_model=None, start_model_sha=None,
         if diff:
             meta_bad.append(f"{tag}: {diff}")
         c = d8p.probe_counts(tr)
-        if c != json.loads((t16_out / "record" / f"{tag}_counts.json").read_text()):
+        cj = json.loads((t16_out / "record" / f"{tag}_counts.json").read_text())    # go2_d8_prepare probe-counts
+        if cj.get("counts") != c or cj.get("probe_sha256") != file_sha[f"record/{tag}.npz"]:
             count_bad.append(tag)
         census[tag] = dict(stage=k, iteration=stages[k]["iteration"], friction=friction, seed=seed, kind=kind, **c)
         if kind == "fit":

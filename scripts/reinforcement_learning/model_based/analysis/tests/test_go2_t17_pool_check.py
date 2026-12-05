@@ -76,7 +76,9 @@ def build(tmp, monkeypatch, seeds=None, edit=None):
         if edit:
             edit(tag, tr)
         p = save(out / "record" / f"{tag}.npz", tr)
-        (out / "record" / f"{tag}_counts.json").write_text(json.dumps(d8p.probe_counts(tr)))
+        c = d8p.probe_counts(tr)                            # the probe-counts file format of go2_d8_prepare
+        (out / "record" / f"{tag}_counts.json").write_text(json.dumps(dict(
+            counts=c, minimum=d8p.probe_minimum(c), probe_sha256=sha256(p))))
         if kind == "fit":
             sources[tag] = dict(sha256=sha256(p), checkpoint_sha256=ck[k]["sha256"], counts=dict(withheld=1, withheld_falls=0))
     (out / "prepare" / "data").mkdir(parents=True)
@@ -134,7 +136,7 @@ def test_changed_recording_fails_files(tmp_path, monkeypatch):
     tr["command"] = tr["command"] + 1                       # still a valid trace; only the stored hash catches it
     save(p, tr)
     res = pc.check_pool(out, root)
-    assert failed(res) == ["files", "prepare"] and res["checks"]["prepare"]["problems"] == ["f030k1"]
+    assert failed(res) == ["counts", "files", "prepare"] and res["checks"]["prepare"]["problems"] == ["f030k1"]
     assert res["checks"]["files"]["sha_mismatch_or_unstored"] == ["record/f030k1.npz"]
 
 
@@ -144,7 +146,8 @@ def test_metadata_counts_and_policy_defects(tmp_path, monkeypatch):
             m = json.loads(str(tr["metadata"]))
             tr["metadata"] = np.array(json.dumps(dict(m, git_commit="other", friction_shift={"scale": 1.0})))
     root, out = build(tmp_path, monkeypatch, edit=edit)
-    (out / "record" / "p2_counts.json").write_text(json.dumps(dict(episodes=0)))
+    cj = json.loads((out / "record" / "p2_counts.json").read_text())
+    (out / "record" / "p2_counts.json").write_text(json.dumps(dict(cj, counts=dict(cj["counts"], time_outs=-1))))
     (root / "ck" / "model_50.pt").write_bytes(b"retrained")
     res = pc.check_pool(out, root)
     assert {"metadata", "counts", "policy"} <= set(failed(res))
