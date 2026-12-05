@@ -99,7 +99,13 @@ def test_commands_follow_the_u8_recipe_seed_major(tmp_path):
     assert {"--warm_start", "--lazy_windows", "--skip_short_segments"} <= set(f)
     assert len(c["select"]) == 10 and c["select"][-1][2] == "compare" and len(c["score"]) == 10
     assert all(s[s.index("--k") + 1] == "4000" for s in c["select"][:9])
-    assert "settings " + man["settings_digest"] in Lx.plan_text()
+    assert "settings " + man["settings_digest"] in Lx.plan_text() and "--perturb-scale" not in c["disagreement"][0]
+    pman, _ = init(tmp_path, out="pert", settings=dict(uncertainty_score="perturbed:0.04"))
+    pc = L.T17Launch(root / "pert", root=root).commands()["disagreement"][0]
+    assert pc[pc.index("--perturb-scale") + 1] == "0.04" and pman["settings_digest"] != man["settings_digest"]
+    for bad in ("perturbed:0", "perturbed", "pert:0.04"):
+        with pytest.raises(L.StageError, match="uncertainty_score"):
+            L.perturb_scale(bad)
 
 
 def test_gpu_stage_gating(tmp_path):

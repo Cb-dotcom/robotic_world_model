@@ -15,6 +15,7 @@ Endpoints per condition:
   survival_100           share of warm rollouts with no stop to step 100 (stop: sigmoid > 0.5), per head
   missed_stops           Q2 rule on the falls: a head misses a fall without p > 0.5 at the end row or the 10 rows before
   false_stops            Q3 rule on the time-out episodes: p > 0.5 on any row (memory from the episode start)
+  by_stage               per T16 stage: episodes, rollout starts (an episode needs >= 132 rows), missed / false stops
   disagreement           stock head spread (mean over dims of the std over heads), teacher forced from the episode start:
                          mean over time-out rows and over the 25 rows before each fall
 Subcommands: score (torch; one model) and verdict (paired differences per seed against the frozen bar).
@@ -95,6 +96,16 @@ def stop_metrics(P, kinds):
                 false_stops=float(np.mean(fs)) if fs else float("nan"))
 
 
+def by_stage(stages, kinds, P, starts):
+    """Per T16 stage: episodes, rollout starts, and the Q2 / Q3 stop endpoints (the nominal falls sit mostly in stage 1)."""
+    out = {}
+    for k in sorted(set(stages)):
+        ix = [i for i, st in enumerate(stages) if st == k]
+        out[str(k)] = dict(episodes=len(ix), starts=sum(1 for i, _ in starts if stages[i] == k),
+                           **stop_metrics([P[i] for i in ix], [kinds[i] for i in ix]))
+    return out
+
+
 def spread_metrics(spreads, kinds):
     to = [s[1:] for s, k in zip(spreads, kinds) if k == "time_out"]
     pre = [s[max(1, len(s) - 25):] for s, k in zip(spreads, kinds) if k == "fall"]
@@ -122,7 +133,8 @@ def score_model(wm, norm_path, episodes, device="cpu"):
             Pe.append(p)
             Se.append(s)
         kinds = [h["kind"] for _, _, h in items]
-        res[cond] = dict(episodes=len(eps), starts=len(starts), **r,
+        stages = [int(tag.rsplit("k", 1)[1]) for tag, _, _ in items]
+        res[cond] = dict(episodes=len(eps), starts=len(starts), **r, by_stage=by_stage(stages, kinds, Pe, starts),
                          survival_100=rp.survival(P > 0.5, (100,)).get("100") if starts else None,
                          **stop_metrics(Pe, kinds), **spread_metrics(Se, kinds))
     return res, dict(wm=str(wm), wm_sha256=sha256(wm), norm_sha256=sha256(norm_path), normalizer_max_diff=diff)

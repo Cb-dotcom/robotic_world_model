@@ -15,7 +15,7 @@ Stages (CPU / GPU):
   import_check  CPU  rsl_rl resolves to the recorded rsl_rl_rwm (T16's check); GPU stages need it done
   preflight     CPU  the T17 tests (none may be skipped)
   candidates    CPU  go2_t17_select candidates: pool check PASS required; blocks of B rows from the E22 training episodes
-  disagreement  CPU  D6b's stock disagreement per block (torch on CPU)
+  disagreement  CPU  D6b's disagreement per block (torch on CPU): stock, or the #10 fixed perturbation (setting)
   select        CPU  one fit-data folder per (seed, arm): D6b's segments (symlinks) + K selected blocks; compare.json
   fit           GPU  9 fits, seed-major (s1: uniform, curriculum, uncertainty; s2: ...), one at a time, each after every
                      other project GPU job ended: U8's update recipe (warm start from D6b, D2 normalizer, per-head
@@ -51,6 +51,7 @@ CODE = [f"{MB_REL}/{f}" for f in ("go2_t17_launch.py", "go2_t16_launch.py", "go2
                                     "go2_startup_prepare.py", "go2_round0_prepare.py", "refit/fit_reset_per_head.py",
                                     "fit_world_model_go2_pilot_segments.py")] + \
        [f"{AN_REL}/{f}" for f in ("go2_t17_pool_check.py", "go2_t17_select.py", "go2_t17_score.py", "go2_g0_replay.py",
+                                    "go2_t10_perturb_check.py",
                                     "replay_wm_events.py", "pre_reset_transitions.py")]
 TESTS = [f"{AN_REL}/tests/{t}" for t in ("test_go2_t17_pool_check.py", "test_go2_t17_select.py",
                                            "test_go2_t17_score.py", "test_go2_t10_perturb_check.py",
@@ -69,6 +70,7 @@ INPUTS = {                                              # name -> (default path,
 }
 # (C) = proposals of the 5 Dec protocol draft (#17); the protocol row freezes them, the approval row names their digest
 SETTINGS = dict(t16_out="logs/p2/t16_1203", block=80, k_blocks=4000, fit_seeds=[21, 22, 23], arms=list(ARMS),
+                uncertainty_score="stock",          # or "perturbed:<s>": the #10 fixed perturbation (Charbel decides)
                 fit_iterations=500, fit_lr=1e-4, num_mini_batches=20, mini_batch_size=2048,
                 bar=dict(metric="vxy_rmse_25", condition="shifted", gain=0.10, guard_mean=1.05, guard_each=1.10,
                          separability=0.5))
@@ -105,6 +107,16 @@ def approval_rows(a, digest):
     return proto, appr
 
 
+def perturb_scale(setting):
+    """'stock' -> None; 'perturbed:<s>' -> s (> 0)."""
+    if setting == "stock":
+        return None
+    m = re.fullmatch(r"perturbed:([0-9.]+(?:e-?[0-9]+)?)", str(setting))
+    if not m or not float(m.group(1)) > 0:
+        raise StageError(f"uncertainty_score must be 'stock' or 'perturbed:<s>', not {setting!r}")
+    return float(m.group(1))
+
+
 def fit_order(s):
     return [(seed, arm) for seed in s["fit_seeds"] for arm in s["arms"]]
 
@@ -123,6 +135,7 @@ class T17Launch(d8.Launch):
         s = dict(SETTINGS, **(settings or {}))
         if sorted(s["arms"]) != sorted(ARMS) or len(set(s["fit_seeds"])) != len(s["fit_seeds"]) or s["k_blocks"] < 1:
             raise StageError("three arms, distinct fit seeds and K >= 1 are required")
+        perturb_scale(s["uncertainty_score"])
         digest = settings_digest(s)
         approved = None
         if approval is not None:
@@ -273,7 +286,9 @@ class T17Launch(d8.Launch):
             "candidates": [[PY, sel, "candidates", "--t16-out", S("t16_out"), "--pool-check", self.inp("pool_check"),
                             "--block", S("block"), "--out", cands]],
             "disagreement": [[PY, sel, "disagreement", "--candidates", cands, "--wm", self.inp("d6b_model"),
-                              "--norm", self.inp("d2_norm"), "--out", unc]],
+                              "--norm", self.inp("d2_norm"), "--out", unc] +
+                             ([] if perturb_scale(S("uncertainty_score")) is None else
+                              ["--perturb-scale", perturb_scale(S("uncertainty_score"))])],
             "select": [[PY, sel, "select", "--candidates", cands, "--arm", arm, "--k", S("k_blocks"), "--seed", seed,
                         "--disagreement", unc, "--base-data", d6b_data, "--round0", self.inp("round0"),
                         "--r0-withheld", self.inp("r0_withheld"), "--out", self.sel_dir(arm, seed)] for seed, arm in order] +
@@ -332,7 +347,10 @@ class T17Launch(d8.Launch):
             info = json.loads(str(z["info"]))
         if info["wm_sha256"] != self.manifest["inputs"]["d6b_model"]["sha256"]:
             raise StageError("the disagreement was not computed with D6b")
-        return [f, log], "D6b stock disagreement per block"
+        want = perturb_scale(self.S("uncertainty_score"))
+        if info.get("perturb_scale") != want:
+            raise StageError(f"disagreement score {info.get('score')} / {info.get('perturb_scale')} != setting {want}")
+        return [f, log], f"D6b {info.get('score')} disagreement per block"
 
     def stage_select(self):
         cmds, outs, windows = self.commands()["select"], [], set()

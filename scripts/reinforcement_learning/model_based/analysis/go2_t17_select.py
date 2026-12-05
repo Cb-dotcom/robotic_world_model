@@ -12,7 +12,7 @@ Arms (selection only; the fit is identical):
   uniform      K blocks uniformly without replacement, numpy default_rng(seed)
   curriculum   top K by difficulty d = max over the block's rows of max(tilt / 30 deg, tilt rate / 17.47 deg/s),
                recorded states, model-free (T15's current tilt + rotation cue and its calibrated scales)
-  uncertainty  top K by D6b's stock disagreement: teacher forced from the block's first row (zero memory), the std over
+  uncertainty  top K by D6b's disagreement (stock; or the #10 fixed perturbation with --perturb-scale): teacher forced from the block's first row (zero memory), the std over
                the five heads of each predicted normalized state (unbiased, as the library), mean over the 45 dims, mean
                over the predicted rows that have >= 32 rows of history (rows H..B-1 of the block)
 Ties: the lower candidate index first (stable). Selected blocks go to ONE multi-env segment file t17_sel.csv
@@ -196,12 +196,24 @@ def spread_score(means, history):
     return means[:, :, history - 1:].std(axis=0, ddof=1).mean(-1).mean(-1)
 
 
-def disagreement(cand, meta, wm, norm_path, device="cpu", batch=256):
-    """D6b's stock disagreement per candidate (torch; the model and its normalizer as go2_g0_replay.load_model)."""
+def disagreement(cand, meta, wm, norm_path, device="cpu", batch=256, perturb_scale=None, member_seed=1000):
+    """D6b's disagreement per candidate (torch; the model and its normalizer as go2_g0_replay.load_model).
+    perturb_scale None: stock (the spread of D6b's five heads). Else the #10 fixed perturbation: member m = D6b with
+    its state-trunk GRU weights shifted (go2_t10_perturb_check.perturbed, seed member_seed + m) and read through head
+    m; the spread is over the members. Same rows and averaging as stock."""
     import go2_g0_replay as rp
     sd, H, norm, _ = rp.load_model(wm, norm_path, device)
     sd.eval()
     E, n = len(sd.state_heads), len(cand["rec"])
+    members = None
+    if perturb_scale is not None:
+        import go2_t10_perturb_check as pk
+        members = [pk.perturbed(sd, perturb_scale, m, member_seed) for m in range(E)]
+
+    def means(S_, A_):
+        if members is None:
+            return head_means(sd, S_, A_, device)
+        return np.concatenate([head_means(mm, S_, A_, device, only=m) for m, mm in enumerate(members)])
     u = np.empty(n, np.float64)
     order = np.argsort(cand["rec"], kind="stable")        # one recording at a time
     for b0 in range(0, n, batch * 16):
@@ -210,11 +222,13 @@ def disagreement(cand, meta, wm, norm_path, device="cpu", batch=256):
         S = (rows[..., :45] - norm["state_mean"]) / norm["state_std"]
         A = (rows[..., 45:57] - norm["action_mean"]) / norm["action_std"]
         for c0 in range(0, len(idx), batch):
-            u[idx[c0:c0 + batch]] = spread_score(head_means(sd, S[c0:c0 + batch], A[c0:c0 + batch], device), H)
-    return u, dict(wm=str(wm), wm_sha256=sha256(wm), norm_sha256=sha256(norm_path), heads=E, history=H)
+            u[idx[c0:c0 + batch]] = spread_score(means(S[c0:c0 + batch], A[c0:c0 + batch]), H)
+    return u, dict(wm=str(wm), wm_sha256=sha256(wm), norm_sha256=sha256(norm_path), heads=E, history=H,
+                   score="stock" if perturb_scale is None else "perturbed", perturb_scale=perturb_scale,
+                   member_seed=None if perturb_scale is None else member_seed)
 
 
-def head_means(sd, S, A, device):
+def head_means(sd, S, A, device, only=None):
     """Teacher forced, zero memory at row 0: [E, n, T - 1, 45], index t = the prediction of row t + 1 from states
     0..t and actions 1..t + 1 (the fitter's pairing; go2_g0_replay.episode_context, batched)."""
     import torch
@@ -224,8 +238,9 @@ def head_means(sd, S, A, device):
         base, _ = sd.state_base.memory.rnn(x)
         n, T1 = xs.shape[:2]
         flat, xs3 = base.reshape(n * T1, -1), xs.reshape(n * T1, 1, -1)
-        means = torch.stack([h(flat, xs3)[0] for h in sd.state_heads])
-        return means.reshape(len(sd.state_heads), n, T1, -1).cpu().numpy()
+        heads = sd.state_heads if only is None else [sd.state_heads[only]]      # only: one head (a #10 member)
+        means = torch.stack([h(flat, xs3)[0] for h in heads])
+        return means.reshape(len(heads), n, T1, -1).cpu().numpy()
 
 
 def select(cand, arm, k, seed=None, unc=None):
@@ -366,6 +381,7 @@ def main(argv=None):
     d.add_argument("--wm", type=Path, required=True)
     d.add_argument("--norm", type=Path, required=True)
     d.add_argument("--out", type=Path, required=True)
+    d.add_argument("--perturb-scale", type=float, default=None, help="#10 fixed perturbation scale (default: stock)")
     s = sub.add_parser("select")
     s.add_argument("--candidates", type=Path, required=True)
     s.add_argument("--arm", choices=ARMS, required=True)
@@ -396,7 +412,7 @@ def main(argv=None):
         return 0
     cand, meta = _load_cands(a.candidates)
     if a.cmd == "disagreement":
-        u, info = disagreement(cand, meta, a.wm, a.norm)
+        u, info = disagreement(cand, meta, a.wm, a.norm, perturb_scale=a.perturb_scale)
         info["candidates_sha256"] = meta["candidates_sha256"]
         a.out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(a.out, disagreement=u, info=np.array(json.dumps(info)))

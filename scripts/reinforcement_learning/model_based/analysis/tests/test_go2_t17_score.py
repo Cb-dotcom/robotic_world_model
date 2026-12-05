@@ -57,6 +57,9 @@ def test_stop_and_spread_rules():
     to[1, 10] = .7                                                 # head 1 false stop
     r = sc.stop_metrics([fall, early, to], ["fall", "fall", "time_out"])
     assert r["falls"] == 2 and r["missed_stops"] == pytest.approx(0.75) and r["false_stops"] == pytest.approx(0.5)
+    st = sc.by_stage([1, 1, 2], ["fall", "fall", "time_out"], [fall, early, to], [(0, 32), (2, 32), (2, 82)])
+    assert st["1"] == dict(episodes=2, starts=1, falls=2, time_outs=0, missed_stops=0.75, false_stops=st["1"]["false_stops"])
+    assert st["2"]["starts"] == 2 and st["2"]["false_stops"] == pytest.approx(0.5) and np.isnan(st["1"]["false_stops"])
     s = sc.spread_metrics([np.r_[np.nan, np.ones(29)], np.r_[np.nan, np.zeros(10), 2 * np.ones(30)]], ["time_out", "fall"])
     assert s == dict(disagreement_time_out_rows=1.0, disagreement_pre_fall_25=2.0)
 

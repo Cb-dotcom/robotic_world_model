@@ -145,6 +145,11 @@ def test_head_means_match_the_stepwise_library_forward():
     g = np.random.default_rng(1)
     S, A = g.normal(size=(3, 12, 45)).astype(np.float32), g.normal(size=(3, 12, 12)).astype(np.float32)
     got = sel.head_means(sd, S, A, "cpu")
+    import go2_t10_perturb_check as pk
+    for m in range(5):                      # a #10 member at scale 0 read through head m = the stock head m
+        np.testing.assert_allclose(sel.head_means(pk.perturbed(sd, 0.0, m, 1000), S, A, "cpu", only=m)[0], got[m],
+                                   rtol=1e-5, atol=1e-6)
+    assert not np.allclose(sel.head_means(pk.perturbed(sd, 0.04, 0, 1000), S, A, "cpu", only=0)[0], got[0])
     sd.reset()
     for t in range(11):
         means, _ = rp.all_heads(sd, torch.from_numpy(S[:, t:t + 1]), torch.from_numpy(A[:, t + 1:t + 2]))
