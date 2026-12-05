@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""T16 dynamics pilot (#16, 5 Dec 2026): short paired continuation of the T16 model, 8- vs 24-step training horizon.
+
+Why: the late-stop replay (5 Dec) found every late Q1c stop of T16 is drift of the predicted motion (angular velocity
+and orientation first), never the stop branch firing on recorded walking. The fitter trains the state heads on
+autoregressive forecasts of `--forecast` steps after 32 recorded steps; T16 used 8. This pilot asks whether a
+24-step training horizon reduces long-rollout drift, everything else equal.
+
+Paired design (both arms identical except the forecast length of the standard windows):
+  * init: the same T16 checkpoint (after its stop-layer retrain), loaded strictly;
+  * the whole stop-prediction branch (auxiliary_base GRU trunk + auxiliary heads: termination, contact) is FROZEN:
+    no gradient, not in the optimizer, not run during training; the script verifies it is bit-identical at the end;
+  * standard windows: the start rows eligible for a 32 + `--eligible-forecast` window (no termination before its
+    last target row), in both arms; each arm then reads `--forecast` rows after the history from the same starts.
+    The flat rows and start indices are hashed (starts_sha256) so the launcher can require equality across arms;
+  * startup windows: built once with `--startup-forecast` (8) in both arms, so the startup examples are identical;
+  * every random index (startup-or-standard, startup shape, minibatch rows, the per-head bootstrap resample) comes
+    from one CPU generator seeded with `--seed`; the stream is hashed (draws_sha256) and must match across arms;
+  * same normalizer (checked against the checkpoint), optimizer (Adam), lr, gradient clip, iterations x minibatches
+    x batch size. Each head's state loss starts from zero trunk memory (the B3 reset of fit_reset_per_head.py).
+The arms differ in compute per update (24 vs 8 autoregressive steps); s/it is logged and saved for the timing.
+Writes the checkpoint (same format as the fitter, readable by the qualifier) and <output>.pilot.json.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import torch
+import torch.nn as nn
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import fit_world_model_go2_pilot_segments as F  # noqa: E402
+
+AUX_PREFIXES = ("auxiliary_base.", "auxiliary_heads.")
+NORM_KEYS = ("state_mean", "state_std", "action_mean", "action_std")
+
+
+def aux_digest(sd_state):
+    h = hashlib.sha256()
+    for k in sorted(sd_state):
+        if k.startswith(AUX_PREFIXES):
+            h.update(k.encode()); h.update(sd_state[k].detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+def tensor_digest(*ts):
+    h = hashlib.sha256()
+    for t in ts:
+        h.update(t.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+def draw(gen, sizes, startup_p, n_standard, batch, heads):
+    """One minibatch of indices from the dedicated generator: (group or None, row ids, [bootstrap ids per head])."""
+    g = None
+    if sizes is not None and torch.rand(1, generator=gen).item() < startup_p:
+        g = int(torch.multinomial(sizes, 1, generator=gen).item())
+    n = n_standard if g is None else int(sizes[g].item())
+    ids = torch.randint(0, n, (batch,), generator=gen)
+    boot = [torch.randint(0, batch, (batch,), generator=gen) for _ in range(heads)]
+    return g, ids, boot
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data", required=True, help="T16 prepare/data/segments")
+    p.add_argument("--startup-segments", required=True, help="T16 prepare/data/startup.json")
+    p.add_argument("--norm", required=True, help="T16 prepare/data/go2_norm.npz")
+    p.add_argument("--init", required=True, help="T16 model after the stop-layer retrain")
+    p.add_argument("--output", required=True)
+    p.add_argument("--forecast", type=int, required=True)
+    p.add_argument("--eligible-forecast", type=int, default=24)
+    p.add_argument("--startup-forecast", type=int, default=8)
+    p.add_argument("--iterations", type=int, required=True)
+    p.add_argument("--num-mini-batches", type=int, default=20)
+    p.add_argument("--mini-batch-size", type=int, default=2048)
+    p.add_argument("--lr", type=float, required=True)
+    p.add_argument("--max-grad-norm", type=float, default=1.0)
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--log-interval", type=int, default=10)
+    p.add_argument("--device", default="cuda:0")
+    a = p.parse_args()
+    if not 1 <= a.forecast <= a.eligible_forecast:
+        raise SystemExit("--forecast must be in 1 .. --eligible-forecast")
+    out = Path(a.output)
+    if out.exists():
+        raise SystemExit(f"{out} exists")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dev = a.device
+    F.seed_everything(a.seed)                                     # model-side noise (sampled feedback) only
+
+    mac = F.Go2FlatConfig().model_architecture_config
+    H, E, action_dim = mac.history_horizon, mac.ensemble_size, 12
+    ext_dim, contact_dim, term_dim = mac.extension_dim, mac.contact_dim, mac.termination_dim
+    import pandas as pd
+    first = pd.read_csv(Path(a.data) / "manifest.csv").iloc[0]["name"]
+    state_dim = len(pd.read_csv(Path(a.data) / f"{first}.csv", header=None, nrows=1).columns) \
+        - action_dim - ext_dim - contact_dim - term_dim
+
+    sd = F.SystemDynamicsEnsemble(state_dim, action_dim, ext_dim, contact_dim, term_dim, dev, ensemble_size=E,
+                                  history_horizon=H, architecture_config=mac.architecture_config,
+                                  freeze_auxiliary=False).to(dev)
+    ck = torch.load(a.init, map_location=dev, weights_only=False)
+    sd.load_state_dict(ck["system_dynamics_state_dict"], strict=True)
+    s_mean, s_std, a_mean, a_std = F.load_normalizer(a.norm, state_dim, action_dim)
+    diff = max(float((torch.as_tensor(ck[k]).float().view(-1).cpu() - t.view(-1)).abs().max())
+               for k, t in zip(NORM_KEYS, (s_mean, s_std, a_mean, a_std)))
+    if diff > 1e-6:
+        raise SystemExit(f"--norm differs from the checkpoint's normalizer (max |diff| {diff:.2e})")
+    aux_before = aux_digest(sd.state_dict())
+    for n_, prm in sd.named_parameters():
+        if n_.startswith(AUX_PREFIXES):
+            prm.requires_grad_(False)
+    train_params = [prm for prm in sd.parameters() if prm.requires_grad]
+    n_aux = sum(prm.numel() for n_, prm in sd.named_parameters() if n_.startswith(AUX_PREFIXES))
+    print(f"[pilot] init {a.init}; stop branch frozen ({n_aux} parameters); trainable {sum(x.numel() for x in train_params)}")
+    optimizer = torch.optim.Adam(train_params, lr=a.lr, weight_decay=0.0)
+
+    segs, total_rows, total_terms = F.read_segments(a.data, state_dim, action_dim, ext_dim, contact_dim, term_dim)
+    skipped = []
+    elig = F.build_segment_windows(segs, state_dim, action_dim, contact_dim, term_dim, H, a.eligible_forecast, dev,
+                                   s_mean, s_std, a_mean, a_std, normalize=True, lazy=True, skip_short=skipped)
+    windows = F.LazyWindows(elig.flat, elig.starts, H + a.forecast)
+    Nw = int(windows.shape[0])
+    starts_sha = tensor_digest(elig.flat, elig.starts)
+    names = json.loads(Path(a.startup_segments).read_text())["segments"]
+    groups = F.build_startup_groups(segs, names, state_dim, action_dim, H, a.startup_forecast, dev,
+                                    s_mean, s_std, a_mean, a_std, normalize=True)
+    shapes = list(groups)
+    sizes = torch.tensor([groups[k].shape[0] for k in shapes], dtype=torch.float)
+    S = int(sizes.sum().item())
+    startup_p = S / (S + Nw)
+    startup_sha = tensor_digest(*[t for k in shapes for t in (groups[k].flat, groups[k].starts)])
+    print(f"[pilot] standard windows {Nw} (eligible for 32 + {a.eligible_forecast}, read 32 + {a.forecast}); "
+          f"startup {S} in {len(shapes)} shapes (forecast <= {a.startup_forecast}); p_startup {startup_p:.5f}")
+
+    gen = torch.Generator().manual_seed(a.seed)
+    draws = hashlib.sha256()
+    s0, a0, a1 = 0, state_dim, state_dim + action_dim
+    sd.train()
+    t0, n_startup, log = time.time(), 0, []
+    for it in range(a.iterations):
+        tot = 0.0
+        for _ in range(a.num_mini_batches):
+            g, ids, boot = draw(gen, sizes, startup_p, Nw, a.mini_batch_size, E)
+            for t in (torch.tensor([-1 if g is None else g]), ids, *boot):
+                draws.update(t.numpy().tobytes())
+            store, hist = (windows, H) if g is None else (groups[shapes[g]], shapes[g][0])
+            n_startup += g is not None
+            batch = store[ids.to(dev)]
+            s_b, a_b = batch[:, :, s0:a0], batch[:, :, a0:a1]
+            sd.history_horizon = hist
+            optimizer.zero_grad()
+            per_head = []
+            for i in range(E):
+                b = boot[i].to(dev)
+                sd.state_base.reset()                                   # B3: zero trunk memory for every head
+                sl, seq, bound, kl = sd.compute_state_loss(sd.state_heads[i], s_b[b], a_b[b])
+                per_head.append(sl + seq + bound + kl)
+            loss = torch.stack(per_head).mean()
+            loss.backward()
+            sd.history_horizon = H
+            nn.utils.clip_grad_norm_(train_params, a.max_grad_norm)
+            optimizer.step()
+            tot += float(loss.item())
+        if (it + 1) % a.log_interval == 0 or it + 1 == a.iterations:
+            spi = (time.time() - t0) / (it + 1)
+            log.append(dict(it=it + 1, state_loss=tot / a.num_mini_batches, s_per_it=spi))
+            print(f"[pilot] it {it + 1}/{a.iterations} state_loss={tot / a.num_mini_batches:.4f} ({spi:.2f} s/it) "
+                  f"startup_minibatches={n_startup}", flush=True)
+    wall = time.time() - t0
+    sd.history_horizon = H
+    aux_after = aux_digest(sd.state_dict())
+    if aux_after != aux_before:
+        raise SystemExit("stop branch changed during training")
+
+    pilot = dict(protocol="T16 dynamics pilot (#16), 8 vs 24-step training horizon, stop branch frozen",
+                 init=str(a.init), init_sha256=F.sha256_file(a.init), norm_sha256=F.sha256_file(a.norm),
+                 startup_segments_sha256=F.sha256_file(a.startup_segments), forecast=a.forecast,
+                 eligible_forecast=a.eligible_forecast, startup_forecast=a.startup_forecast, history=H,
+                 standard_windows=Nw, skipped_short_segments=len(skipped), startup_windows=S, startup_shapes=len(shapes),
+                 startup_p=startup_p, starts_sha256=starts_sha, startup_sha256=startup_sha,
+                 draws_sha256=draws.hexdigest(), startup_minibatches=n_startup, iterations=a.iterations,
+                 num_mini_batches=a.num_mini_batches, mini_batch_size=a.mini_batch_size, lr=a.lr,
+                 max_grad_norm=a.max_grad_norm, seed=a.seed, aux_sha256=aux_after, frozen_aux_parameters=n_aux,
+                 wall_s=wall, s_per_it=wall / max(a.iterations, 1), log=log, device=str(dev),
+                 script_sha256=F.sha256_file(__file__))
+    torch.save({"system_dynamics_state_dict": sd.state_dict(), "iter": a.iterations,
+                "state_mean": s_mean.cpu(), "state_std": s_std.cpu(), "action_mean": a_mean.cpu(), "action_std": a_std.cpu(),
+                "normalized": True, "segment_aware": True, "total_rows": total_rows, "total_real_terms": total_terms,
+                "num_windows": Nw, "norm_stats_path": str(Path(a.norm).resolve()), "norm_stats_sha256": pilot["norm_sha256"],
+                "provenance": {**ck.get("provenance", {}), "b3_reset_per_head": True, "t16_horizon_pilot": pilot}}, out)
+    Path(str(out) + ".pilot.json").write_text(json.dumps(pilot, indent=1))
+    print(f"[pilot] DONE -> {out} ({wall:.0f} s, {pilot['s_per_it']:.2f} s/it); starts {starts_sha[:12]} draws "
+          f"{pilot['draws_sha256'][:12]} aux {aux_after[:12]} (unchanged)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

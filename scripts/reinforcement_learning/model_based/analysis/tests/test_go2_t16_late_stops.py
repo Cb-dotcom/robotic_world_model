@@ -47,3 +47,15 @@ def test_dominance_and_edges():
     P, Pf = np.full((n, E, K), 0.9), np.full((n, E, K), 0.9)       # every copy stops at step 1, also on recorded states
     s, ev = ls.analyse(P, Pf, np.repeat(rec[:, None], E, 1), rec, norm, [0], window=5)
     assert s["dominant"] == "stop_head" and all(np.isnan(e["pre_tilt_err"]) for e in ev)
+
+
+def test_pilot_read_per_head():
+    import go2_t16_pilot_read as pr
+    norm = dict(state_mean=np.zeros(45), state_std=np.ones(45))
+    true = np.zeros((4, 45)); true[:, 8] = -1.0; true[:, 3] = 0.2
+    pred = np.repeat(true[:, None], 2, 1).copy()
+    pred[:, 1, 3] += 0.3; pred[:, 1, 5] += 0.4                        # head 2: |w| error 0.5, w_xy 0.3
+    ang = np.radians(10); pred[:, 1, 6], pred[:, 1, 8] = np.sin(ang), -np.cos(ang)
+    r = pr.per_head(pred, true, norm)
+    assert r["omega_rmse"][0] == 0 and abs(r["omega_rmse"][1] - 0.5) < 1e-9 and abs(r["omega_xy_rmse"][1] - 0.3) < 1e-9
+    assert r["tilt_rmse"][0] == 0 and abs(r["tilt_rmse"][1] - 10.0) < 1e-6
