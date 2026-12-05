@@ -166,7 +166,10 @@ def check_pool(t16_out, root, forbid=(), start_model=None, start_model_sha=None,
         digest = sha256(p)
         with np.load(p, allow_pickle=False) as z:
             fk = raw_keys({k: z[k] for k in ("state", "action")})
-            robot = json.loads(str(z["metadata"])).get("robot") if "metadata" in z.files else None
+            try:                                        # descriptive only; older traces may lack JSON metadata
+                robot = json.loads(str(z["metadata"])).get("robot")
+            except (KeyError, ValueError, AttributeError):
+                robot = None
         fb[label] = dict(path=str(p), sha256=digest, robot=robot,
                          same_file=digest in file_sha.values(),
                          shared_rows=None if fk is None else len(fk & pool_raw),
