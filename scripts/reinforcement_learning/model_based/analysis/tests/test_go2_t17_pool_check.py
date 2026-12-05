@@ -68,10 +68,10 @@ def build(tmp, monkeypatch, seeds=None, edit=None):
     monkeypatch.setitem(t16.INPUTS, "s2_policy", (None, ck[2]["sha256"][:8]))
     (out / "list_checkpoints").mkdir(parents=True)
     (out / "list_checkpoints" / "stages.json").write_text(json.dumps(dict(stages=list(ck.values()))))
-    sources = {}
+    sources, outputs = {}, {}
     for i, (tag, k, f, seed, steps, kind) in enumerate(t16.recordings(S)):
         meta = dict(task=t16.TASK, seed=seed, num_envs=N, num_steps=steps, checkpoint_sha256=ck[k]["sha256"],
-                    git_commit=HEAD, friction_shift=None if f == 1.0 else {"scale": f})
+                    git_commit=HEAD, friction_shift=None if f == 1.0 else {"scale": f}, step_dt=0.02)
         tr = trace(100 + i, meta)
         if edit:
             edit(tag, tr)
@@ -79,10 +79,17 @@ def build(tmp, monkeypatch, seeds=None, edit=None):
         c = d8p.probe_counts(tr)                            # the probe-counts file format of go2_d8_prepare
         (out / "record" / f"{tag}_counts.json").write_text(json.dumps(dict(
             counts=c, minimum=d8p.probe_minimum(c), probe_sha256=sha256(p))))
-        if kind == "fit":
-            sources[tag] = dict(sha256=sha256(p), checkpoint_sha256=ck[k]["sha256"], counts=dict(withheld=1, withheld_falls=0))
-    (out / "prepare" / "data").mkdir(parents=True)
-    (out / "prepare" / "data" / "manifest.json").write_text(json.dumps(dict(sources=sources, split_check_ok=True)))
+        if kind == "fit":                                    # the E22 split as the T16 prepare writes it
+            eps = d8p.prep.episodes(tr["done"])
+            held = [dict(env=n, first=s_, last=e, kind="fall" if tr["terminated"][e, n] and not tr["time_out"][e, n]
+                         else "time_out" if f_ else "unfinished")
+                    for i_, (n, s_, e, f_) in enumerate(eps) if i_ in d8p.prep.withheld_set(eps, 0.1, 101)]
+            (out / "prepare" / "data" / tag).mkdir(parents=True)
+            (out / "prepare" / "data" / tag / "withheld.json").write_text(json.dumps(held))
+            outputs[f"{tag}_withheld_sha256"] = sha256(out / "prepare" / "data" / tag / "withheld.json")
+            sources[tag] = dict(sha256=sha256(p), checkpoint_sha256=ck[k]["sha256"],
+                                counts=dict(withheld=len(held), withheld_falls=sum(h["kind"] == "fall" for h in held)))
+    (out / "prepare" / "data" / "manifest.json").write_text(json.dumps(dict(sources=sources, split_check_ok=True, outputs=outputs)))
     r0 = save(root / "r0" / "round0.npz", trace(7))
     wh = root / "r0" / "withheld.json"
     wh.write_text(json.dumps([dict(env=0, first=0, last=40), dict(env=1, first=60, last=T - 1)]))
