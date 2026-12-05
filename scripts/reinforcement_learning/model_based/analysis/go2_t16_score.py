@@ -25,17 +25,20 @@ from pre_reset_transitions import sha256  # noqa: E402
 LANES, REFS = ("T16A", "T16B"), ("D7", "S2")
 
 
-def score(new_dir, ref_dir, friction, cmd=10, envs=sc.ENVS, steps=sc.STEPS):
-    where = dict({t: new_dir for t in LANES}, **{t: ref_dir for t in REFS})
+def score(new_dir, ref_dir, friction, cmd=10, envs=sc.ENVS, steps=sc.STEPS, lanes=LANES):
+    lanes = tuple(lanes)
+    if not lanes or set(lanes) & set(REFS):
+        raise ValueError(f"lanes must be new tags, not {REFS}: {lanes}")
+    where = dict({t: new_dir for t in lanes}, **{t: ref_dir for t in REFS})
     p = {t: sc.policy([sc.validate_cell(Path(where[t]) / f"{t}_cmd{cmd}_s{s}", cmd, s, friction, envs, steps)
-                       for s in sc.SEEDS]) for t in LANES + REFS}
+                       for s in sc.SEEDS]) for t in lanes + REFS}
     if len({round(x["exposure_s"], 6) for x in p.values()}) != 1:
         raise sc.CellInvalid("exposure differs between policies")
     s2 = p["S2"]
     bars = dict(speed_min=sc.SPEED_MIN, tracking_bar=s2["track_per_step"] - sc.TRACK_MARGIN,
                 fall_bar=sc.FALL_FACTOR * s2["falls"] + sc.FALL_SLACK)
     gate = {}
-    for t in LANES:
+    for t in lanes:
         g = dict(speed=p[t]["speed_ratio"] >= bars["speed_min"], tracking=p[t]["track_per_step"] >= bars["tracking_bar"],
                  falls=p[t]["falls"] <= bars["fall_bar"])
         gate[t] = dict(g, met=all(g.values()), falls_over_d7=p[t]["falls"] / p["D7"]["falls"] if p["D7"]["falls"] else None)
@@ -43,15 +46,16 @@ def score(new_dir, ref_dir, friction, cmd=10, envs=sc.ENVS, steps=sc.STEPS):
 
 
 def text(p, bars, gate, cmd):
+    lanes = tuple(gate)
     L = [f"T16 (development evidence; one PPO seed per lane): {cmd} s commands, seeds 42 + 43, "
          f"{p['S2']['exposure_s']:.0f} s per policy"]
-    for t in LANES + REFS:
+    for t in lanes + REFS:
         x, st = p[t], p[t]["startup"]
         L.append(f"  {t}: falls {x['falls']} ({x['rate_per_1000s']:.2f} per 1000 s [{x['ci95'][0]:.2f}, {x['ci95'][1]:.2f}]); "
                  f"speed_ratio {x['speed_ratio']:.3f}; track_per_step {x['track_per_step']:.4f}; within 40 rows "
                  f"{st['within_40_rows']['falls']}; first second {st['first_second']['falls']}")
     L.append(f"  D3/D7 gate bars: speed >= {bars['speed_min']}, track >= {bars['tracking_bar']:.4f}, falls <= {bars['fall_bar']:.2f}")
-    for t in LANES:
+    for t in lanes:
         g = gate[t]
         r = f"{g['falls_over_d7']:.3f}" if g["falls_over_d7"] is not None else "n/a"
         L.append(f"GATE {t}: {'MET' if g['met'] else 'NOT MET'} (speed {g['speed']}, tracking {g['tracking']}, "
@@ -68,9 +72,10 @@ def main(argv=None):
     pa.add_argument("--envs", type=int, default=sc.ENVS)
     pa.add_argument("--steps", type=int, default=sc.STEPS)
     pa.add_argument("--out", type=Path, required=True)
+    pa.add_argument("--lanes", nargs="+", default=list(LANES), help="new-policy tags (default T16A T16B)")
     a = pa.parse_args(argv)
     try:
-        p, bars, gate = score(a.new, a.ref, a.friction, a.cmd, a.envs, a.steps)
+        p, bars, gate = score(a.new, a.ref, a.friction, a.cmd, a.envs, a.steps, a.lanes)
     except sc.CellInvalid as e:
         print(f"[t16-score] INVALID CELL: {e}", flush=True)
         return 3

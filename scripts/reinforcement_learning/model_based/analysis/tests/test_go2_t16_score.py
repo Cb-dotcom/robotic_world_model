@@ -14,7 +14,7 @@ from test_go2_d8_score import write_cell  # noqa: E402
 def cells(tmp_path, falls, **kw):
     new, ref, got = tmp_path / "new", tmp_path / "ref", {}
     for i, (t, n) in enumerate(falls.items()):
-        got[t] = sum(write_cell((new if t.startswith("T16") else ref) / f"{t}_cmd10_s{s}", n_falls=n, seed=s,
+        got[t] = sum(write_cell((ref if t in ("D7", "S2") else new) / f"{t}_cmd10_s{s}", n_falls=n, seed=s,
                                 seed_data=10 * i + s, **kw.get(t, {})) for s in (42, 43))
     return new, ref, got
 
@@ -40,3 +40,13 @@ def test_invalid_cell_stops_the_scorer(tmp_path):
     assert ts.main(["--new", str(new), "--ref", str(ref), "--friction", "0.3", "--envs", "4", "--steps", "2000",
                     "--out", str(tmp_path / "s.json")]) == 3
     assert not (tmp_path / "s.json").exists()
+
+
+def test_single_lane(tmp_path):
+    new, ref, got = cells(tmp_path, dict(H24A=1, D7=6, S2=4))
+    p, bars, gate = ts.score(new, ref, 0.3, envs=4, steps=2000, lanes=["H24A"])
+    assert set(gate) == {"H24A"} and gate["H24A"]["met"] and p["H24A"]["falls"] == got["H24A"]
+    out = tmp_path / "h.json"
+    assert ts.main(["--new", str(new), "--ref", str(ref), "--friction", "0.3", "--envs", "4", "--steps", "2000",
+                    "--lanes", "H24A", "--out", str(out)]) == 0
+    assert "GATE H24A: MET" in out.with_suffix(".txt").read_text() and "T16A" not in out.with_suffix(".txt").read_text()
