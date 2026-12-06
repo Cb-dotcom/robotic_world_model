@@ -37,8 +37,13 @@ Stages (CPU / GPU), all world-model inputs from H24 (T16 data, T16 normalizer, f
                     H24A recipe), 300 it, PPO seed 1000
   match        CPU  go2_d8_match on both run_args.json (same clean HEAD; they differ only in the world model)
   eval         GPU  START (H24A), F18, U18 at x0.30 and nominal friction, 10 s commands, 32 x 10,000, C: seeds 48 + 49
-  report       CPU  every cell validated (go2_d8_qualify_score.validate) and pooled per policy and friction; E3 before /
-                    after; wall times; the two verdicts. Descriptive: no bar, no readout
+  report       CPU  refuses unless every cell is valid (validated_cells: exactly the expected cells; D8 validate_cell
+                    settings; friction record; checkpoint = the start or the arm's policy from its own completion record;
+                    files = the eval stage's record; equal exposure across policies); pooled per policy and friction;
+                    E3 before / after; wall times; the two verdicts. Descriptive: no bar, no readout
+Start gate (6 Dec fix): MET only if the start's registered confirmation score files (QUALIFIED_STARTS: the fresh-seed
+confirmation logs/p2/h24_confirm_1205_2241) are read at init with the registered hashes, each shows the start passing,
+they are unchanged at the verdict, and a dated start-gate record was given.
 """
 from __future__ import annotations
 
@@ -93,9 +98,13 @@ INPUTS = {
     "probe_913": ("logs/p2/a4_d1_probe3/probe.npz", "0acfd1b1"),
     "e16_asset": ("logs/p2/v6w2_rest_1118/e16_s2_check.npz", None),
 }
-# starts that passed both frictions (decision 4 Dec 09:56 / 10:51): sha256 prefix -> evidence
-QUALIFIED_STARTS = {"c9602925006d": "H24A (run 5011): x0.30 gate MET 21 vs s2 219 falls (seeds 42 + 43); nominal PASS "
-                                    "3 vs s2 4 falls (seeds 44 + 45)"}
+# starts that passed both frictions (decisions 4 Dec 09:56 / 10:51), with the score files that show it: sha256 prefix ->
+# the fresh-seed confirmation (decision 5 Dec 23:37; go2_d8_qualify_score candidate mode, one file per friction).
+# The start gate is MET only if these files exist with these hashes and each says the start passes (start_gate_evidence).
+QUALIFIED_STARTS = {"c9602925006d": dict(
+    name="H24A (run 5011)", evidence="logs/p2/h24_confirm_1205_2241", frictions=(0.3, 1.0),
+    files={"score_f0.30.json": None, "score_f1.0.json": None}, sha256_prefixes={"b08fd5a47d9e", "6403dddbf430"},
+    text="H24A CONFIRMED on fresh seeds 46 + 47 (decision 2026-12-05 23:37): x0.30 22 vs s2 225 falls; nominal 3 vs s2 5")}
 SETTINGS = dict(
     friction=0.30, envs_record=64, probe_seed=917, probe_steps=2000, batch_seed=105, batch_steps=5000,
     refit_forecast=24, refit_eligible_forecast=24, refit_startup_forecast=8, refit_iterations=300, refit_lr=1e-4,
@@ -122,15 +131,50 @@ ESTIMATE = dict(import_check="~10 s CPU", preflight="~3-5 min CPU", record="~6-1
 TOTAL = "total ~3.5-4.5 h GPU on the shared card + ~1-1.5 h CPU (one overnight slot)"
 
 
-def approval_row(log, date, time_):
+def approval_row(log, date, time_, what=APPROVES):
+    """The one dated decisions-log row holding `what` (the row text this launcher accepts) and Charbel's time."""
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or "") or not re.fullmatch(r"\d{2}:\d{2}", time_ or ""):
         raise StageError("approval date / time must be YYYY-MM-DD and HH:MM")
     rows = [l for l in Path(log).read_text().splitlines()
-            if l.startswith(f"| {date} decision |") and APPROVES in l and f"(Charbel, {time_} Rome" in l]
+            if l.startswith(f"| {date} decision |") and what in l and f"(Charbel, {time_} Rome" in l]
     if len(rows) != 1:
-        raise StageError(f"{log}: expected one row '| {date} decision | ... {APPROVES} ... (Charbel, {time_} Rome ...', "
+        raise StageError(f"{log}: expected one row '| {date} decision | ... {what} ... (Charbel, {time_} Rome ...', "
                          f"found {len(rows)}")
     return rows[0]
+
+
+def start_gate_evidence(start_sha, evidence_dir=None):
+    """Reads the confirmation score files of a qualified start. Returns dict(ok, problems, name, dir, files {file:
+    sha256, friction, seeds, candidate, passes}). ok needs: a qualified start; every file present; the set of file
+    hashes = the registered prefixes; one file per registered friction; in each, the start's checkpoint sha256 belongs
+    to a candidate whose readout passes."""
+    q = next((v for k, v in QUALIFIED_STARTS.items() if start_sha.startswith(k)), None)
+    if q is None:
+        return dict(ok=False, problems=[f"start policy {start_sha[:12]} is not a qualified start"], files={})
+    d = Path(evidence_dir or q["evidence"])
+    problems, files = [], {}
+    for name in q["files"]:
+        p = d / name
+        if not p.is_file():
+            problems.append(f"missing {p}")
+            continue
+        try:
+            r = json.loads(p.read_text())
+            tags = [t for t, x in r["policies"].items() if x.get("checkpoint_sha256") == start_sha]
+            passes = len(tags) == 1 and bool(r["readout"]["candidates"][tags[0]]["passes"])
+            files[name] = dict(sha256=sha256(p), friction=float(r["friction"]), seeds=r["seeds"],
+                               candidate=tags[0] if len(tags) == 1 else None, passes=passes)
+        except (ValueError, KeyError, TypeError) as e:
+            problems.append(f"{p}: unreadable score file ({e!r})")
+            continue
+        if not passes:
+            problems.append(f"{p}: the start ({start_sha[:12]}) is not one passing candidate")
+    got = {v["sha256"][:12] for v in files.values()}
+    if len(files) == len(q["files"]) and got != q["sha256_prefixes"]:
+        problems.append(f"score file hashes {sorted(got)} != registered {sorted(q['sha256_prefixes'])}")
+    if len(files) == len(q["files"]) and sorted(v["friction"] for v in files.values()) != sorted(q["frictions"]):
+        problems.append(f"frictions {sorted(v['friction'] for v in files.values())} != {sorted(q['frictions'])}")
+    return dict(ok=not problems, problems=problems, name=q["name"], text=q["text"], dir=str(d), files=files)
 
 
 def check_settings(s, root="."):
@@ -182,31 +226,44 @@ def reproduction_problems(t16_data, new_data):
 
 
 class T18Launch(t16.T16Launch):
-    # ------------------------------------------------------------ init
+    STAGES = STAGES
+    TAG = "t18"
+    PROTOCOL = "T18 matched online Go2 dry run (#18; not scored)"
+
+    # module tables read at call time (tests replace them); a subclass returns its own
     @staticmethod
-    def init(out, approval, paths, settings=None, rule_record=None, start_gate_record=None, root=".", rsl_root=None):
-        """approval: None (CPU stages only) or dict(log=path, date=YYYY-MM-DD, time=HH:MM)."""
+    def tables():
+        return dict(inputs=INPUTS, code=CODE, settings=SETTINGS, check=check_settings, approves=APPROVES)
+
+    # ------------------------------------------------------------ init
+    @classmethod
+    def init(cls, out, approval, paths, settings=None, rule_record=None, start_gate_record=None, root=".", rsl_root=None,
+             start_gate_evidence_dir=None):
+        """approval: None (CPU stages only) or dict(log=path, date=YYYY-MM-DD, time=HH:MM). The start-gate evidence
+        (the qualified start's confirmation score files) is read and recorded here; verdicts() re-checks it."""
+        T = cls.tables()
         out, root = Path(out), Path(root)
         rsl_root = Path(rsl_root) if rsl_root else (root / ".." / "rsl_rl_rwm")
         if out.exists():
-            raise StageError(f"{out} exists: a T18 launch always starts in a fresh folder")
+            raise StageError(f"{out} exists: a {cls.TAG.upper()} launch always starts in a fresh folder")
         head, tracked, untracked = d8.tree_state(root)
         if tracked or untracked:
             raise StageError(f"the tree is not clean (tracked {tracked[:3]}, untracked code {untracked[:3]})")
         rsl = d8.rsl_state(rsl_root)
-        s = dict(SETTINGS, **(settings or {}))
-        check_settings(s, root)
+        s = dict(T["settings"], **(settings or {}))
+        T["check"](s, root)
         if start_gate_record is not None and not DATED.match(start_gate_record):
             raise StageError("--start-gate-record must start 'YYYY-MM-DD HH:MM'")
         approved = None
         if approval is not None:
-            row = approval_row(approval["log"], approval["date"], approval["time"])
+            row = approval_row(approval["log"], approval["date"], approval["time"], T["approves"])
             approved = dict(log=str(approval["log"]), log_sha256=sha256(approval["log"]), row=row, date=approval["date"],
-                            time=approval["time"], scope="launch")
+                            time=approval["time"], scope="launch", approves=T["approves"])
             if not (rule_record and DATED.match(rule_record)):
-                raise StageError("a GPU launch needs the frozen T18 settings: a dated --rule-record 'YYYY-MM-DD HH:MM ...'")
+                raise StageError(f"a GPU launch needs the frozen {cls.TAG.upper()} settings: a dated --rule-record "
+                                 "'YYYY-MM-DD HH:MM ...'")
         inputs = {}
-        for name, (default, prefix) in INPUTS.items():
+        for name, (default, prefix) in T["inputs"].items():
             p = Path(paths.get(name) or default)
             if not p.is_file():
                 raise StageError(f"input {name}: {p} not found")
@@ -214,28 +271,40 @@ class T18Launch(t16.T16Launch):
             if prefix and not digest.startswith(prefix):
                 raise StageError(f"input {name}: sha256 {digest[:12]} does not start with {prefix}")
             inputs[name] = dict(path=str(p), sha256=digest)
+        evidence = start_gate_evidence(inputs["start_policy"]["sha256"], start_gate_evidence_dir)
+        cls.check_before_folder(s, approved, evidence, start_gate_record)
         code = {}
-        for rel in CODE:
+        for rel in T["code"]:
             if not (root / rel).is_file():
                 raise StageError(f"code file missing: {rel}")
             code[rel] = sha256(root / rel)
         out.mkdir(parents=True)
         (out / "status").mkdir()
         (out / "inputs.sha256").write_text("".join(f"{v}  {k}\n" for k, v in code.items()))
-        man = dict(protocol="T18 matched online Go2 dry run (#18; not scored)", created_utc=now(), head=head,
+        man = dict(protocol=cls.PROTOCOL, created_utc=now(), head=head,
                    approval=approved, gpu_allowed=approved is not None, rule_record=rule_record,
-                   start_gate_record=start_gate_record, rsl_rl_rwm=dict(path=str(rsl_root.resolve()), head=rsl),
+                   start_gate_record=start_gate_record, start_gate_evidence=evidence, rsl_rl_rwm=dict(path=str(rsl_root.resolve()), head=rsl),
                    inputs=inputs, pythonpath=os.environ.get("D8_PYTHONPATH", f"{t16.OMNI}:{rsl_root.resolve()}"),
                    code_sha256=code, settings=s)
+        man.update(cls.extra_manifest(out, s))
         (out / "launch_manifest.json").write_text(json.dumps(man, indent=1))
         return man
+
+    @staticmethod
+    def check_before_folder(settings, approval, evidence, start_gate_record):
+        """Hook: a subclass refuses a launch here, before anything is written (T18: nothing)."""
+
+    @staticmethod
+    def extra_manifest(out, settings):
+        """Hook: extra manifest entries written at init (T18: none)."""
+        return {}
 
     # ------------------------------------------------------------ guards, status, running (T16's, with T18's stages)
     def check_approval(self):
         a = self.manifest["approval"]
         if a is None:
             raise StageError("no approval record")
-        if approval_row(a["log"], a["date"], a["time"]) != a["row"]:
+        if approval_row(a["log"], a["date"], a["time"], a.get("approves", APPROVES)) != a["row"]:
             raise StageError("the approval row changed since launch")
 
     def _write_status(self, stage, rec):
@@ -243,18 +312,18 @@ class T18Launch(t16.T16Launch):
         with (self.out / "queue.log").open("a") as f:
             wall = f" ({rec['wall_s']:.0f} s)" if rec.get("wall_s") is not None else ""
             note = f": {rec['note']}" if rec.get("note") else ""
-            f.write(f"{now()} [t18 {stage}] {rec['state']}{note}{wall}\n")
+            f.write(f"{now()} [{self.TAG} {stage}] {rec['state']}{note}{wall}\n")
 
     def gpu_wait(self, need_mb, what):
         while self.gpu_free_mb() < need_mb:
             with (self.out / "queue.log").open("a") as f:
-                f.write(f"{now()} [t18] waiting for {need_mb // 1024} GiB GPU before {what}\n")
+                f.write(f"{now()} [{self.TAG}] waiting for {need_mb // 1024} GiB GPU before {what}\n")
             self.sleep(300)
 
     def run(self, until=None, retry=None, stages=None):
         # T16Launch.run with T18's stage list (T16's reads its module's STAGES and its smoke scope)
-        table = stages or {name: getattr(self, f"stage_{name}") for name, _ in STAGES}
-        for name, kind in STAGES:
+        table = stages or {name: getattr(self, f"stage_{name}") for name, _ in self.STAGES}
+        for name, kind in self.STAGES:
             if name not in table:
                 continue
             rec = self.status(name)
@@ -302,7 +371,7 @@ class T18Launch(t16.T16Launch):
 
     def table(self):
         rows = []
-        for name, kind in STAGES:
+        for name, kind in self.STAGES:
             r = self.status(name) or {}
             rows.append(f"{name:12s} {kind:3s} {r.get('state', '-'):12s} "
                         f"{(str(round(r['wall_s'])) + ' s') if r.get('wall_s') is not None else '':>9s}  {r.get('note') or ''}")
@@ -327,6 +396,13 @@ class T18Launch(t16.T16Launch):
             json.loads((self.out / "prepare" / "data" / "manifest.json").read_text())
         return m["startup_reset_share"]
 
+    def arms(self):
+        """The PPO arms in training order (the eval stage's {TAG_policy} placeholders)."""
+        return ARMS
+
+    def lane_q(self, arm):
+        return self._q()
+
     def models(self):
         return dict(F18=self.inp("h24_model"), U18=str(self.out / "retrain" / "run" / "t18u_wm.pt"))
 
@@ -334,10 +410,12 @@ class T18Launch(t16.T16Launch):
         return self.out / "eval" / f"f{round(friction * 100):03d}" / f"{tag}_cmd10_s{seed}"
 
     # ------------------------------------------------------------ commands
-    def e3(self, wm, out):
-        """The E3 (test first) suite: identical commands for H24 before the update and for the updated model after."""
-        PY, norm, rec = self.py(), self.inp("t16_norm"), self.out / "record"
-        held = self.out / "prepare" / "data" / "o1" / "withheld.json"
+    def e3(self, wm, out, rec=None, data=None):
+        """The E3 (test first) suite: identical commands for H24 before the update and for the updated model after.
+        rec / data: the round's record and prepare/data folders (T18: one round)."""
+        PY, norm = self.py(), self.inp("t16_norm")
+        rec, data = Path(rec or self.out / "record"), Path(data or self.out / "prepare" / "data")
+        held = data / "o1" / "withheld.json"
         q = [PY, f"{AN_REL}/go2_d2_qualify.py", "--wm", wm, "--norm", norm, "--round0", self.inp("round0"),
              "--r0-withheld", self.inp("r0_withheld")]
         stage_probes = [x for i, p in enumerate(self.t16_manifest()["probes"]) for x in ("--descriptive", f"t16p{i}={p['path']}")]
@@ -537,8 +615,9 @@ class T18Launch(t16.T16Launch):
         return outs + [p], f"updated model: probe 913 {got}; gate {'+'.join(gate) or 'none'} passed"
 
     def stage_train(self):
-        q, outs, notes = self._q(), [], []
-        for cmd, arm in zip(self.commands()["train"], ARMS):
+        outs, notes = [], []
+        for cmd, arm in zip(self.commands()["train"], self.arms()):
+            q = self.lane_q(arm)
             cmd = [x.replace("{q}", repr(q)) for x in cmd]
             run, n = str(self.S("runs")[arm]), self.S("ppo_iterations")
             t0 = time.time()
@@ -587,10 +666,10 @@ class T18Launch(t16.T16Launch):
         return [self.out / "match" / "expect.json", self.out / "match" / "match.log"], "arms match (same clean HEAD)"
 
     def stage_eval(self):
-        pol = {a: json.loads((self.out / "train" / f"{a}.json").read_text())["policy"] for a in ARMS}
+        pol = {f"{{{a}_policy}}": json.loads((self.out / "train" / f"{a}.json").read_text())["policy"] for a in self.arms()}
         outs, walls = [], {}
         for cmd in self.commands()["eval"]:
-            cmd = [x.replace("{F18_policy}", pol["F18"]).replace("{U18_policy}", pol["U18"]) for x in cmd]
+            cmd = [pol.get(x, x) for x in cmd]
             cell = Path(cmd[cmd.index("--out_csv") + 1]).parent
             cell.mkdir(parents=True, exist_ok=False)
             t0 = time.time()
@@ -607,6 +686,12 @@ class T18Launch(t16.T16Launch):
         p.write_text(json.dumps(dict(wall_s=walls), indent=1))
         return outs + [p], f"{len(walls)} cells, {sum(walls.values()) / max(len(walls), 1):.0f} s per cell"
 
+    def pipeline_checks(self):
+        o = self.out
+        return dict(split_and_leak=_file_ok(o / "prepare" / "data" / "manifest.json", lambda x: json.loads(x)["split_check_ok"]),
+                    t16_reproduced=_file_ok(o / "prepare" / "reproduction.json", lambda x: json.loads(x)["ok"]),
+                    run_args_match=_file_ok(o / "match" / "match.log", lambda x: "MATCH: True" in x))
+
     def stage_report(self):
         rep = report(self)
         p = self.out / "report" / "report.json"
@@ -616,63 +701,139 @@ class T18Launch(t16.T16Launch):
 
 
 # ---------------------------------------------------------------- verdicts and report
-def verdicts(L):
-    """Pipeline PASS = every stage before the report done (each one checks its outputs), split check, T16 reproduction
-    and arm match recorded as passed, every done stage with a wall time. Start gate MET = the start policy's sha256 is a
-    qualified start and a dated start-gate record was given at init."""
-    pre = [(n, L.status(n) or {}) for n, _ in STAGES if n != "report"]
-    first = next(((n, r) for n, r in pre if r.get("state") != "done"), None)
-    o = L.out
+def _file_ok(path, test):
+    try:
+        return bool(test(Path(path).read_text()))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
-    def ok(path, test):
-        try:
-            return bool(test(path.read_text()))
-        except (OSError, ValueError, KeyError):
-            return False
-    checks = dict(
-        stages_done=first is None,
-        split_and_leak=ok(o / "prepare" / "data" / "manifest.json", lambda t: json.loads(t)["split_check_ok"]),
-        t16_reproduced=ok(o / "prepare" / "reproduction.json", lambda t: json.loads(t)["ok"]),
-        run_args_match=ok(o / "match" / "match.log", lambda t: "MATCH: True" in t),
-        wall_times=all(r.get("wall_s") is not None for _, r in pre if r.get("state") == "done"))
+
+def evidence_unchanged(ev):
+    """The start-gate evidence recorded at init passed and its files still have the recorded hashes."""
+    if not ev or not ev.get("ok"):
+        return False
+    return all((Path(ev["dir"]) / n).is_file() and sha256(Path(ev["dir"]) / n) == f["sha256"] for n, f in ev["files"].items())
+
+
+def verdicts(L):
+    """Pipeline PASS = every stage before the report done (each one checks its outputs), the launcher's recorded checks
+    passed (L.pipeline_checks: split / leak, T16 reproduction, arm match), every done stage with a wall time.
+    Start gate MET = a qualified start whose confirmation score files were read at init (start_gate_evidence: hashes,
+    frictions, the start passing in each) and still have those hashes, and a dated start-gate record."""
+    names = [n for n, _ in L.STAGES]
+    pre = [(n, L.status(n) or {}) for n in names[:names.index("report")]]
+    first = next(((n, r) for n, r in pre if r.get("state") != "done"), None)
+    checks = dict(stages_done=first is None, **L.pipeline_checks(),
+                  wall_times=all(r.get("wall_s") is not None for _, r in pre if r.get("state") == "done"))
     passed = all(checks.values())
     why = "" if passed else (f" at {first[0]} ({first[1].get('state', 'not run')}: {first[1].get('note') or ''})" if first
                              else f" ({', '.join(k for k, v in checks.items() if not v)})")
     sha = L.manifest["inputs"]["start_policy"]["sha256"]
-    qual = next((v for k, v in QUALIFIED_STARTS.items() if sha.startswith(k)), None)
-    rec = L.manifest.get("start_gate_record")
-    met = bool(qual and rec)
-    gate_why = (f"{qual}; record '{rec}'" if met else
-                f"start policy {sha[:12]} is not a qualified start" if not qual else "no dated start-gate record at init")
+    ev, rec = L.manifest.get("start_gate_evidence"), L.manifest.get("start_gate_record")
+    unchanged = evidence_unchanged(ev)
+    met = bool(unchanged and rec)
+    if met:
+        files = ", ".join(f"{n} {f['sha256'][:12]}" for n, f in ev["files"].items())
+        detail = f"{ev['name']}: {ev['text']} ({ev['dir']}: {files}); record '{rec}'"
+    elif not ev or not ev.get("ok"):
+        detail = "start-gate evidence not passed at init: " + "; ".join((ev or {}).get("problems") or ["none recorded"])
+    elif not unchanged:
+        detail = f"start-gate evidence files changed since init ({ev['dir']})"
+    else:
+        detail = "no dated start-gate record at init"
     return dict(pipeline="PASS" if passed else "FAIL" + why, start_gate=("MET" if met else "NOT MET"),
-                start_gate_detail=f"{sha[:12]}: {gate_why}", checks=checks,
-                wall_s={n: r.get("wall_s") for n, r in pre})
+                start_gate_detail=f"{sha[:12]}: {detail}", checks=checks, wall_s={n: r.get("wall_s") for n, r in pre})
 
 
-def report(L):
+def trained_policy(L, tag):
+    """sha256 of an arm's final policy, re-derived from its own training log (the unique completion record for its run
+    ID and the last logged iteration), re-hashed, and required equal to the train stage's record."""
+    log = L.out / "train" / f"{tag}.log"
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    run = str(L.S("runs")[tag])
+    done = re.findall(r"^Training completed\. Policy saved to (logs/offline/go2_flat/[^/]+)\.$", text, re.M)
+    if len(done) != 1 or not done[0].endswith(f"_{run}"):
+        raise StageError(f"{tag}: no unique completion record for run {run} in {log}")
+    its = re.findall(r"Learning iteration (\d+)/\d+", text)
+    pol = L.root / done[0] / f"policy_{its[-1] if its else 'none'}.pt"
+    if not pol.is_file():
+        raise StageError(f"{tag}: the completion record's final policy {pol} is missing")
+    sha = sha256(pol)
+    rec = json.loads((L.out / "train" / f"{tag}.json").read_text())
+    if rec.get("policy_sha256") != sha or Path(rec.get("policy", "")).resolve() != pol.resolve():
+        raise StageError(f"{tag}: train record ({str(rec.get('policy_sha256'))[:12]}) differs from the completion record "
+                         f"({sha[:12]}, {pol})")
+    return sha
+
+
+def validated_cells(L, want):
+    """want {tag: policy sha256}. Refuses (StageError) unless: exactly the expected cells exist (each tag at each
+    evaluation friction and seed; no other cell folder); every cell passes go2_d8_qualify_score.validate (the D8
+    validate_cell settings: task, envs, steps, seed, std, command schedule, no pushes, complete episodes, exposure,
+    falls; the friction record: a verified shift with the read-back at x<1, null and no read-back at nominal); its
+    checkpoint sha256 = want[tag]; its summary and episodes files = the hashes the eval stage recorded; exposure equal
+    across policies at each friction and seed. Returns ({"TAG@f": pooled}, [one record per cell])."""
     an = str(MB / "analysis")
     if an not in sys.path:
         sys.path.insert(0, an)
     import go2_d8_qualify_score as qs
     import go2_d8_score as sc
     S = L.S
+    fr, seeds = S("eval_frictions"), S("eval_seeds")
+    expected = {L.cell(t, f, s).resolve() for t in want for f in fr for s in seeds}
+    on_disk = {p.resolve() for p in (L.out / "eval").glob("*/*") if p.is_dir()}
+    if expected - on_disk or on_disk - expected:
+        raise StageError(f"evaluation cells: missing {sorted(map(str, expected - on_disk))[:3]}, "
+                         f"unexpected {sorted(map(str, on_disk - expected))[:3]}")
+    recorded = (L.status("eval") or {}).get("outputs") or {}
+    pooled, cells = {}, []
+    for f in fr:
+        expo = {}
+        for t, sha in want.items():
+            rows = []
+            for s in seeds:
+                folder = L.cell(t, f, s)
+                try:
+                    c = qs.validate(folder, 10, s, f, S("eval_envs"), S("eval_steps"))
+                except sc.CellInvalid as e:
+                    raise StageError(f"invalid cell: {e}") from e
+                if c["checkpoint_sha256"] != sha:
+                    raise StageError(f"{folder}: evaluated {c['checkpoint_sha256'][:12]}, not {t}'s policy {sha[:12]}")
+                for name, key in (("episodes_summary.json", "episodes_summary_sha256"), ("episodes.csv", "episodes_csv_sha256")):
+                    rel = os.path.relpath((folder / name).resolve(), L.out.resolve())
+                    if recorded.get(rel) != c[key]:
+                        raise StageError(f"{folder / name} is not the file the eval stage recorded")
+                expo.setdefault(s, set()).add(round(c["exposure_s"], 6))
+                rows.append(c)
+                cells.append(dict(tag=t, friction=f, seed=s, folder=str(folder), checkpoint_sha256=c["checkpoint_sha256"],
+                                  episodes_summary_sha256=c["episodes_summary_sha256"],
+                                  episodes_csv_sha256=c["episodes_csv_sha256"], eval_log_sha256=c["eval_log_sha256"],
+                                  friction_record=c["friction_record"], falls=c["falls"], exposure_s=c["exposure_s"]))
+            x = sc.policy(rows)
+            pooled[f"{t}@{f:g}"] = dict(falls=x["falls"], rate_per_1000s=x["rate_per_1000s"], ci95=x["ci95"],
+                                         speed_ratio=x["speed_ratio"], track_per_step=x["track_per_step"],
+                                         exposure_s=x["exposure_s"], resets=x["resets"],
+                                         falls_within_40_rows=x["startup"]["within_40_rows"]["falls"],
+                                         protocol=f"x{f:g} friction, 10 s commands, {S('eval_envs')} envs x "
+                                                  f"{S('eval_steps')} steps, seeds {'+'.join(map(str, seeds))}, std 0.5")
+        bad = {s: sorted(v) for s, v in expo.items() if len(v) != 1}
+        if bad:
+            raise StageError(f"exposure differs between policies at x{f:g}: {bad}")
+    return pooled, cells
+
+
+def report(L):
+    t0 = time.time()
+    start = L.inp("start_policy")
+    if sha256(start) != L.manifest["inputs"]["start_policy"]["sha256"]:
+        raise StageError("the start policy changed since init")
+    want = dict(START=L.manifest["inputs"]["start_policy"]["sha256"], **{a: trained_policy(L, a) for a in ARMS})
+    pooled, cells = validated_cells(L, want)
     trains = {a: json.loads((L.out / "train" / f"{a}.json").read_text()) for a in ARMS}
-    want = dict(START=L.manifest["inputs"]["start_policy"]["sha256"], **{a: t["policy_sha256"] for a, t in trains.items()})
-    pooled = {}
-    for f in S("eval_frictions"):
-        for tag in EVAL_TAGS:
-            cells = [qs.validate(L.cell(tag, f, s), 10, s, f, S("eval_envs"), S("eval_steps")) for s in S("eval_seeds")]
-            bad = [c["checkpoint"] for c in cells if c["checkpoint_sha256"] != want[tag]]
-            if bad:
-                raise StageError(f"{tag} cells at x{f:g} evaluated another policy: {bad[:2]}")
-            x = sc.policy(cells)
-            pooled[f"{tag}@{f:g}"] = dict(falls=x["falls"], rate_per_1000s=x["rate_per_1000s"], ci95=x["ci95"],
-                                          speed_ratio=x["speed_ratio"], track_per_step=x["track_per_step"],
-                                          exposure_s=x["exposure_s"],
-                                          falls_within_40_rows=x["startup"]["within_40_rows"]["falls"])
     e3 = json.loads((L.out / "e3_after" / "compare.json").read_text())
     return dict(label="T18 dry run: NOT SCORED (pipeline check; development evidence)", policies=pooled,
-                e3_before_after=e3["before_after"], train={a: dict(policy_sha256=t["policy_sha256"], wall_s=t["wall_s"],
+                validated_cells=cells, validation_s=time.time() - t0,
+                e3_before_after=e3["before_after"], train={a: dict(policy_sha256=want[a], wall_s=t["wall_s"],
                                                                    realized_startup_share=t["realized_startup_share"])
                                                            for a, t in trains.items()},
                 eval_cell_wall_s=json.loads((L.out / "eval" / "cells.json").read_text())["wall_s"], verdicts=verdicts(L))
@@ -683,7 +844,7 @@ def report_text(rep):
     L = [rep["label"], f"PIPELINE: {v['pipeline']}", f"START GATE: {v['start_gate']} ({v['start_gate_detail']})",
          "wall time per stage: " + ", ".join(f"{n} {w:.0f} s" if w is not None else f"{n} -" for n, w in v["wall_s"].items())]
     for k, x in rep["policies"].items():
-        L.append(f"  {k}: falls {x['falls']} ({x['rate_per_1000s']:.2f} per 1000 s); speed_ratio {x['speed_ratio']:.3f}; "
+        L.append(f"  {k}: falls {x['falls']} in {x['exposure_s']:.0f} s ({x['rate_per_1000s']:.2f} per 1000 s); speed_ratio {x['speed_ratio']:.3f}; "
                  f"track_per_step {x['track_per_step']:.4f}; within 40 rows {x['falls_within_40_rows']}")
     L.append("  E3 before -> after (pass): " + ", ".join(f"{k} {a}->{b}" for k, (a, b) in rep["e3_before_after"].items()))
     return "\n".join(L)
@@ -699,6 +860,8 @@ def main(argv=None):
     i.add_argument("--approval-time", default=None)
     i.add_argument("--rule-record", default=None, help="'YYYY-MM-DD HH:MM ...': the dated record that froze the settings")
     i.add_argument("--start-gate-record", default=None, help="'YYYY-MM-DD HH:MM ...': the record that the start passed both frictions")
+    i.add_argument("--start-gate-evidence", default=None, help="folder of the start's confirmation score files "
+                   "(default: the registered folder of the qualified start)")
     i.add_argument("--rsl-root", default=None)
     for name in INPUTS:
         i.add_argument(f"--{name.replace('_', '-')}", default=None)
@@ -725,7 +888,8 @@ def main(argv=None):
             settings = {k: getattr(a, k) for k in SETTINGS if hasattr(a, k)}
             settings["runs"] = dict(F18=a.run_f, U18=a.run_u)
             appr = None if a.approval_log == "none" else dict(log=a.approval_log, date=a.approval_date, time=a.approval_time)
-            man = T18Launch.init(a.out, appr, paths, settings, a.rule_record, a.start_gate_record, rsl_root=a.rsl_root)
+            man = T18Launch.init(a.out, appr, paths, settings, a.rule_record, a.start_gate_record, rsl_root=a.rsl_root,
+                                 start_gate_evidence_dir=a.start_gate_evidence)
             print(f"[t18] launch folder {a.out}; HEAD {man['head']}; GPU stages "
                   f"{'allowed' if man['gpu_allowed'] else 'NOT allowed (no T18 approval row)'}; PYTHONPATH {man['pythonpath']}")
             return 0

@@ -238,74 +238,185 @@ def test_t16_reproduction_check(tmp_path):
     assert L.reproduction_problems(t16, bad) == ["T16's startup segments are not the first entries of the pooled startup.json"]
 
 
-def finished(launch, start_sha):
-    """Every stage done with the files the verdicts read, and 12 valid evaluation cells."""
+def evidence(tmp_path, start_sha, monkeypatch, passes=(True, True), cite=None):
+    """Fake confirmation score files (go2_d8_qualify_score candidate mode) and a registered start citing their hashes
+    (cite overrides the registered hash prefixes)."""
+    d = tmp_path / "confirm"
+    d.mkdir(exist_ok=True)
+    for (name, f), ok in zip((("score_f0.30.json", 0.3), ("score_f1.0.json", 1.0)), passes):
+        (d / name).write_text(json.dumps(dict(
+            friction=f, seeds=[46, 47], policies=dict(H24A=dict(checkpoint_sha256=start_sha), S2=dict(checkpoint_sha256="b" * 64)),
+            readout=dict(candidates=dict(H24A=dict(passes=ok))))))
+    names = ("score_f0.30.json", "score_f1.0.json")
+    monkeypatch.setattr(L, "QUALIFIED_STARTS", {start_sha[:12]: dict(
+        name="START", evidence=str(d), frictions=(0.3, 1.0), files=dict.fromkeys(names),
+        sha256_prefixes=cite or {L.sha256(d / n)[:12] for n in names}, text="fake confirmation")})
+    return d
+
+
+def record_eval(launch):
+    """The eval stage's status record: the hashes of every cell's summary and episodes file, as run() writes them."""
+    outs = {}
+    for f in sorted((launch.out / "eval").glob("*/*/episodes*")):
+        outs[str(f.resolve().relative_to(launch.out.resolve()))] = L.sha256(f)
+    launch._write_status("eval", dict(stage="eval", state="done", wall_s=1.0, outputs=outs, note=""))
+
+
+def finished(launch, start_sha, tags=L.EVAL_TAGS, swap=None):
+    """Every stage done with the files the verdicts and the report read: training logs with completion records and the
+    final policies, valid cells for every tag / friction / seed (swap = (tag, friction, seed) of a cell that evaluated
+    another arm's policy), the eval stage's recorded hashes."""
     from test_go2_d8_score import write_cell
-    o = launch.out
+    o, root = launch.out, launch.root
     pooled_copy(launch.t16_data(), o / "prepare" / "data", start_sha)
     (o / "prepare" / "reproduction.json").write_text(json.dumps(dict(ok=True)))
     (o / "match").mkdir(parents=True)
     (o / "match" / "match.log").write_text("MATCH: True\n")
     (o / "e3_after").mkdir()
     (o / "e3_after" / "compare.json").write_text(json.dumps(dict(before_after={"probe_913.Q1": [True, True]})))
-    (o / "train").mkdir()
-    ck = dict(START=launch.inp("start_policy"))
-    for a in L.ARMS:
-        ck[a] = o / "train" / f"{a}.pt"
-        ck[a].write_bytes(f"policy {a}".encode())
-        (o / "train" / f"{a}.json").write_text(json.dumps(dict(policy_sha256=L.sha256(ck[a]), wall_s=2000.0,
-                                                               realized_startup_share=0.39)))
+    (o / "train").mkdir(exist_ok=True)
+    ck = dict(START=Path(launch.inp("start_policy")))
+    for a in [t for t in tags if t != "START"]:
+        run = launch.S("runs")[a]
+        rel = f"logs/offline/go2_flat/2026-12-10_00-00-00_{run}"
+        (root / rel).mkdir(parents=True)
+        ck[a] = root / rel / "policy_299.pt"
+        ck[a].write_bytes(f"policy {a} {run}".encode())
+        (o / "train" / f"{a}.log").write_text(f"Learning iteration 298/300\nLearning iteration 299/300\n"
+                                              f"Training completed. Policy saved to {rel}.\n")
+        (o / "train" / f"{a}.json").write_text(json.dumps(dict(policy=str(ck[a]), policy_sha256=L.sha256(ck[a]),
+                                                               wall_s=2000.0, realized_startup_share=0.39)))
     for f in launch.S("eval_frictions"):
-        for tag in L.EVAL_TAGS:
+        for tag in tags:
             for s in launch.S("eval_seeds"):
                 cell = launch.cell(tag, f, s)
                 write_cell(cell, envs=ENVS, steps=STEPS, n_falls=3, seed=s, friction=f, seed_data=s + len(tag))
                 summ = json.loads((cell / "episodes_summary.json").read_text())
-                summ["checkpoint"] = str(ck["U18" if (tag, f, s) == finished.swap else tag])
+                other = [t for t in tags if t not in ("START", tag)][0]
+                summ["checkpoint"] = str(ck[other if (tag, f, s) == swap else tag])
                 if f == 1.0:
                     summ["friction_shift"] = None
                 (cell / "episodes_summary.json").write_text(json.dumps(summ))
                 (cell / "eval.log").write_text("[eval_ep] wrote\n" if f == 1.0 else "[friction] verified in the simulator\n")
     (o / "eval" / "cells.json").write_text(json.dumps(dict(wall_s={"f030/F18_cmd10_s48": 600.0})))
-    for n, _ in L.STAGES:
-        if n != "report":
+    for n, _ in launch.STAGES:
+        if n not in ("report", "verdict", "eval"):
             launch._write_status(n, dict(stage=n, state="done", wall_s=1.0, outputs={}, note=""))
+    record_eval(launch)
 
 
-finished.swap = None                                       # (tag, friction, seed) of a cell that evaluated U18 instead
+RUNS = iter(range(5100, 5300, 2))
+
+
+def done_launch(root, paths, out, **kw):
+    """A fresh, finished T18 launch with its own run IDs (a finished launch occupies its run folders)."""
+    r = next(RUNS)
+    init(root, paths, out=out, settings=dict(eval_envs=ENVS, eval_steps=STEPS, runs=dict(F18=r, U18=r + 1)), **kw)
+    launch = L.T18Launch(root / out, root=root)
+    (root / out / "report").mkdir()                              # run() creates it before the stage
+    return launch
 
 
 def test_verdicts_and_report(tmp_path, monkeypatch):
     root, paths = repo(tmp_path)
     start_sha = L.sha256(paths["start_policy"])
-    monkeypatch.setattr(L, "QUALIFIED_STARTS", {start_sha[:12]: "fake start passed both frictions"})
-    init(root, paths, settings=dict(eval_envs=ENVS, eval_steps=STEPS))
-    launch = L.T18Launch(root / "t18", root=root)
+    ev = evidence(tmp_path, start_sha, monkeypatch)
+    launch = done_launch(root, paths, "t18")
+    assert launch.manifest["start_gate_evidence"]["ok"]
     assert L.verdicts(launch)["pipeline"].startswith("FAIL at import_check (not run")
     finished(launch, start_sha)
     v = L.verdicts(launch)
     assert v["pipeline"] == "PASS" and v["start_gate"] == "MET" and all(v["checks"].values())
-    (root / "t18" / "report").mkdir()                          # run() creates it before the stage
+    assert "fake confirmation" in v["start_gate_detail"] and "score_f0.30.json" in v["start_gate_detail"]
     outs, note = launch.stage_report()
     rep = json.loads((root / "t18" / "report" / "report.json").read_text())
-    assert note == "pipeline PASS; start gate MET" and len(rep["policies"]) == 6
-    assert rep["policies"]["U18@0.3"]["falls"] == 6 and "START@1" in rep["policies"]
+    assert note == "pipeline PASS; start gate MET" and len(rep["policies"]) == 6 and len(rep["validated_cells"]) == 12
+    assert rep["policies"]["U18@0.3"]["falls"] == 6 and rep["policies"]["U18@0.3"]["exposure_s"] == 2 * ENVS * STEPS * 0.02
+    assert {c["friction_record"] for c in rep["validated_cells"]} == {None, "verified"}
     assert "PIPELINE: PASS" in (root / "t18" / "report" / "report.txt").read_text()
     # a broken leak record fails the pipeline even if every stage says done
     (root / "t18" / "prepare" / "reproduction.json").write_text(json.dumps(dict(ok=False)))
     assert L.verdicts(launch)["pipeline"] == "FAIL (t16_reproduced)"
-    # no start-gate record, or a start that is not qualified: NOT MET (the pipeline can still pass)
-    init(root, paths, out="t18n", gate_record=None)
-    assert "no dated start-gate record" in L.verdicts(L.T18Launch(root / "t18n", root=root))["start_gate_detail"]
-    monkeypatch.setattr(L, "QUALIFIED_STARTS", {"c9602925006d": "H24A"})
-    assert L.verdicts(launch)["start_gate"] == "NOT MET"
-    # a cell that evaluated the wrong policy stops the report
-    init(root, paths, out="t18w", settings=dict(eval_envs=ENVS, eval_steps=STEPS))
-    wrong = L.T18Launch(root / "t18w", root=root)
-    monkeypatch.setattr(finished, "swap", ("F18", 1.0, 49))
-    finished(wrong, start_sha)
-    with pytest.raises(L.StageError, match="F18 cells at x1 evaluated another policy"):
-        wrong.stage_report()
+    # an evidence file changed after init: NOT MET
+    (ev / "score_f1.0.json").write_text((ev / "score_f1.0.json").read_text() + " ")
+    assert "changed since init" in L.verdicts(launch)["start_gate_detail"]
+
+
+@pytest.mark.parametrize("case,match", [
+    ("no_record", "no dated start-gate record"),
+    ("wrong_hashes", "score file hashes"),
+    ("not_passing", "is not one passing candidate"),
+    ("not_qualified", "is not a qualified start"),
+    ("missing_file", "missing"),
+])
+def test_start_gate_needs_the_confirmation_files(tmp_path, monkeypatch, case, match):
+    root, paths = repo(tmp_path)
+    start_sha = L.sha256(paths["start_policy"])
+    ev = evidence(tmp_path, start_sha, monkeypatch, passes=(True, case != "not_passing"),
+                  cite={"000000000000", "111111111111"} if case == "wrong_hashes" else None)
+    if case == "not_qualified":
+        monkeypatch.setattr(L, "QUALIFIED_STARTS", {"c9602925006d": L.QUALIFIED_STARTS[start_sha[:12]]})
+    if case == "missing_file":
+        (ev / "score_f1.0.json").unlink()
+    launch = done_launch(root, paths, "t18", gate_record=None if case == "no_record" else GATE_RECORD)
+    v = L.verdicts(launch)
+    assert v["start_gate"] == "NOT MET" and match in v["start_gate_detail"]
+
+
+@pytest.mark.parametrize("case,match", [
+    ("wrong_policy", "not F18's policy"),
+    ("train_record", "differs from the completion record"),
+    ("no_completion", "no unique completion record"),
+    ("missing_cell", "missing"),
+    ("extra_cell", "unexpected"),
+    ("nominal_shift_record", "expected null"),
+    ("no_read_back", "no friction read-back"),
+    ("settings", "num_envs"),
+    ("changed_after_eval", "is not the file the eval stage recorded"),
+    ("exposure", "exposure differs between policies"),
+    ("start_changed", "start policy changed"),
+])
+def test_report_refuses_invalid_cells(tmp_path, monkeypatch, case, match):
+    root, paths = repo(tmp_path)
+    start_sha = L.sha256(paths["start_policy"])
+    evidence(tmp_path, start_sha, monkeypatch)
+    launch = done_launch(root, paths, "t18")
+    finished(launch, start_sha, swap=("F18", 1.0, 49) if case == "wrong_policy" else None)
+    o = launch.out
+    cell = launch.cell("U18", 0.3, 48)
+    nominal = launch.cell("START", 1.0, 49)
+    summ = lambda c: json.loads((c / "episodes_summary.json").read_text())
+    put = lambda c, s: (c / "episodes_summary.json").write_text(json.dumps(s))
+    if case == "train_record":
+        r = json.loads((o / "train" / "U18.json").read_text())
+        (o / "train" / "U18.json").write_text(json.dumps(dict(r, policy_sha256="0" * 64)))
+    elif case == "no_completion":
+        (o / "train" / "F18.log").write_text("Learning iteration 299/300\n")
+    elif case == "missing_cell":
+        import shutil
+        shutil.rmtree(cell)
+    elif case == "extra_cell":
+        (o / "eval" / "f030" / "U18_cmd10_s50").mkdir()
+    elif case == "nominal_shift_record":
+        put(nominal, dict(summ(nominal), friction_shift=dict(factor=1.0, verified=True)))
+    elif case == "no_read_back":
+        (cell / "eval.log").write_text("[eval_ep] wrote\n")
+    elif case == "settings":
+        put(cell, dict(summ(cell), num_envs=ENVS + 1))
+    elif case == "changed_after_eval":
+        put(cell, dict(summ(cell), note="edited after the eval stage"))
+    elif case == "exposure":
+        for s in launch.S("eval_seeds"):                   # START at x0.30 ran with another step length
+            c = launch.cell("START", 0.3, s)
+            x = summ(c)
+            x["summary"].pop("exposure_s")
+            put(c, dict(x, step_dt=0.025))
+        record_eval(launch)
+    elif case == "start_changed":
+        Path(paths["start_policy"]).write_bytes(b"another start")
+    with pytest.raises(L.StageError, match=match):
+        launch.stage_report()
+    assert not (o / "report" / "report.json").exists()
 
 
 def test_refit_checkpoint_feeds_the_stop_retrain(tmp_path):
