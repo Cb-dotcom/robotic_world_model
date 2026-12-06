@@ -1,7 +1,10 @@
 """T19 launcher: seed, run and design guards (PPO seed 1000, seeds 42-49, 917, 105, 914 refused; at least 3 pairs; both
 frictions), a scored launch only with the start gate MET, bar.json written and guarded, rounds and pairs (per_pair vs
 shared), matched pair commands, fresh probe and calibration per round with a leak check covering every held-out
-recording, the collection log (kinds never pooled, cumulative interaction), and the report + verdict on validated cells."""
+recording, the collection log (kinds never pooled, cumulative interaction), and the report + verdict on validated cells;
+a calibration with no complete fall or no survivor is the named gated stop CALIBRATION_DEGENERATE (at record and before
+the stop retraining); final completion needs the validated report, the scorer's outputs on it and the unchanged
+start-gate evidence, otherwise run exits non-zero."""
 import json
 from pathlib import Path
 import subprocess
@@ -199,3 +202,97 @@ def test_report_and_verdict_on_validated_cells(tmp_path, monkeypatch):
     trace(p, falls=9, sha=start_sha)
     with pytest.raises(L.StageError, match="recording changed"):
         launch.stage_report()
+
+
+def test_calibration_without_falls_or_survivors_is_a_named_gate(tmp_path, monkeypatch):
+    # trace(): env 0 falls at row 10 (one complete fall of 11 rows), env 1 times out at row 40 (one survivor)
+    assert {k: v for k, v in L.calibration_counts(trace(tmp_path / "c.npz")).items() if k in ("falls", "surviving")} == \
+        dict(falls=1, surviving=1)
+    for name, kw in (("no_falls", dict(falls=0)), ("no_survivors", dict(outs=0))):
+        c = L.calibration_counts(trace(tmp_path / f"{name}.npz", **kw))
+        with pytest.raises(L.StageGate, match="CALIBRATION_DEGENERATE: round 2"):
+            L.calibration_gate(c, 2)
+    L.calibration_gate(L.calibration_counts(trace(tmp_path / "ok.npz")), 1)
+    # in the launcher: the record stage stops with the named result once the recordings exist ...
+    root, paths = repo(tmp_path, monkeypatch)
+    start_sha = t18.sha256(paths["start_policy"])
+    init(root, paths)
+    launch = L.T19Launch(root / "t19", root=root)
+
+    def recorder(stage, tag, cmd, **kw):
+        out = Path(cmd[cmd.index("--out") + 1])
+        trace(out, sha=start_sha, outs=0 if tag == "r2_calibration" else 2, seed=int(cmd[cmd.index("--seed") + 1]))
+        log = launch.out / stage / f"{tag}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("[friction] verified in the simulator\n")
+        return 0, log
+    monkeypatch.setattr(launch, "call", recorder)
+    with pytest.raises(L.StageGate, match="CALIBRATION_DEGENERATE: round 2 .* 0 complete surviving"):
+        launch.stage_record()
+    counts = json.loads((launch.out / "record" / "calibration_counts.json").read_text())
+    assert counts["r1"]["surviving"] == 1 and counts["r2"]["surviving"] == 0
+    # ... and the stop retraining refuses before option 1 runs (no crash, no silent pass)
+    monkeypatch.setattr(launch, "call", lambda *a, **k: pytest.fail("option 1 ran on a degenerate calibration"))
+    (launch.rec(1) / "calibration.npz").chmod(0o644)                # the record stage leaves recordings read-only
+    trace(launch.rec(1) / "calibration.npz", falls=0, sha=start_sha)
+    with pytest.raises(L.StageGate, match="CALIBRATION_DEGENERATE: round 1 .* 0 complete falls"):
+        launch.stage_retrain()
+
+
+def scored_launch(tmp_path, monkeypatch):
+    """A launch with every stage done through the real report and verdict stages (the scorer run in-process)."""
+    root, paths = repo(tmp_path, monkeypatch)
+    start_sha = t18.sha256(paths["start_policy"])
+    init(root, paths, settings=dict(eval_envs=h.ENVS, eval_steps=h.STEPS))
+    launch = L.T19Launch(root / "t19", root=root)
+    h.finished(launch, start_sha, tags=("START",) + launch.arms())
+    entries = []
+    for r in launch.rounds():
+        d = launch.data(r)
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps(dict(split_check_ok=True)))
+        (d.parent / "reproduction.json").write_text(json.dumps(dict(ok=True)))
+        launch.rec(r).mkdir(parents=True)
+        entries += [L.collection_entry(trace(launch.rec(r) / f"{k}.npz", sha=start_sha), k, r) for k in L.KINDS]
+    (launch.out / "record" / "collection_log.json").write_text(json.dumps(L.collection_log(entries)))
+    (launch.out / "prepare" / "leak_coverage.json").write_text(json.dumps(dict(ok=True)))
+    for _, seed, *_ in launch.lanes():
+        (launch.out / "match" / f"pair_{seed}.log").write_text("MATCH: True\n")
+
+    def scorer(stage, tag, cmd, **kw):
+        log = launch.out / stage / f"{tag}.log"
+        log.write_text("scored\n")
+        return score.main(cmd[2:]), log
+    monkeypatch.setattr(launch, "call", scorer)
+    return root, launch
+
+
+def test_final_completion_needs_report_scorer_and_unchanged_evidence(tmp_path, monkeypatch):
+    root, launch = scored_launch(tmp_path, monkeypatch)
+    assert launch.run(stages={"report": launch.stage_report, "verdict": launch.stage_verdict}) == "complete"
+    assert L.completion_problems(launch) == [] and json.loads((launch.out / "completion.json").read_text())["complete"]
+    v = json.loads((launch.out / "verdict" / "verdict.json").read_text())
+    assert v["report_sha256"] == t18.sha256(launch.out / "report" / "report.json")
+    # the start-gate evidence changes after init: not complete
+    ev = Path(launch.manifest["start_gate_evidence"]["dir"]) / "score_f1.0.json"
+    keep = ev.read_bytes()
+    ev.write_bytes(keep + b" ")
+    assert any("start-gate evidence changed" in p for p in L.completion_problems(launch))
+    ev.write_bytes(keep)
+    # the scorer's text output missing, or the verdict scored on another report: not complete
+    txt = launch.out / "verdict" / "verdict.txt"
+    txt.unlink()
+    assert any("verdict.txt" in p for p in L.completion_problems(launch))
+    rp = launch.out / "report" / "report.json"
+    rp.write_text(rp.read_text().replace("T19 replicated", "T19 edited"))
+    assert any("not computed on this report" in p for p in L.completion_problems(launch))
+    assert not json.loads((launch.out / "completion.json").read_text())["complete"]
+
+
+def test_run_exit_codes(tmp_path, monkeypatch):
+    root, launch = scored_launch(tmp_path, monkeypatch)
+    out = str(launch.out)
+    monkeypatch.chdir(root)
+    for res, code in (("gate_failed:retrain", 3), ("stopped", 4), ("error:train", 1), ("complete", 1)):
+        monkeypatch.setattr(L.T19Launch, "run", lambda self, until=None, retry=None, res=res: res)
+        assert L.main(["run", out]) == code, res          # "complete" without report and verdict is not complete

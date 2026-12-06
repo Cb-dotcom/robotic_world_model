@@ -16,6 +16,13 @@ Stages: import_check, preflight, record (+ collection log), prepare (per round; 
 reproduced), e3_before, refit, retrain, e3_after (Q1 + Q3 gate per round), train (per pair F then U), match (per pair),
 eval (START + every arm x frictions x seeds), report (every cell validated: go2_t18_launch.validated_cells), verdict
 (go2_t19_score.py on the report and the frozen bar).
+Named gated stops (StageGate; exit 3): CALIBRATION_DEGENERATE (a calibration recording with no complete fall or no
+complete surviving episode: option 1's selection is undefined; checked at record and again before the stop retraining),
+NO_STOP_WEIGHT (no stop-layer weight meets false stops <= 0.10), the PPO gate after the update.
+Final completion (exit 0) needs every stage done, the validated report (PIPELINE PASS, START GATE MET, every cell), the
+scorer's outputs on that report and the frozen bar, and the start-gate evidence unchanged (hashes = the registered
+confirmation files): completion_problems, written to completion.json. Otherwise run exits non-zero (1 error or not
+complete, 3 gated stop, 4 stopped by --until).
 """
 from __future__ import annotations
 
@@ -148,6 +155,32 @@ def collection_log(entries):
             k[f] += e[f]
     return dict(entries=entries, per_kind=kinds, total_env_steps=cum_steps, total_exposure_s=cum_s,
                 note="rates are per 1000 s of exposure under each entry's protocol; kinds are never pooled")
+
+
+def calibration_counts(npz):
+    """Complete episodes of a calibration recording as option 1 scores them (go2_stop_retrain.score via
+    go2_d2_qualify.probe_episodes: finished episodes of >= 2 rows; a fall = terminated and not a time-out, every other
+    finished episode survives)."""
+    import numpy as np
+    import go2_round0_prepare as prep
+    with np.load(npz, allow_pickle=False) as z:
+        term, tout, done = (z[k].astype(bool) for k in ("terminated", "time_out", "done"))
+    falls = surviving = 0
+    for n, a, e, finished in prep.episodes(done):
+        if finished and e - a + 1 >= 2:
+            if term[e, n] and not tout[e, n]:
+                falls += 1
+            else:
+                surviving += 1
+    return dict(file=str(npz), sha256=sha256(npz), falls=falls, surviving=surviving)
+
+
+def calibration_gate(counts, r):
+    """CALIBRATION_DEGENERATE: detection needs falls and false stops need survivors; either missing is a named result."""
+    if counts["falls"] == 0 or counts["surviving"] == 0:
+        raise StageGate(f"CALIBRATION_DEGENERATE: round {r} calibration {counts['file']} has {counts['falls']} complete falls "
+                        f"and {counts['surviving']} complete surviving episodes; option 1's stop-weight selection is "
+                        "undefined: T19 stops (no retuning, no other calibration)")
 
 
 def leak_coverage_problems(split_check, held_out_paths):
@@ -356,6 +389,12 @@ class T19Launch(t18.T18Launch):
         log = collection_log(entries)
         p.write_text(json.dumps(log, indent=1))
         note = "; ".join(f"{k}: {v['falls']} falls in {v['exposure_s']:.0f} s" for k, v in log["per_kind"].items())
+        if self.S("calibration") == "fresh":
+            counts = {f"r{r}": calibration_counts(self.calibration(r)) for r in self.rounds()}
+            (self.out / "record" / "calibration_counts.json").write_text(json.dumps(counts, indent=1))
+            for r in self.rounds():
+                calibration_gate(counts[f"r{r}"], r)
+            outs.append(self.out / "record" / "calibration_counts.json")
         return outs + [p], note
 
     def stage_prepare(self):
@@ -438,13 +477,14 @@ class T19Launch(t18.T18Launch):
     def stage_retrain(self):
         outs, notes = [], []
         for cmd, r in zip(self.commands()["retrain"], self.rounds()):
+            calibration_gate(calibration_counts(self.calibration(r)), r)   # before option 1 divides by zero
             self.call("retrain", f"r{r}", cmd, gpu=True, need_mb=4096)
             rec = self.out / "retrain" / f"r{r}" / "run" / "option1.json"
             if not rec.is_file():
                 raise StageError(f"round {r}: stop retraining wrote no result")
             w = json.loads(rec.read_text()).get("chosen_w")
             if w is None:
-                raise StageGate(f"round {r}: no stop-layer weight meets false stops <= 0.10 on calibration "
+                raise StageGate(f"NO_STOP_WEIGHT: round {r}: no stop-layer weight meets false stops <= 0.10 on calibration "
                                 f"{self.calibration(r)}: T19 stops (no retuning)")
             outs += [rec, self.round_model(r)]
             notes.append(f"r{r} w = {w:g}")
@@ -525,7 +565,55 @@ class T19Launch(t18.T18Launch):
         v = json.loads(p.read_text())
         if v["bar"] != json.loads((self.out / "bar.json").read_text()):
             raise StageError("the verdict did not use the frozen bar")
+        if v.get("report_sha256") != sha256(self.out / "report" / "report.json"):
+            raise StageError("the verdict was not computed on this report")
         return [p, p.with_suffix(".txt"), log], f"OUTCOME: {v['outcome']}"
+
+
+def completion_problems(L):
+    """Final completion: every stage done with unchanged outputs; the validated report (PIPELINE PASS, START GATE MET,
+    every expected cell); the scorer's outputs computed on that report with the frozen bar; the start-gate evidence
+    unchanged and its hashes the registered confirmation files. Writes completion.json; [] = complete."""
+    problems = []
+    for n, _ in L.STAGES:
+        r = L.status(n) or {}
+        if r.get("state") != "done":
+            problems.append(f"stage {n} is {r.get('state', 'not run')}")
+        elif not L.outputs_ok(r):
+            problems.append(f"stage {n}: outputs changed since it finished")
+    rp, vp = L.out / "report" / "report.json", L.out / "verdict" / "verdict.json"
+    try:
+        rep = json.loads(rp.read_text())
+        s = L.manifest["settings"]
+        n_cells = (1 + 2 * len(s["ppo_seeds"])) * len(s["eval_frictions"]) * len(s["eval_seeds"])
+        if rep["verdicts"]["pipeline"] != "PASS" or rep["verdicts"]["start_gate"] != "MET":
+            problems.append(f"report: pipeline {rep['verdicts']['pipeline']}, start gate {rep['verdicts']['start_gate']}")
+        if len(rep["validated_cells"]) != n_cells:
+            problems.append(f"report validated {len(rep['validated_cells'])} cells, not {n_cells}")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        problems.append(f"no readable validated report ({e!r})")
+    try:
+        v = json.loads(vp.read_text())
+        if not vp.with_suffix(".txt").is_file():
+            problems.append("the scorer wrote no verdict.txt")
+        if v.get("report_sha256") != sha256(rp):
+            problems.append("the verdict was not computed on this report")
+        if v["bar"] != json.loads((L.out / "bar.json").read_text()) or sha256(L.out / "bar.json") != L.manifest["bar_sha256"]:
+            problems.append("the verdict did not use the frozen bar")
+        if v["outcome"] not in ("POSITIVE", "NEGATIVE", "INCONCLUSIVE"):
+            problems.append(f"unknown outcome {v['outcome']}")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        problems.append(f"no readable scorer output ({e!r})")
+    ev = L.manifest.get("start_gate_evidence") or {}
+    if not t18.evidence_unchanged(ev):
+        problems.append(f"start-gate evidence changed or not passed at init ({ev.get('dir')})")
+    else:
+        q = next((x for k, x in t18.QUALIFIED_STARTS.items() if L.manifest["inputs"]["start_policy"]["sha256"].startswith(k)), None)
+        got = {sha256(Path(ev["dir"]) / n)[:12] for n in ev["files"]}
+        if q is None or got != q["sha256_prefixes"]:
+            problems.append(f"start-gate evidence hashes {sorted(got)} are not the registered confirmation files")
+    (L.out / "completion.json").write_text(json.dumps(dict(complete=not problems, problems=problems), indent=1))
+    return problems
 
 
 def report_text(rep):
@@ -606,8 +694,16 @@ def main(argv=None):
             return 0
         res = L.run(until=a.until, retry=a.retry)
         print(L.table())
+        if res == "complete":
+            problems = completion_problems(L)
+            print(f"[t19] {'COMPLETE' if not problems else 'NOT COMPLETE: ' + '; '.join(problems)}")
+            return 0 if not problems else 1
+        if res.startswith("gate_failed:"):
+            stage = res.split(":", 1)[1]
+            print(f"[t19] STOPPED AT A GATE ({stage}): {(L.status(stage) or {}).get('note')}")
+            return 3
         print(f"[t19] {res}")
-        return 0 if res in ("complete", "stopped") else 1
+        return 4 if res == "stopped" else 1
     except (StageError, score.BarInvalid) as e:
         print(f"[t19] ERROR: {e}")
         return 2
