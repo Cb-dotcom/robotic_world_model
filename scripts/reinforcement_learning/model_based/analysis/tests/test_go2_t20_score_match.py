@@ -1,6 +1,7 @@
 """T20 (#20): arm matching (run_args) and the on / off / donor scorer under the proposed rule."""
 import copy
 import json
+import hashlib
 from pathlib import Path
 import sys
 
@@ -104,13 +105,43 @@ def falls(on, off, don=8, s2=3):
     return f
 
 
-def test_penalty_helps_and_donor_specific(tmp_path):
+RS = "r" * 64
+
+
+def check(tmp_path, verdict="PASS", mode="post-run", rule_sha=RS, name="chk.json"):
+    """A post-run donor check output (go2_t20_donor_check.py) with the fields the scorer reads."""
+    p = tmp_path / name
+    p.write_text(json.dumps(dict(verdict=verdict, rule_sha256=rule_sha, inputs=dict(mode=mode, own="/t/on", donor="/t/don"))))
+    return p
+
+
+def test_penalty_helps_and_donor_reading(tmp_path):
     dirs, exp = build(tmp_path, falls([2, 2, 2], [6, 7, 6]))
     res = ts.score(dirs, RULE, exp)
     assert res["0.3"]["arms"]["ON"]["falls"] == 12 and res["0.3"]["arms"]["OFF"]["falls"] == 38
-    r = ts.readout(res, RULE)
-    assert r["verdict"] == "PENALTY HELPS" and r["donor"]["verdict"] == "UNCERTAINTY-SPECIFIC"
+    r = ts.readout(res, RULE, ts.load_check(check(tmp_path), RS))
+    assert r["verdict"] == "PENALTY HELPS" and r["donor"]["interpretable"]
+    assert r["donor"]["reading"].startswith("DON vs ON at x0.3: falls 16 vs 4 (OFF 12), one PPO seed (2001)")
     assert "within_40_rows" in res["0.3"]["arms"]["ON"]["startup"]
+
+
+def test_donor_not_interpretable_without_a_passing_post_run_check(tmp_path):
+    dirs, exp = build(tmp_path, falls([2, 2, 2], [6, 7, 6]))
+    res = ts.score(dirs, RULE, exp)
+    cases = [(None, "check missing"), (tmp_path / "absent.json", "missing or unreadable"),
+             (check(tmp_path, "FAIL", name="f.json"), "check FAIL"),
+             (check(tmp_path, "INSUFFICIENT", name="i.json"), "check INSUFFICIENT"),
+             (check(tmp_path, mode="simulation", name="s.json"), "not the post-run"),
+             (check(tmp_path, rule_sha="z" * 64, name="z.json"), "!= scorer rule")]
+    (tmp_path / "bad.json").write_text("{not json")
+    cases.append((tmp_path / "bad.json", "unreadable"))
+    for path, text in cases:
+        r = ts.readout(res, RULE, ts.load_check(path, RS))
+        assert r["verdict"] == "PENALTY HELPS", path                     # the primary reading does not depend on it
+        assert not r["donor"]["interpretable"] and r["donor"]["reading"].startswith("NOT INTERPRETABLE") and \
+            text in r["donor"]["reading"], (path, r["donor"])
+        assert r["donor"]["falls"] == dict(ON=4, DON=16, OFF=12)
+    assert not ts.readout(res, RULE)["donor"]["interpretable"]           # no check given at all
 
 
 def test_two_of_three_pairs_is_no_clear_difference(tmp_path):
@@ -128,9 +159,7 @@ def test_movement_lost_and_nominal_not_retained(tmp_path):
 def test_penalty_hurts_size_effect_and_no_donor(tmp_path):
     dirs, exp = build(tmp_path / "a", falls([7, 6, 6], [1, 2, 2], don=1))
     r = ts.readout(ts.score(dirs, RULE, exp), RULE)
-    assert r["verdict"] == "PENALTY HURTS" and r["donor"]["verdict"] == "NO CLEAR DIFFERENCE"
-    dirs, exp = build(tmp_path / "b", falls([6, 6, 6], [6, 6, 6], don=2))
-    assert ts.readout(ts.score(dirs, RULE, exp), RULE)["donor"]["verdict"] == "SIZE EFFECT"
+    assert r["verdict"] == "PENALTY HURTS" and "falls 2 vs 14 (OFF 2)" in r["donor"]["outcome"]
     dirs, exp = build(tmp_path / "c", falls([2, 2, 2], [6, 6, 6]), tags=[t for t in TAGS if t != "DON2001"])
     assert ts.readout(ts.score(dirs, RULE, exp), RULE)["donor"] is None
 
@@ -140,10 +169,19 @@ def test_cli_hashes_and_invalid_cells(tmp_path):
     rule = tmp_path / "rule.json"
     rule.write_text(json.dumps(dict(score=RULE)))
     base = ["--cells", "0.30", str(dirs["0.3"]), "--cells", "1", str(dirs["1.0"]), "--rule", str(rule)]
+    rs = hashlib.sha256(rule.read_bytes()).hexdigest()
     out = tmp_path / "s.json"
-    assert ts.main(base + [f"--expect={t}={h}" for t, h in exp.items()] + ["--out", str(out)]) == 0
+    good = ["--donor-check", str(check(tmp_path, rule_sha=rs))]
+    assert ts.main(base + [f"--expect={t}={h}" for t, h in exp.items()] + good + ["--out", str(out)]) == 0
     j = json.loads(out.read_text())
     assert j["readout"]["verdict"] == "PENALTY HELPS" and j["rule_sha256"] == sha256(rule)
+    assert j["readout"]["donor"]["interpretable"] and j["readout"]["donor"]["check"]["verdict"] == "PASS"
+    for k, extra in enumerate([[], ["--donor-check", str(check(tmp_path, "FAIL", rule_sha=rs, name="f.json"))]]):
+        o = tmp_path / f"n{k}.json"                                       # missing / failed check: exit and verdict unchanged
+        assert ts.main(base + [f"--expect={t}={h}" for t, h in exp.items()] + extra + ["--out", str(o)]) == 0
+        j = json.loads(o.read_text())
+        assert j["readout"]["verdict"] == "PENALTY HELPS" and not j["readout"]["donor"]["interpretable"]
+        assert "NOT INTERPRETABLE" in o.with_suffix(".txt").read_text()
     bad = dict(exp, OFF2002="0" * 64)
     assert ts.main(base + [f"--expect={t}={h}" for t, h in bad.items()] + ["--out", str(tmp_path / "b.json")]) == 3
     with pytest.raises(FileExistsError):

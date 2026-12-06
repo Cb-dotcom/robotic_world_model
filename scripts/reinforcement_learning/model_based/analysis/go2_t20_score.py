@@ -16,8 +16,11 @@ speed_min and track_per_step >= S2E's - margin (pooling would hide one seed that
     OFF better = the mirror;
   the better arm must also keep movement at nominal friction with falls <= factor x the other arm's + slack
   ("retained"); verdicts PENALTY HELPS / PENALTY HURTS, "... AT x0.30 ONLY" when not retained, else NO CLEAR DIFFERENCE.
-  donor (first PPO seed, one seed, development reading): UNCERTAINTY-SPECIFIC if ON <= f x DON and DON keeps movement;
-  SIZE EFFECT if DON <= f x OFF and not ON <= f x DON; else NO CLEAR DIFFERENCE.
+  donor (first PPO seed, one seed, development reading): a descriptive outcome only, "DON vs ON at x0.3: falls a vs b
+  (OFF c), one PPO seed (2001)". It is interpretable only when --donor-check is the post-run realized-dose check
+  (go2_t20_donor_check.py --own ON --donor DON) under this rule file with verdict PASS; otherwise the reading is
+  "NOT INTERPRETABLE: <reason>" (check missing, unreadable, wrong mode or rule, or not PASS). The donor reading never
+  changes the primary verdict or the exit code.
 """
 from __future__ import annotations
 
@@ -71,7 +74,29 @@ def score(cells_dirs, rule, expect):
     return out
 
 
-def readout(res, rule):
+def load_check(path, rule_sha):
+    """The post-run donor check's JSON -> dict(verdict, problem, ...); problem is None only for a usable PASS."""
+    if path is None:
+        return dict(path=None, verdict=None, problem="realized-dose check missing")
+    try:
+        raw = Path(path).read_bytes()
+        j = json.loads(raw)
+        c = dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest(), verdict=j["verdict"],
+                 mode=j["inputs"]["mode"], rule_sha256=j["rule_sha256"], inputs=j["inputs"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return dict(path=str(path), verdict=None, problem=f"realized-dose check missing or unreadable ({type(e).__name__})")
+    if c["mode"] != "post-run":
+        c["problem"] = f"donor check mode {c['mode']!r}, not the post-run realized-dose check"
+    elif c["rule_sha256"] != rule_sha:
+        c["problem"] = f"donor check rule {c['rule_sha256'][:12]} != scorer rule {rule_sha[:12]}"
+    elif c["verdict"] != "PASS":
+        c["problem"] = f"realized-dose check {c['verdict']}"
+    else:
+        c["problem"] = None
+    return c
+
+
+def readout(res, rule, check=None):
     f, mv = rule["effect_factor"], rule["movement"]
     prim = rule["primary_condition"]
     other = [c for c in res if c != prim]
@@ -108,13 +133,12 @@ def readout(res, rule):
         s0 = rule["ppo_seeds"][0]
         t = res[prim]["tags"]
         on, off, dn = t[f"ON{s0}"]["falls"], t[f"OFF{s0}"]["falls"], t[f"DON{s0}"]["falls"]
-        if on <= f * dn and movement[prim]["DON"]:
-            donor = "UNCERTAINTY-SPECIFIC"
-        elif dn <= f * off:
-            donor = "SIZE EFFECT"
-        else:
-            donor = "NO CLEAR DIFFERENCE"
-        donor = dict(verdict=donor, ppo_seed=s0, falls=dict(ON=on, DON=dn, OFF=off), note="one PPO seed")
+        outcome = (f"DON vs ON at x{prim}: falls {dn} vs {on} (OFF {off}), one PPO seed ({s0}); "
+                   f"DON keeps movement: {'yes' if movement[prim]['DON'] else 'no'}")
+        check = check or load_check(None, "")
+        donor = dict(interpretable=check["problem"] is None, outcome=outcome, ppo_seed=s0, falls=dict(ON=on, DON=dn, OFF=off),
+                     reading=outcome if check["problem"] is None else f"NOT INTERPRETABLE: {check['problem']}",
+                     check={k: v for k, v in check.items() if k != "inputs"})
     return dict(verdict=verdict, movement=movement, donor=donor)
 
 
@@ -129,7 +153,9 @@ def text(res, r, rule):
         L.append("  pairs (ON / OFF falls): " + ", ".join(f"{q['ppo_seed']}: {q['on']} / {q['off']}" for q in x["pairs"]))
     L.append(f"READOUT (a): {r['verdict']}")
     if r["donor"]:
-        L.append(f"DONOR ({r['donor']['note']}, seed {r['donor']['ppo_seed']}): {r['donor']['verdict']} {r['donor']['falls']}")
+        L.append(f"DONOR (one PPO seed, development reading): {r['donor']['reading']}")
+        if not r["donor"]["interpretable"]:
+            L.append(f"  (falls, not interpretable: {r['donor']['outcome']})")
     return "\n".join(L) + "\n"
 
 
@@ -138,6 +164,8 @@ def main(argv=None):
     pa.add_argument("--cells", nargs=2, action="append", required=True, metavar=("FRICTION", "DIR"))
     pa.add_argument("--expect", action="append", required=True, metavar="TAG=SHA256")
     pa.add_argument("--rule", type=Path, default=RULE_FILE)
+    pa.add_argument("--donor-check", type=Path, default=None,
+                    help="post-run realized-dose check JSON (go2_t20_donor_check.py --own --donor); needed to read DON")
     pa.add_argument("--out", type=Path, required=True)
     a = pa.parse_args(argv)
     rule = json.loads(a.rule.read_text())["score"]
@@ -147,10 +175,11 @@ def main(argv=None):
     except sc.CellInvalid as e:
         print(f"[t20-score] INVALID CELL: {e}", flush=True)
         return 3
-    r = readout(res, rule)
+    rule_sha = hashlib.sha256(a.rule.read_bytes()).hexdigest()
+    r = readout(res, rule, load_check(a.donor_check, rule_sha))
     strip = lambda p: {k: v for k, v in p.items() if k != "per_seed"}
     with a.out.open("x") as f:
-        json.dump(dict(rule=rule, rule_sha256=hashlib.sha256(a.rule.read_bytes()).hexdigest(),
+        json.dump(dict(rule=rule, rule_sha256=rule_sha,
                        analysis_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), readout=r,
                        conditions={c: dict(x, tags={t: strip(p) for t, p in x["tags"].items()},
                                            arms={k: strip(p) for k, p in x["arms"].items()}) for c, x in res.items()},

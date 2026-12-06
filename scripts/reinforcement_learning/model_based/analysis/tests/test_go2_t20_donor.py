@@ -1,4 +1,5 @@
 """T20 (#20): penalty traces, donor sampler and the donor-match rule, on synthetic traces. NumPy only."""
+import hashlib
 import json
 import os
 import sys
@@ -240,3 +241,8 @@ def test_post_run_and_cli(tmp_path, tr):
     assert json.loads((tmp_path / "sim.json").read_text())["inputs"]["mode"] == "simulation"
     assert dc.main(["--own", str(tmp_path / "on"), "--donor", str(tmp_path / "don"), "--out", str(tmp_path / "p.json")]) == 0
     assert dc.main(["--traces", str(tmp_path / "missing"), "--out", str(tmp_path / "x.json")]) == 3
+    # the scorer reads the donor arm only from this post-run output (PASS, same rule), never from the simulation one
+    import go2_t20_score as ts
+    rs = hashlib.sha256(dc.RULE_FILE.read_bytes()).hexdigest()
+    assert ts.load_check(tmp_path / "p.json", rs)["problem"] is None
+    assert "not the post-run" in ts.load_check(tmp_path / "sim.json", rs)["problem"]
