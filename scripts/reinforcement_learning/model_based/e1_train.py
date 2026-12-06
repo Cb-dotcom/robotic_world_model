@@ -18,6 +18,14 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
 --start-data DIR                         imagination starts from go2_round0_prepare.py's start-data folder
 --init-policy-checkpoint PT              PPO starts from this actor/critic (fresh optimizer); later rounds
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
+
+T20 (#20, decision 6 Dec 2026 09:36), penalty on / off / donor (t20_penalty.py):
+--t20-trace DIR [--t20-trace-envs N]     record, per imagination step, the own disagreement, episode age, reset type
+                                         and the penalty signal of the first N envs (fresh folder; numerics unchanged)
+--t20-donor-bank DIR [--t20-donor-block B]  donor arm: the penalty is another lambda 1 run's recorded disagreement,
+                                         matched on reset type, episode age and training block (B iterations);
+                                         needs --t20-trace and a non-zero --penalty-weight; F1 off
+The settings and the bank's digest land in run_args.json ("args": t20_*).
 """
 from __future__ import annotations
 
@@ -67,6 +75,10 @@ def main(argv=None):
                      help="A4 D6: share of imagination resets that start from a recorded reset state with zero memory")
     pre.add_argument("--max-iterations", type=int, default=None,
                      help="development checks only (A4): stop PPO after this many iterations (default: the recipe's)")
+    pre.add_argument("--t20-trace", type=Path, default=None, help="T20: record penalty traces into this new folder")
+    pre.add_argument("--t20-trace-envs", type=int, default=512, help="T20: envs recorded (the first N)")
+    pre.add_argument("--t20-donor-bank", type=Path, default=None, help="T20: donor penalty from this lambda 1 trace folder")
+    pre.add_argument("--t20-donor-block", type=int, default=10, help="T20: donor matching block, PPO iterations")
     known, rest = pre.parse_known_args(argv)
     wm = known.wm_checkpoint.resolve()
     if not wm.is_file():
@@ -84,6 +96,13 @@ def main(argv=None):
         raise SystemExit("--startup-resets and --startup-share go together")
     if known.startup_share is not None and not (0.0 < known.startup_share <= 1.0):
         raise SystemExit("--startup-share must be in (0, 1]")
+    if known.t20_donor_bank is not None:
+        if known.t20_trace is None or known.f1_calibration is not None or known.penalty_weight == 0.0:
+            raise SystemExit("--t20-donor-bank needs --t20-trace, F1 off and a non-zero --penalty-weight")
+        if not (known.t20_donor_bank / "meta.json").is_file():
+            raise SystemExit(f"donor bank {known.t20_donor_bank} has no meta.json")
+    if known.t20_trace is not None and (known.t20_trace.exists() or known.t20_trace_envs < 1):
+        raise SystemExit("--t20-trace must be a new folder and --t20-trace-envs >= 1")
     import train as T
     import p15_train
 
@@ -135,6 +154,29 @@ def main(argv=None):
             T.args_cli.startup_reset_share = float(known.startup_share)
             print(f"[d6] startup resets: share {known.startup_share}, {len(BaseEnv.startup_reset_raw[0])} recorded reset "
                   f"states, {known.startup_resets} sha256 {go2_study.sha256(known.startup_resets)}", flush=True)
+        if known.t20_trace is not None:
+            import json
+            import t20_penalty
+            from envs.base import BaseEnv
+            bank = known.t20_donor_bank
+            if bank is not None:
+                bm = json.loads((bank / "meta.json").read_text())
+                if bm.get("donor_bank") is not None or float(bm.get("penalty_weight", 0.0)) != float(known.penalty_weight):
+                    raise SystemExit(f"donor bank {bank} is not an own-penalty run at weight {known.penalty_weight}")
+            meta = dict(run_num=T.args_cli.run_num, seed=T.args_cli.seed, penalty_weight=float(known.penalty_weight),
+                        wm_checkpoint=str(wm), donor_bank=None if bank is None else str(bank.resolve()),
+                        donor_block_iterations=known.t20_donor_block if bank is not None else None)
+            BaseEnv.penalty_hook = t20_penalty.PenaltyHook(
+                known.t20_trace, known.t20_trace_envs, cfg.policy_training_config.num_steps_per_env, meta=meta,
+                bank_dir=bank, block_iterations=known.t20_donor_block, seed=int(T.args_cli.seed))
+            T.args_cli.t20_trace = str(known.t20_trace.resolve())
+            T.args_cli.t20_trace_envs = int(known.t20_trace_envs)
+            T.args_cli.t20_donor_bank = meta["donor_bank"]
+            T.args_cli.t20_donor_bank_sha256 = None if bank is None else t20_penalty.trace_digest(bank)
+            T.args_cli.t20_donor_block = meta["donor_block_iterations"]
+            print(f"[t20] trace {T.args_cli.t20_trace} (first {known.t20_trace_envs} envs); donor bank "
+                  f"{T.args_cli.t20_donor_bank} sha256 {T.args_cli.t20_donor_bank_sha256} block {meta['donor_block_iterations']}",
+                  flush=True)
         if known.init_policy_checkpoint is not None:
             import go2_study
             T.args_cli.init_policy_checkpoint = str(known.init_policy_checkpoint.resolve())

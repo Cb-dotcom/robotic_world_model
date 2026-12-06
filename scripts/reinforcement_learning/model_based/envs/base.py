@@ -63,6 +63,8 @@ class BaseEnv:
         self.system_dynamics.reset()
         self.system_dynamics_model_ids = torch.randint(0, self.system_dynamics.ensemble_size, (1, self._num_envs, 1), device=self.device)
         self._init_imagination_reward_buffer()
+        # T20 (#20): reset type of each env's current episode: 0 initial, 1 sampled history, 2 recorded startup state
+        self.reset_type = torch.zeros(self._num_envs, dtype=torch.int8, device=self.device)
         self._init_intervals()
         self._init_additional_imagination_attributes()
         state_history, action_history = self._init_imagination_history()
@@ -107,6 +109,7 @@ class BaseEnv:
         state_history_random, action_history_random = self.dataset.sample_batch(num_random_envs, normalized=True)
         state_new = torch.cat([state_history_init, state_history_random], dim=0)
         action_new = torch.cat([action_history_init, action_history_random], dim=0)
+        startup = None
         if getattr(self, "warm_start_resets", False) and self.common_step_counter > 0:
             startup = self._startup_mask(len(env_ids))
             if startup is not None and bool(startup.any()):
@@ -124,6 +127,10 @@ class BaseEnv:
             # same 32-step context as the very first imagination step (and as WM training).
             if startup is None or bool(keep.any()):
                 self._warm_memory(env_ids[keep], state_new[keep], action_new[keep])
+        if getattr(self, "reset_type", None) is not None:
+            self.reset_type[env_ids] = 1
+            if startup is not None:
+                self.reset_type[env_ids[startup]] = 2
         state_history[env_ids] = state_new[:, -state_history.shape[1]:]
         action_history[env_ids] = action_new[:, -action_history.shape[1]:]
         return state_history, action_history
@@ -232,6 +239,7 @@ class BaseEnv:
         else:
             imagination_states, aleatoric_uncertainty, self.epistemic_uncertainty, extensions, contacts, terminations = \
                 self.system_dynamics.forward(state_history, action_history, self.system_dynamics_model_ids)
+        self.penalty_signal = self._penalty_signal()
         driving_prediction = imagination_states
         imagination_states_denormalized, _ = self.dataset.denormalize(imagination_states, None)
         parsed_imagination_states = self._parse_imagination_states(imagination_states_denormalized)
@@ -254,13 +262,28 @@ class BaseEnv:
                 self._f1_restart(reset_env_ids, state_history)
         return self.last_obs, rewards, dones, extras, state_history, action_history, self.epistemic_uncertainty
 
+    # T20 (#20): opt-in hook (t20_penalty.PenaltyHook) called every step before the reward with the global step, the
+    # episode age (steps since the reset, before this step), the reset type and the own disagreement, as numpy. It
+    # records them and returns the donor penalty values, or None: then the own disagreement tensor is used unchanged.
+    penalty_hook = None
+
+    def _penalty_signal(self):
+        hook = self.penalty_hook
+        if hook is None:
+            return self.epistemic_uncertainty
+        pen = hook(int(self.common_step_counter), self.episode_length_buf.cpu().numpy(), self.reset_type.cpu().numpy(),
+                   self.epistemic_uncertainty.float().cpu().numpy())
+        if pen is None:
+            return self.epistemic_uncertainty
+        return torch.as_tensor(pen, dtype=self.epistemic_uncertainty.dtype, device=self.epistemic_uncertainty.device)
+
     def _post_imagination_step(self):
         self.episode_length_buf += 1
         self.common_step_counter += 1
         rewards = torch.zeros(self._num_envs, dtype=torch.float, device=self.device)
         for term in self.imagination_episode_sums.keys():
             if term == "uncertainty":
-                penalty = self.f1_penalty if self._f1_on() else self.epistemic_uncertainty
+                penalty = self.f1_penalty if self._f1_on() else getattr(self, "penalty_signal", self.epistemic_uncertainty)
                 rewards += self.uncertainty_penalty_weight * penalty * self._step_dt
                 self.imagination_episode_sums[term] += self.uncertainty_penalty_weight * penalty * self._step_dt
             else:
