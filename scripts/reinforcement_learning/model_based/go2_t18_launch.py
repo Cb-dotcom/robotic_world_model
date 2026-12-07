@@ -65,6 +65,12 @@ import go2_d8_launch as d8  # noqa: E402
 import go2_t16_launch as t16  # noqa: E402
 from go2_d8_launch import AN_REL, DATED, MB_REL, RSL_REL, TASK, StageError, StageGate, now, sha256  # noqa: E402
 
+# free GPU memory before a command that builds a training set on the GPU (refit, stop retraining, e1_train): train.py's
+# SystemDynamicsDataset needs 11.03 GiB in one torch.cat, and 12 GiB free was not enough (T20 smoke, 6 Dec 11:35 UTC)
+DATASET_MB = 20480
+OOM_NOTE = "CUDA OUT OF MEMORY"                                 # starts the stage note; go2_t19_launch --retry oom reads it
+OOM_LOG = re.compile(r"^.*(?:CUDA (?:error: )?out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY).*$", re.M)
+
 STAGES = (("import_check", "cpu"), ("preflight", "cpu"), ("record", "gpu"), ("prepare", "cpu"), ("e3_before", "cpu"),
           ("refit", "gpu"), ("retrain", "gpu"), ("e3_after", "cpu"), ("train", "gpu"), ("match", "cpu"), ("eval", "gpu"),
           ("report", "cpu"))
@@ -313,6 +319,35 @@ class T18Launch(t16.T16Launch):
             wall = f" ({rec['wall_s']:.0f} s)" if rec.get("wall_s") is not None else ""
             note = f": {rec['note']}" if rec.get("note") else ""
             f.write(f"{now()} [{self.TAG} {stage}] {rec['state']}{note}{wall}\n")
+
+    def call(self, stage, tag, cmd, gpu=False, need_mb=8192):
+        """A CUDA out-of-memory in a GPU command's log is a stage error that says so, whatever the exit code."""
+        code, log = super().call(stage, tag, cmd, gpu=gpu, need_mb=need_mb)
+        oom = OOM_LOG.search(log.read_text(errors="replace")) if gpu and log.is_file() else None
+        if oom:
+            raise StageError(f"{OOM_NOTE} in {stage}/{tag} (exit {code}; waited for {need_mb} MiB free; {log}): "
+                             f"{oom.group(0).strip()[:300]}")
+        return code, log
+
+    def finished_lane(self, arm):
+        """A PPO lane that an earlier attempt of the train stage finished and checked (its json is written last): its
+        record and log are copied into this attempt and re-verified against the policy file. False if there is none."""
+        for d in sorted(self.out.glob("train.attempt*"), key=lambda p: int(p.name.rpartition("attempt")[2]), reverse=True):
+            if (d / f"{arm}.json").is_file():
+                for ext in ("log", "json"):
+                    shutil.copyfile(d / f"{arm}.{ext}", self.out / "train" / f"{arm}.{ext}")
+                trained_policy(self, arm)
+                return True
+        return False
+
+    def clear_partial_run(self, arm):
+        """Before a lane trains: a run folder left under its run ID is renamed <folder>.partial (never deleted) if it
+        holds no checkpoint; with a saved policy the stage stops, because someone must decide what that policy is."""
+        left = sorted((self.root / "logs" / "offline" / "go2_flat").glob(f"*_{self.S('runs')[arm]}"))
+        saved = [str(p) for d in left for p in sorted(d.rglob("*.pt"))]
+        if saved:
+            raise StageError(f"{arm}: an unfinished earlier run saved a policy, nothing moved or retrained: {saved}")
+        return [str(d.rename(d.with_name(d.name + ".partial"))) for d in left]
 
     def gpu_wait(self, need_mb, what):
         while self.gpu_free_mb() < need_mb:
@@ -578,7 +613,7 @@ class T18Launch(t16.T16Launch):
 
     def stage_refit(self):
         wm = self.out / "refit" / "wm.pt"
-        code, log = self.call("refit", "refit", self.commands()["refit"][0], gpu=True, need_mb=12288)
+        code, log = self.call("refit", "refit", self.commands()["refit"][0], gpu=True, need_mb=DATASET_MB)
         pj = Path(str(wm) + ".pilot.json")
         if not wm.is_file() or not pj.is_file():
             raise StageError(f"the refit wrote no model (exit {code}; {log})")
@@ -593,7 +628,7 @@ class T18Launch(t16.T16Launch):
                               f"{p['standard_windows']} windows; stop branch unchanged"
 
     def stage_retrain(self):
-        self.call("retrain", "retrain", self.commands()["retrain"][0], gpu=True, need_mb=4096)
+        self.call("retrain", "retrain", self.commands()["retrain"][0], gpu=True, need_mb=DATASET_MB)
         rec = self.out / "retrain" / "run" / "option1.json"
         if not rec.is_file():
             raise StageError("stop retraining wrote no result")
@@ -617,11 +652,16 @@ class T18Launch(t16.T16Launch):
     def stage_train(self):
         outs, notes = [], []
         for cmd, arm in zip(self.commands()["train"], self.arms()):
+            if self.finished_lane(arm):
+                outs += [self.out / "train" / f"{arm}.json", self.out / "train" / f"{arm}.log"]
+                notes.append(f"{arm} kept from an earlier attempt")
+                continue
+            partial = self.clear_partial_run(arm)
             q = self.lane_q(arm)
             cmd = [x.replace("{q}", repr(q)) for x in cmd]
             run, n = str(self.S("runs")[arm]), self.S("ppo_iterations")
             t0 = time.time()
-            self.call("train", arm, cmd, gpu=True, need_mb=12288)
+            self.call("train", arm, cmd, gpu=True, need_mb=DATASET_MB)
             wall = time.time() - t0
             text = (self.out / "train" / f"{arm}.log").read_text(errors="replace")
             done = re.findall(r"^Training completed\. Policy saved to (logs/offline/go2_flat/[^/]+)\.$", text, re.M)
@@ -646,7 +686,7 @@ class T18Launch(t16.T16Launch):
                 arm=arm, run_dir=str(self.root / done[0]), policy=str(pol), policy_sha256=sha256(pol), wall_s=wall,
                 world_model=self.models()[arm], realized_startup_share=mean, logged_iterations=len(frac), q=q), indent=1))
             outs += [self.out / "train" / f"{arm}.json", self.out / "train" / f"{arm}.log"]
-            notes.append(f"{arm} {wall:.0f} s")
+            notes.append(f"{arm} {wall:.0f} s" + (f" (moved aside {partial})" if partial else ""))
         return outs, "; ".join(notes)
 
     def stage_match(self):

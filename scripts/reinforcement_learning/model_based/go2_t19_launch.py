@@ -16,6 +16,11 @@ Stages: import_check, preflight, record (+ collection log), prepare (per round; 
 reproduced), e3_before, refit, retrain, e3_after (Q1 + Q3 gate per round), train (per pair F then U), match (per pair),
 eval (START + every arm x frictions x seeds), report (every cell validated: go2_t18_launch.validated_cells), verdict
 (go2_t19_score.py on the report and the frozen bar).
+GPU memory: 20 GiB free before the refit, the stop retraining and PPO (t18.DATASET_MB), 8 GiB before recordings and
+evaluation cells. A CUDA out-of-memory is a stage error that says so; `run --retry oom` (the launch script's default)
+retries a stage that stopped on one, and only that: any other error, or a stage left running, needs --retry <stage>.
+A retried stage restarts from its beginning, except PPO: finished lanes are kept, a run folder without a checkpoint is
+renamed .partial, and one with a saved policy stops the stage.
 Named gated stops (StageGate; exit 3): CALIBRATION_DEGENERATE (a calibration recording with no complete fall or no
 complete surviving episode: option 1's selection is undefined; checked at record and again before the stop retraining),
 NO_STOP_WEIGHT (no stop-layer weight meets false stops <= 0.10), the PPO gate after the update.
@@ -216,6 +221,11 @@ class T19Launch(t18.T18Launch):
         super().guard()
         if sha256(self.out / "bar.json") != self.manifest["bar_sha256"]:
             raise StageError("bar.json changed since init")
+
+    def oom_stage(self):
+        """The stage that stopped on a CUDA out-of-memory, or None."""
+        st = {n: self.status(n) or {} for n, _ in self.STAGES}
+        return next((n for n, r in st.items() if r.get("state") == "error" and (r.get("note") or "").startswith(t18.OOM_NOTE)), None)
 
     # ------------------------------------------------------------ rounds, lanes, paths
     def rounds(self):
@@ -459,7 +469,7 @@ class T19Launch(t18.T18Launch):
         outs, notes = [], []
         for cmd, r in zip(self.commands()["refit"], self.rounds()):
             wm = self.out / "refit" / f"r{r}" / "wm.pt"
-            code, log = self.call("refit", f"r{r}", cmd, gpu=True, need_mb=12288)
+            code, log = self.call("refit", f"r{r}", cmd, gpu=True, need_mb=t18.DATASET_MB)
             pj = Path(str(wm) + ".pilot.json")
             if not wm.is_file() or not pj.is_file():
                 raise StageError(f"round {r}: the refit wrote no model (exit {code}; {log})")
@@ -478,7 +488,7 @@ class T19Launch(t18.T18Launch):
         outs, notes = [], []
         for cmd, r in zip(self.commands()["retrain"], self.rounds()):
             calibration_gate(calibration_counts(self.calibration(r)), r)   # before option 1 divides by zero
-            self.call("retrain", f"r{r}", cmd, gpu=True, need_mb=4096)
+            self.call("retrain", f"r{r}", cmd, gpu=True, need_mb=t18.DATASET_MB)
             rec = self.out / "retrain" / f"r{r}" / "run" / "option1.json"
             if not rec.is_file():
                 raise StageError(f"round {r}: stop retraining wrote no result")
@@ -663,7 +673,8 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("out", type=Path)
     r.add_argument("--until", default=None, choices=[s for s, _ in STAGES])
-    r.add_argument("--retry", default=None, choices=[s for s, _ in STAGES])
+    r.add_argument("--retry", default=None, choices=[s for s, _ in STAGES] + ["oom"],
+                   help="a stage in error or left running; oom = the stage that stopped on a CUDA out-of-memory, if any")
     a = p.parse_args(argv)
     try:
         if a.cmd == "init":
@@ -692,7 +703,7 @@ def main(argv=None):
             out = json.loads(vj.read_text())["outcome"] if vj.is_file() else "not scored yet"
             print(f"PIPELINE: {v['pipeline']}\nSTART GATE: {v['start_gate']} ({v['start_gate_detail']})\nOUTCOME: {out}\n{L.table()}")
             return 0
-        res = L.run(until=a.until, retry=a.retry)
+        res = L.run(until=a.until, retry=L.oom_stage() if a.retry == "oom" else a.retry)
         print(L.table())
         if res == "complete":
             problems = completion_problems(L)
@@ -702,7 +713,8 @@ def main(argv=None):
             stage = res.split(":", 1)[1]
             print(f"[t19] STOPPED AT A GATE ({stage}): {(L.status(stage) or {}).get('note')}")
             return 3
-        print(f"[t19] {res}")
+        note = (L.status(res.split(":", 1)[1]) or {}).get("note") if res.startswith("error:") else None
+        print(f"[t19] {res}" + (f": {note}" if note else ""))
         return 4 if res == "stopped" else 1
     except (StageError, score.BarInvalid) as e:
         print(f"[t19] ERROR: {e}")

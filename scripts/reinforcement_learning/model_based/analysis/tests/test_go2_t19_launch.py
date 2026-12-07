@@ -4,7 +4,8 @@ shared), matched pair commands, fresh probe and calibration per round with a lea
 recording, the collection log (kinds never pooled, cumulative interaction), and the report + verdict on validated cells;
 a calibration with no complete fall or no survivor is the named gated stop CALIBRATION_DEGENERATE (at record and before
 the stop retraining); final completion needs the validated report, the scorer's outputs on it and the unchanged
-start-gate evidence, otherwise run exits non-zero."""
+start-gate evidence, otherwise run exits non-zero; a CUDA out-of-memory is named, only that error is retried by
+--retry oom, finished PPO lanes are kept, a partial run folder is moved aside and one with a saved policy stops."""
 import json
 from pathlib import Path
 import subprocess
@@ -296,3 +297,90 @@ def test_run_exit_codes(tmp_path, monkeypatch):
     for res, code in (("gate_failed:retrain", 3), ("stopped", 4), ("error:train", 1), ("complete", 1)):
         monkeypatch.setattr(L.T19Launch, "run", lambda self, until=None, retry=None, res=res: res)
         assert L.main(["run", out]) == code, res          # "complete" without report and verdict is not complete
+
+
+OOM_LINE = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 11.03 GiB. GPU 0 has 6.65 GiB free"
+
+
+def ppo_launch(tmp_path, monkeypatch, die):
+    """Every stage but train faked; e1_train faked: lane n (0-based, over all attempts) in die {n: (text, saved policy)}
+    makes its run folder and dies, the others write a complete log and the final policy. The free-memory read is
+    12 GiB once, then 24 GiB."""
+    root, paths = repo(tmp_path, monkeypatch)
+    init(root, paths, settings=dict(ppo_iterations=4))
+    ran, waits, free = [], [], iter([12288])
+
+    def runner(cmd, log, gpu):
+        i, run, q = len(ran), cmd[cmd.index("paper_warm") + 1], cmd[cmd.index("--startup-share") + 1]
+        ran.append(run)
+        rel = f"logs/offline/go2_flat/2026-12-11_00-00-{i:02d}_{run}"
+        (root / rel).mkdir(parents=True)
+        text, saved = die.get(i, (None, True))
+        if saved:
+            (root / rel / "policy_4302.pt").write_bytes(f"{run} {i}".encode())
+        its = "".join(f"Learning iteration {k}/4303\nMean episode startup_reset_fraction: {q}\n" for k in range(4299, 4303))
+        Path(log).write_text(text or f"[go2] reward contract s2: 16 terms\n[d6] startup resets: share {q}\nwarm_start_resets= True\n"
+                             f"{its}Training completed. Policy saved to {rel}.\n")
+        return 1 if text else 0
+    launch = L.T19Launch(root / "t19", root=root, runner=runner, gpu_free_mb=lambda: next(free, 24576), sleep=waits.append)
+    stages = {n: (lambda: ([], "ok")) for n, _ in L.STAGES} | {"train": launch.stage_train}
+    return root, launch, stages, ran, waits
+
+
+def test_oom_is_named_and_the_retry_keeps_finished_lanes(tmp_path, monkeypatch):
+    root, launch, stages, ran, waits = ppo_launch(tmp_path, monkeypatch, {2: (OOM_LINE, False)})
+    runs = [str(launch.S("runs")[a]) for a in launch.arms()]
+    assert launch.oom_stage() is None
+    assert launch.run(stages=stages) == "error:train" and ran == runs[:3] and waits == [300]   # 12 GiB free is not enough
+    note = launch.status("train")["note"]
+    assert note.startswith("CUDA OUT OF MEMORY in train/F1002") and "11.03 GiB" in note and "20480 MiB" in note
+    first = json.loads((launch.out / "train" / "F1001.json").read_text())
+    assert launch.run(stages=stages).startswith("blocked:train") and launch.oom_stage() == "train"
+    assert launch.run(stages=stages, retry=launch.oom_stage()) == "complete"
+    assert ran == runs[:3] + runs[2:]                          # F1001 and U1001 are not trained again
+    assert json.loads((launch.out / "train" / "F1001.json").read_text()) == first
+    note = launch.status("train")["note"]
+    assert "F1001 kept from an earlier attempt" in note and f"_{runs[2]}.partial" in note
+    off = root / "logs" / "offline" / "go2_flat"
+    assert len(list(off.glob(f"*_{runs[2]}.partial"))) == 1 and all(len(list(off.glob(f"*_{r}"))) == 1 for r in runs)
+    assert all(t18.trained_policy(launch, a) for a in launch.arms()) and launch.oom_stage() is None
+
+
+def test_a_saved_policy_stops_the_retry(tmp_path, monkeypatch):
+    root, launch, stages, ran, _ = ppo_launch(tmp_path, monkeypatch, {1: (OOM_LINE, True)})
+    assert launch.run(stages=stages) == "error:train" and launch.oom_stage() == "train"
+    before = sorted((root / "logs" / "offline" / "go2_flat").rglob("*"))
+    assert launch.run(stages=stages, retry="train") == "error:train" and len(ran) == 2
+    assert "U1001: an unfinished earlier run saved a policy" in launch.status("train")["note"]
+    assert sorted((root / "logs" / "offline" / "go2_flat").rglob("*")) == before
+    assert launch.oom_stage() is None                          # a decision is needed: --retry oom does not repeat it
+
+
+def test_retry_oom_leaves_other_errors_alone(tmp_path, monkeypatch):
+    root, launch, stages, *_ = ppo_launch(tmp_path, monkeypatch, {0: ("Traceback: KeyError", False)})
+    assert launch.run(stages=stages) == "error:train" and launch.oom_stage() is None
+    monkeypatch.chdir(root)
+    assert L.main(["run", str(launch.out), "--retry", "oom"]) == 1 and launch.status("train")["state"] == "error"
+    seen = []
+    monkeypatch.setattr(L.T19Launch, "oom_stage", lambda self: "train")
+    monkeypatch.setattr(L.T19Launch, "run", lambda self, until=None, retry=None: seen.append(retry) or "error:train")
+    assert L.main(["run", str(launch.out), "--retry", "oom"]) == 1 and seen == ["train"]
+
+
+def test_every_dataset_command_waits_for_20_gib(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path, monkeypatch)
+    init(root, paths)
+    monkeypatch.setattr(t18, "INPUTS", L.INPUTS)                # without the registered hashes
+    h.init(root, paths)
+    for launch in (L.T19Launch(root / "t19", root=root), t18.T18Launch(root / "t18", root=root)):
+        need = {}
+
+        def call(stage, tag, cmd, gpu=False, need_mb=8192):
+            need[stage] = need_mb
+            raise L.StageError("stop here")
+        monkeypatch.setattr(launch, "call", call)
+        monkeypatch.setattr(L, "calibration_counts", lambda npz: dict(file=str(npz), falls=1, surviving=1))
+        for s in ("record", "refit", "retrain", "train"):
+            with pytest.raises(L.StageError, match="stop here"):
+                getattr(launch, f"stage_{s}")()
+        assert need == dict(record=8192, refit=20480, retrain=20480, train=20480)
