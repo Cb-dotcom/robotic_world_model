@@ -9,7 +9,10 @@ Two uses, one rule (go2_t20_rule.json, section "donor_match"):
   --own DIR --donor DIR   after the donor arm: the lambda 1 arm's realized dose (its u) against the donor arm's
                           realized dose (its pen); the donor arm's own u gives the residual correlation.
 
-"Matched" (per reset type with enough complete episodes; types_required must all qualify, else INSUFFICIENT):
+"Matched": the per-type checks (dose, per step, timing) gate only the reset types in types_required (history, startup);
+each needs min_complete_episodes_per_type complete episodes on both sides, else INSUFFICIENT. Any other type (initial:
+one episode per env, so few and noisy) gets the same numbers and checks in the output, marked "gated": false, and never
+changes the verdict (decision 2026-12-07). Structure and other state are computed on the whole trace, every type:
   structure    donor reset type = recipient's, donor age = recipient's, donor env != recipient env (zero violations)
                and the share of env-steps served by a fallback block <= max_fallback_share;
   dose         mean penalty sum per complete episode, donor / own in dose_mean_ratio; and its quantiles in
@@ -23,7 +26,7 @@ Two uses, one rule (go2_t20_rule.json, section "donor_match"):
                early_share_abs_diff;
   other state  after subtracting the mean of each (reset type, exact age, training block) cell, |Pearson r| between
                the donor value and the recipient's own disagreement <= max_abs_residual_corr.
-PASS = every check holds for every qualifying type. Exit 0 PASS, 1 FAIL or INSUFFICIENT, 3 bad input.
+PASS = every per-type check holds for every required type, and structure and other state hold. Exit 0 PASS, 1 FAIL or INSUFFICIENT, 3 bad input.
 """
 from __future__ import annotations
 
@@ -95,13 +98,15 @@ def _within(x, lohi):
 
 def compare(own, donor, rule, corr=None, structure=None):
     """own, donor: side_stats(...). corr: residual r (or None). structure: dict(type_mismatch, age_mismatch,
-    self_donor, fallback_share) (None = not available)."""
+    self_donor, fallback_share) (None = not available). Only rule["types_required"] gate the verdict; the other types
+    are reported with gated=False."""
     per = {}
     qualifying = []
     for t, o in own.items():
         d = donor.get(t)
         enough = d is not None and min(o["episodes"], d["episodes"]) >= rule["min_complete_episodes_per_type"]
-        rec = dict(episodes_own=o["episodes"], episodes_donor=None if d is None else d["episodes"], qualifies=enough)
+        gated = t in rule["types_required"]
+        rec = dict(episodes_own=o["episodes"], episodes_donor=None if d is None else d["episodes"], qualifies=enough, gated=gated)
         if d is None or not o["episodes"] or not d["episodes"]:
             per[t] = rec
             continue
@@ -123,7 +128,7 @@ def compare(own, donor, rule, corr=None, structure=None):
             step_quantiles=all(_within(x, rule["step_quantile_ratio"]) for x in rec["step_quantile_ratio"]),
             timing_bins=bool(ok_bins.any()) and all(_within(x, rule["age_bin_ratio"]) for x in ratio[ok_bins]),
             timing_early=bool(abs(d["early_share"] - o["early_share"]) <= rule["early_share_abs_diff"]))
-        if enough:
+        if enough and gated:
             qualifying.append(t)
         per[t] = rec
     glob = {}
@@ -216,7 +221,7 @@ def main(argv=None):
     with a.out.open("x") as f:
         json.dump(res, f, indent=1, default=float)
     for t, r in res["per_type"].items():
-        print(f"[t20-donor] {t}: episodes {r['episodes_own']}/{r['episodes_donor']}; "
+        print(f"[t20-donor] {t}{'' if r['gated'] else ' (reported, not gated)'}: episodes {r['episodes_own']}/{r['episodes_donor']}; "
               + (f"dose ratio {r['dose_mean_ratio']:.3f}; early share {r['early_share']['own']:.3f} vs "
                  f"{r['early_share']['donor']:.3f}; checks {r.get('checks')}" if "checks" in r else "no comparison"))
     print(f"[t20-donor] overall {res['overall']}")

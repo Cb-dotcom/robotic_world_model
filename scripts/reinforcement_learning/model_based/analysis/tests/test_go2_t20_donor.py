@@ -221,13 +221,76 @@ def test_too_few_episodes_is_insufficient():
     assert res["verdict"] == "INSUFFICIENT" and set(res["missing_types"]) == {"history", "startup"}
 
 
+# the per-type checks gate only types_required (decision 2026-12-07), in both modes
+
+LOW = dict(RULE, min_complete_episodes_per_type=100)   # 'initial' (128 / 256 episodes here) then has enough episodes to be judged
+
+
+@pytest.fixture(scope="module")
+def don(tr):
+    """A matched donor arm: another synthetic run whose penalty comes from tr's bank."""
+    rec = synth(seed=9)
+    sm = tp.DonorSampler(tp.DonorBank(tp.episodes(tr["age"], tr["rtype"]), tr["u"].T.ravel(), 10 * S), rec["u"].shape[1], 3)
+    for g in range(rec["u"].shape[0]):
+        rec["pen"][g], rec["donor_env"][g], _, _ = sm.step(g, rec["age"][g], rec["rtype"][g])
+    return dict(rec, counters=sm.counters)
+
+
+def _check(mode, tr, don, rule, scaled=None, factor=1.5):
+    """The check in one mode, with the donor values of one reset type multiplied by factor."""
+    r = None if scaled is None else next(k for k, v in tp.RESET_TYPES.items() if v == scaled)
+    if mode == "post-run":
+        return dc.post_run(tr, don if r is None else dict(don, pen=np.where(don["rtype"] == r, factor * don["pen"], don["pen"])), rule)
+
+    def sampler(bank, n, seed):
+        s = tp.DonorSampler(bank, n, seed, env_ids=np.arange(1, 2 * n + 1, 2))
+
+        class Scaled:
+            counters = s.counters
+
+            def step(self, g, age, rtype):
+                v, *rest = s.step(g, age, rtype)
+                return (v if r is None else np.where(np.asarray(rtype) == r, factor * v, v), *rest)
+        return Scaled()
+    return dc.simulate(tr, rule, sampler=sampler)
+
+
+MODES = pytest.mark.parametrize("mode", ["simulation", "post-run"])
+
+
+@MODES
+def test_initial_only_mismatch_passes_and_is_reported(mode, tr, don):
+    res = _check(mode, tr, don, LOW, "initial")
+    ini = res["per_type"]["initial"]
+    assert res["verdict"] == "PASS", json.dumps(res, default=float)[:2000]
+    assert ini["qualifies"] and not ini["gated"] and res["qualifying_types"] == ["history", "startup"]
+    assert not ini["checks"]["dose_mean"] and not ini["checks"]["timing_bins"] and ini["dose_mean_ratio"] > 1.3
+
+
+@MODES
+@pytest.mark.parametrize("bad", ["history", "startup"])
+def test_required_type_mismatch_fails(mode, bad, tr, don):
+    res = _check(mode, tr, don, RULE, bad)
+    other = {"history": "startup", "startup": "history"}[bad]
+    assert res["verdict"] == "FAIL" and res["per_type"][bad]["gated"] and not res["per_type"][bad]["checks"]["dose_mean"]
+    assert all(res["per_type"][other]["checks"].values()) and res["overall"]["structure"] and res["overall"]["other_state"]
+
+
+@MODES
+def test_too_few_episodes_in_one_required_type_is_insufficient(mode, tr, don):
+    n = _check(mode, tr, don, RULE)["per_type"]["startup"]
+    few = dict(RULE, min_complete_episodes_per_type=min(n["episodes_own"], n["episodes_donor"]) + 1)
+    res = _check(mode, tr, don, few)
+    assert res["verdict"] == "INSUFFICIENT" and res["missing_types"] == ["startup"] and res["qualifying_types"] == ["history"]
+
+
 def _write(tr, folder, n):
     w = tp.TraceWriter(folder, n, S, meta=dict(penalty_weight=-1.0))
     for g in range(tr["u"].shape[0]):
         w.add(g, u=tr["u"][g], age=tr["age"][g], rtype=tr["rtype"][g], pen=tr["pen"][g], donor_env=tr["donor_env"][g])
 
 
-def test_post_run_and_cli(tmp_path, tr):
+def test_post_run_and_cli(tmp_path, tr, capsys):
     """Bank = one lambda 1 run (written to disk); the 'donor arm' = another synthetic run whose penalty is the hook's
     donor values. Realized doses match; the donor arm's own disagreement is not correlated with its penalty."""
     _write(tr, tmp_path / "on", tr["u"].shape[1])
@@ -240,6 +303,8 @@ def test_post_run_and_cli(tmp_path, tr):
     assert dc.main(["--traces", str(tmp_path / "on"), "--out", str(tmp_path / "sim.json")]) == 0
     assert json.loads((tmp_path / "sim.json").read_text())["inputs"]["mode"] == "simulation"
     assert dc.main(["--own", str(tmp_path / "on"), "--donor", str(tmp_path / "don"), "--out", str(tmp_path / "p.json")]) == 0
+    text = capsys.readouterr().out
+    assert text.count("initial (reported, not gated): episodes") == 2 and "history: episodes" in text and "startup: episodes" in text
     assert dc.main(["--traces", str(tmp_path / "missing"), "--out", str(tmp_path / "x.json")]) == 3
     # the scorer reads the donor arm only from this post-run output (PASS, same rule), never from the simulation one
     import go2_t20_score as ts
