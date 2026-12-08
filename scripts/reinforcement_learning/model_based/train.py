@@ -283,6 +283,19 @@ class ModelBasedExperiment:
             device=self.device,
             )
 
+    def continue_optimizer(self, path):
+        """T22: Adam state and learning rate of the initial policy's checkpoint instead of a new optimizer."""
+        saved = torch.load(path, map_location="cpu", weights_only=False)["optimizer_state_dict"]
+        params = [p for g in self.alg.optimizer.param_groups for p in g["params"]]
+        shapes = [tuple(saved["state"][i]["exp_avg"].shape) for i in sorted(saved["state"])]
+        if shapes != [tuple(p.shape) for p in params]:
+            raise ValueError(f"{path}: the saved optimizer does not fit this policy")
+        self.alg.optimizer.load_state_dict(saved)
+        # the adaptive schedule writes alg.learning_rate into the optimizer before every step
+        self.alg.learning_rate = float(saved["param_groups"][0]["lr"])
+        steps = {int(s["step"]) for s in saved["state"].values()}
+        print(f"[t22] optimizer continued from {path}: learning rate {self.alg.learning_rate:.6e}, Adam steps {sorted(steps)}", flush=True)
+
     
     def train_policy(self, log_dir, num_steps_per_env, save_interval, max_iterations, export_dir):
         print(f"[Train Policy] Training policy for {max_iterations} iterations.")
@@ -313,6 +326,8 @@ def run_experiment(config: BaseConfig):
     policy_config["resume_path"] = args_cli.init_policy_checkpoint
     model_experiment.prepare_policy(**policy_config)
     model_experiment.prepare_algorithm(**config.policy_algorithm_config.to_dict())
+    if getattr(args_cli, "init_policy_optimizer", False):
+        model_experiment.continue_optimizer(args_cli.init_policy_checkpoint)
     model_experiment.prepare_data(**config.data_config.to_dict())
     data_cfg = config.data_config
     write_run_args(

@@ -17,6 +17,7 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
                                          from the trace's metadata (the E16 trace also checks the contract)
 --start-data DIR                         imagination starts from go2_round0_prepare.py's start-data folder
 --init-policy-checkpoint PT              PPO starts from this actor/critic (fresh optimizer); later rounds
+--init-policy-optimizer                  T22: also continue that checkpoint's Adam state and learning rate
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
 
 T20 (#20, decision 6 Dec 2026 09:36), penalty on / off / donor (t20_penalty.py):
@@ -69,6 +70,8 @@ def main(argv=None):
     pre.add_argument("--start-data", type=Path, default=None, help="A3: imagination start-data folder (go2_flat)")
     pre.add_argument("--init-policy-checkpoint", type=Path, default=None,
                      help="A3: initial actor/critic (later rounds); the optimizer is new")
+    pre.add_argument("--init-policy-optimizer", action="store_true",
+                     help="T22: continue the initial policy's saved optimizer state and learning rate")
     pre.add_argument("--startup-resets", type=Path, default=None,
                      help="A4 D6: reset_states.npz (recorded physical reset states); needs --startup-share and a _warm mode")
     pre.add_argument("--startup-share", type=float, default=None,
@@ -92,6 +95,8 @@ def main(argv=None):
         raise SystemExit("--reward-contract s2 needs --asset-trace")
     if known.init_policy_checkpoint is not None and not known.init_policy_checkpoint.is_file():
         raise SystemExit(f"initial policy not found: {known.init_policy_checkpoint}")
+    if known.init_policy_optimizer and known.init_policy_checkpoint is None:
+        raise SystemExit("--init-policy-optimizer needs --init-policy-checkpoint")
     if (known.startup_resets is None) != (known.startup_share is None):
         raise SystemExit("--startup-resets and --startup-share go together")
     if known.startup_share is not None and not (0.0 < known.startup_share <= 1.0):
@@ -180,8 +185,10 @@ def main(argv=None):
         if known.init_policy_checkpoint is not None:
             import go2_study
             T.args_cli.init_policy_checkpoint = str(known.init_policy_checkpoint.resolve())
-            print(f"[go2] initial policy {T.args_cli.init_policy_checkpoint} sha256 "
-                  f"{go2_study.sha256(known.init_policy_checkpoint)}; new optimizer", flush=True)
+            if known.init_policy_optimizer:          # absent from run_args.json otherwise, as in earlier runs
+                T.args_cli.init_policy_optimizer = True
+            print(f"[go2] initial policy {T.args_cli.init_policy_checkpoint} sha256 {go2_study.sha256(known.init_policy_checkpoint)}; "
+                  f"{'saved' if known.init_policy_optimizer else 'new'} optimizer", flush=True)
         return original_run(cfg)
 
     T.run = run_with_penalty
