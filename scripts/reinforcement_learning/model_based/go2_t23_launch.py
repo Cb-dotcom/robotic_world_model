@@ -48,6 +48,7 @@ RESERVED_SEEDS = t19.RESERVED_SEEDS | set(range(918, 924)) | {106, 107, 108} | {
 RESERVED_PPO_SEEDS = t19.RESERVED_PPO_SEEDS | {1001, 1002, 1003, 2001, 2002, 2003}
 RESERVED_RUNS = t19.RESERVED_RUNS | set(range(5031, 5037)) | {5201, 5202, 5203, 5211, 5212, 5213, 5221, 5311, 5312, 5313, 5321, 5322, 5323}
 RESTORED = ("FR", "UR")
+T19_COMPLETION = t19.completion_problems   # main() swaps t19.completion_problems for ours; keep the original (run 1209_1136 recursed)
 STEPS_PER_UPDATE = 20                    # 5 epochs x 4 mini-batches
 # shortcut: measured ter-ws-3 rates (#19 7 Dec, T21b 8 Dec, T22 9 Dec): recording 340 s, refit 1,744 s, recalibration 113 s,
 # PPO 1,400-2,260 s per lane, cell 410-560 s; not rescaled when a setting changes
@@ -168,6 +169,7 @@ class T23Launch(t19.T19Launch):
                     "--init-policy-checkpoint", self.inp("start_policy")] + (["--init-policy-optimizer"] if restored else []) +
                     ["--max-iterations", S("ppo_iterations"), "--startup-resets", rs, "--startup-share", "{q}", "paper_warm",
                      S("runs")[arm], "go2_flat", "--seed", seed]]
+        cmds["preflight"] = [[str(PY), "-m", "pytest", "-q", "-p", "no:cacheprovider", *TESTS]]   # T23's list (1726687 ran #19's)
         cmds["train"] = [train(b["seed"], b[a]) for b in self.blocks() for a in ("FR", "UR", "FN")]
         ev = lambda tag, f, s: [str(x) for x in t18.d8.eval_cmd(PY, self.inp("start_policy") if tag == "START" else f"{{{tag}_policy}}", s, 10, f,
                                                                  self.cell(tag, f, s) / "episodes.csv", S("eval_envs"), S("eval_steps"))]
@@ -350,7 +352,7 @@ def validated_cells(L, want):
 
 def completion_problems(L):
     """go2_t19_launch.completion_problems with T23's cell count."""
-    problems = [p for p in t19.completion_problems(L) if not p.startswith("report validated")]
+    problems = [p for p in T19_COMPLETION(L) if not p.startswith("report validated")]
     try:
         c = cells_of(L.manifest["settings"])
         got = len(json.loads((L.out / "report" / "report.json").read_text())["validated_cells"])

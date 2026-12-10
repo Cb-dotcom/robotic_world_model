@@ -230,3 +230,24 @@ def test_main_uses_the_t23_launcher_and_restores_t19(tmp_path, monkeypatch, caps
     assert json.loads((root / "t23" / "bar.json").read_text()) == score.BAR
     assert L.main(["plan", "t23"]) == 0 and "blocks: seed 6001: FR 5401 / UR 5402 / FN 5403" in capsys.readouterr().out
     assert t19.T19Launch.__name__ == "T19Launch" and t19.SETTINGS["ppo_seeds"] == [1001, 1002, 1003]
+
+
+def test_completion_after_a_complete_run_does_not_recurse(tmp_path, monkeypatch, capsys):
+    root, paths = repo(tmp_path, monkeypatch)
+    init(root, paths)
+    monkeypatch.chdir(root)
+    seen = []
+    monkeypatch.setattr(L, "T19_COMPLETION", lambda launch: seen.append(launch) or [])
+    monkeypatch.setattr(L.T23Launch, "run", lambda self, until=None, retry=None: "complete")
+    monkeypatch.setattr(L, "cells_of", lambda s: dict(final=0, early=0))
+    (root / "t23" / "report").mkdir()
+    (root / "t23" / "report" / "report.json").write_text(json.dumps(dict(validated_cells=[])))
+    assert L.main(["run", "t23"]) == 0 and len(seen) == 1 and "[t19] COMPLETE" in capsys.readouterr().out
+    assert json.loads((root / "t23" / "completion.json").read_text()) == dict(complete=True, problems=[])
+
+
+def test_preflight_runs_the_t23_test_list(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path, monkeypatch)
+    init(root, paths)
+    pf = L.T23Launch(root / "t23", root=root).commands()["preflight"][0]
+    assert pf[-len(L.TESTS):] == L.TESTS and any("test_go2_t23_launch.py" in x for x in pf)
