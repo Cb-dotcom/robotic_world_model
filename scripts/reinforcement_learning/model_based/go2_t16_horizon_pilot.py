@@ -20,6 +20,17 @@ Paired design (both arms identical except the forecast length of the standard wi
     x batch size. Each head's state loss starts from zero trunk memory (the B3 reset of fit_reset_per_head.py).
 The arms differ in compute per update (24 vs 8 autoregressive steps); s/it is logged and saved for the timing.
 Writes the checkpoint (same format as the fitter, readable by the qualifier) and <output>.pilot.json.
+
+T25 (#23, 10 Dec 2026): --event-weight K draws the standard windows with weight K for EVENT windows and 1 otherwise
+(the startup draw, the bootstrap and everything else unchanged). Without it the sampler is the one above, unchanged.
+Event windows, from the raw rows of each segment (one episode per segment), fixed before any T25 fit:
+  fall      the segment's last row is a real termination (row T = the fall row)
+  recovery  T24's: in a segment that does not fall, the first row R >= 50 with tilt >= 20 deg whose 50 rows before are
+            all < 20 deg, with >= 25 rows after R (tilt from projected gravity, go2_d2_qualify.tilt_deg)
+  a standard window is an event window if its forecast rows [e - forecast + 1, e] (e = its last target row) meet the
+  --event-span rows ending at the event row: [T - span + 1, T] or [R - span + 1, R].
+Event counts, the natural and the realized event share of the standard draws are written to the pilot record for both
+arms.
 """
 from __future__ import annotations
 
@@ -30,12 +41,14 @@ from pathlib import Path
 import sys
 import time
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+for _p in (str(HERE), str(HERE / "analysis")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import fit_world_model_go2_pilot_segments as F  # noqa: E402
 
@@ -58,13 +71,57 @@ def tensor_digest(*ts):
     return h.hexdigest()
 
 
-def draw(gen, sizes, startup_p, n_standard, batch, heads):
-    """One minibatch of indices from the dedicated generator: (group or None, row ids, [bootstrap ids per head])."""
+TILT_REC, BELOW, AFTER = 20.0, 50, 25           # T24's recovery rule
+
+
+def recovery_row(tilt):
+    """First R >= BELOW with tilt[R] >= TILT_REC, the BELOW rows before it all below, and >= AFTER rows after R; else None."""
+    for R in np.flatnonzero(tilt >= TILT_REC):
+        if R >= BELOW and R + AFTER <= len(tilt) - 1 and (tilt[R - BELOW:R] < TILT_REC).all():
+            return int(R)
+    return None
+
+
+def event_rows(segs, seq_len):
+    """Event rows of the segments that hold a standard window, in build_segment_windows' flat-row order:
+    ({fall: [(offset, T, steps)], recovery: [(offset, R, steps)]}, total rows)."""
+    from go2_d2_qualify import tilt_deg
+    ev, off = dict(fall=[], recovery=[]), 0
+    for name, steps, data, num_envs in segs:
+        if steps < seq_len:
+            continue                                            # no window: skipped by build_segment_windows
+        if num_envs != 1:
+            raise RuntimeError(f"{name}: event windows need one episode per segment")
+        if data[-1, -1] > 0.5:
+            ev["fall"].append((off, steps - 1, steps))
+        else:
+            R = recovery_row(tilt_deg(data[:, 6:9]))
+            if R is not None:
+                ev["recovery"].append((off, R, steps))
+        off += steps
+    return ev, off
+
+
+def event_mask(starts, ev, rows, H, forecast, span):
+    """Bool per standard window (flat start rows): its forecast rows meet the `span` rows ending at an event row."""
+    hit = np.zeros(rows, bool)                                  # indexed by the window's last target row e
+    for off, T, steps in ev["fall"] + ev["recovery"]:
+        hit[off + max(0, T - span + 1):off + min(steps, T + forecast)] = True   # e >= T - span + 1, e - forecast + 1 <= T
+    return hit[np.asarray(starts) + H + forecast - 1]
+
+
+def draw(gen, sizes, startup_p, n_standard, batch, heads, cdf=None):
+    """One minibatch of indices from the dedicated generator: (group or None, row ids, [bootstrap ids per head]).
+    cdf: cumulative standard-window weights (float64) for the T25 weighted draw; None = the uniform draw."""
     g = None
     if sizes is not None and torch.rand(1, generator=gen).item() < startup_p:
         g = int(torch.multinomial(sizes, 1, generator=gen).item())
     n = n_standard if g is None else int(sizes[g].item())
-    ids = torch.randint(0, n, (batch,), generator=gen)
+    if g is None and cdf is not None:
+        u = torch.rand(batch, generator=gen, dtype=torch.float64) * cdf[-1]
+        ids = torch.searchsorted(cdf, u, right=True).clamp_(max=n - 1)
+    else:
+        ids = torch.randint(0, n, (batch,), generator=gen)
     boot = [torch.randint(0, batch, (batch,), generator=gen) for _ in range(heads)]
     return g, ids, boot
 
@@ -87,7 +144,11 @@ def main():
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--device", default="cuda:0")
+    p.add_argument("--event-weight", type=float, default=None, help="T25: weight of event windows (None = uniform draw)")
+    p.add_argument("--event-span", type=int, default=25, help="T25: rows ending at the event row")
     a = p.parse_args()
+    if a.event_weight is not None and not a.event_weight > 0:
+        raise SystemExit("--event-weight must be > 0")
     if not 1 <= a.forecast <= a.eligible_forecast:
         raise SystemExit("--forecast must be in 1 .. --eligible-forecast")
     out = Path(a.output)
@@ -141,16 +202,30 @@ def main():
     startup_sha = tensor_digest(*[t for k in shapes for t in (groups[k].flat, groups[k].starts)])
     print(f"[pilot] standard windows {Nw} (eligible for 32 + {a.eligible_forecast}, read 32 + {a.forecast}); "
           f"startup {S} in {len(shapes)} shapes (forecast <= {a.startup_forecast}); p_startup {startup_p:.5f}")
+    ev, ev_rows = event_rows(segs, H + a.eligible_forecast)
+    is_event = event_mask(elig.starts.cpu().numpy(), ev, ev_rows, H, a.forecast, a.event_span)
+    n_event = int(is_event.sum())
+    is_event_t = torch.from_numpy(is_event)
+    cdf = None
+    if a.event_weight is not None:
+        cdf = torch.cumsum(torch.where(is_event_t, a.event_weight, 1.0).double(), 0)
+    print(f"[pilot] event windows {n_event} of {Nw} (natural share {n_event / max(Nw, 1):.5f}; {len(ev['fall'])} falls, "
+          f"{len(ev['recovery'])} recoveries, span {a.event_span}); draw "
+          f"{'uniform' if cdf is None else f'weighted, event weight {a.event_weight:g}'}")
 
     gen = torch.Generator().manual_seed(a.seed)
     draws = hashlib.sha256()
     s0, a0, a1 = 0, state_dim, state_dim + action_dim
     sd.train()
     t0, n_startup, log = time.time(), 0, []
+    n_std_draws = n_event_draws = 0
     for it in range(a.iterations):
         tot = 0.0
         for _ in range(a.num_mini_batches):
-            g, ids, boot = draw(gen, sizes, startup_p, Nw, a.mini_batch_size, E)
+            g, ids, boot = draw(gen, sizes, startup_p, Nw, a.mini_batch_size, E, cdf)
+            if g is None:
+                n_std_draws += len(ids)
+                n_event_draws += int(is_event_t[ids].sum())
             for t in (torch.tensor([-1 if g is None else g]), ids, *boot):
                 draws.update(t.numpy().tobytes())
             store, hist = (windows, H) if g is None else (groups[shapes[g]], shapes[g][0])
@@ -192,6 +267,11 @@ def main():
                  num_mini_batches=a.num_mini_batches, mini_batch_size=a.mini_batch_size, lr=a.lr,
                  max_grad_norm=a.max_grad_norm, seed=a.seed, aux_sha256=aux_after, frozen_aux_parameters=n_aux,
                  wall_s=wall, s_per_it=wall / max(a.iterations, 1), log=log, device=str(dev),
+                 event_weight=a.event_weight, event_span=a.event_span, event_falls=len(ev["fall"]),
+                 event_recoveries=len(ev["recovery"]), event_windows=n_event, event_share_natural=n_event / max(Nw, 1),
+                 standard_draws=n_std_draws, event_draws=n_event_draws,
+                 event_share_realized=n_event_draws / max(n_std_draws, 1),
+                 event_mask_sha256=hashlib.sha256(np.packbits(is_event).tobytes()).hexdigest(),
                  script_sha256=F.sha256_file(__file__))
     torch.save({"system_dynamics_state_dict": sd.state_dict(), "iter": a.iterations,
                 "state_mean": s_mean.cpu(), "state_std": s_std.cpu(), "action_mean": a_mean.cpu(), "action_std": a_std.cpu(),
