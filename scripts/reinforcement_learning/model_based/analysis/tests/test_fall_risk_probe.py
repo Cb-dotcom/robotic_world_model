@@ -48,10 +48,33 @@ def test_logistic_learns_a_weighted_signal_and_ignores_noise():
 
 def test_labels_window_far_and_unused_rows():
     r = _rows([("f", "fall", "A", [10, 50, 55, 100, 105]), ("s", "timeout", "A", [40, 45])])
-    y, w = fp.train_labels(r)
+    y, use = fp.train_labels(r)
     np.testing.assert_array_equal(y, [1, 1, 0, 0, 0, 0, 0])
-    np.testing.assert_array_equal(w > 0, [1, 1, 0, 0, 1, 1, 1])              # 50 < L <= 100: not used for training
-    assert np.isclose(w[y == 1].sum(), w[(y == 0) & (w > 0)].sum())
+    np.testing.assert_array_equal(use, [1, 1, 0, 0, 1, 1, 1])                # 50 < L <= 100: not used for training
+    w = fp.balanced_weights(y, use)
+    assert np.isclose(w[y == 1].sum(), w[(y == 0) & use].sum()) and (w[~use] == 0).all()
+    part = use & (np.arange(len(y)) != 4)                                      # weights see only the rows given
+    assert np.isclose(fp.balanced_weights(y, part)[5], 0.5 * 4 / 2) and fp.balanced_weights(y, part)[4] == 0
+
+
+def test_held_out_labels_never_move_their_fold_scores():
+    """Changing fold k's labels (and which of its rows train) leaves fold k's outer scores and its inner
+    (threshold) scores unchanged: every fit, its class weights and its L2 choice see the other folds only."""
+    rng = np.random.default_rng(3)
+    n = 800
+    fold = rng.integers(0, 5, n)
+    y = (rng.random(n) < 0.2).astype(float)
+    X = np.column_stack([y + rng.normal(0, 1, n), rng.normal(0, 1, n)])
+    use = rng.random(n) < 0.9
+    t1, in1, _ = fp.cross_fit(X, y, use, fold)
+    for k in range(5):
+        y2, use2 = y.copy(), use.copy()
+        y2[fold == k] = (rng.random((fold == k).sum()) < 0.6)                  # a very different class balance
+        use2[fold == k] = rng.random((fold == k).sum()) < 0.5
+        t2, in2, _ = fp.cross_fit(X, y2, use2, fold)
+        np.testing.assert_array_equal(t1[fold == k], t2[fold == k])
+        np.testing.assert_array_equal(in1[k], in2[k])
+        assert not np.array_equal(t1[fold != k], t2[fold != k])               # the other folds did train on them
 
 
 def test_folds_are_per_episode_deterministic_and_cover_all():
@@ -87,7 +110,7 @@ def test_cross_fit_never_trains_on_the_scored_fold(monkeypatch):
 
     monkeypatch.setattr(fp, "fit_logistic", spy)
     monkeypatch.setattr(fp, "predict", spy_pred)
-    test, inner, info = fp.cross_fit(X, y, w, fold)
+    test, inner, info = fp.cross_fit(X, y, w > 0, fold)
     assert np.isfinite(test).all() and set(info) == set(range(5))
     for trained, scored in preds:
         assert not trained & scored                               # no model ever scores a row it was fitted on
@@ -217,3 +240,10 @@ def test_end_to_end_dev_rows_only_and_fm_rollouts_reused(tmp_path, monkeypatch):
     assert "OUTCOME" in txt and "sealed holdout is unspent" in txt and "missed/falls" in txt
     with pytest.raises(SystemExit, match="exists"):
         fp.run(wm, traces, tmp_path / "dev", tmp_path / "probe", cache)
+    again = fp.run(wm, traces, tmp_path / "dev", tmp_path / "probe2", cache, n_boot=50, previous=tmp_path / "probe")
+    assert again["previous"]["verdict"] == res["verdict"] and again["verdict"] == res["verdict"]
+    assert "A" in again["previous"]["labels"] or again["previous"]["labels"]
+    txt2 = (tmp_path / "probe2" / "probe.txt").read_text()
+    assert "OLD -> CORRECTED" in txt2 and "(was " in txt2 and " = " in txt2      # FA k/n = rate [ci] pairs
+    c = again["comparisons"][next(iter(again["comparisons"]))][0]
+    assert len(c["fa_ci"]) == 2 and all(len(x) == 2 for x in c["fa_ci"]) and c["segments"][0] > 0

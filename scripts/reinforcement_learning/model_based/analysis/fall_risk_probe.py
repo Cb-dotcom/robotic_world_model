@@ -39,6 +39,10 @@ Inputs, all known at row t (recorded rows <= t, the action applied at t, and rol
   WMD and WM differ ONLY by the disagreement inputs; WM nests KIN nests RECENT nests NOW.
 Learner (the same for every probe). L2 logistic regression, features standardized on the training rows (clipped to
   +-8 sd), class-balanced weights, L2 from L2_GRID by inner episode-level cross-validation (weighted log-loss).
+  Correction (10 Dec, after the first run; the rule is otherwise unchanged): the class-balanced weights are computed
+  inside every inner and outer fit from that fit's own training rows (the inner log-loss that picks L2 is weighted
+  from the outer fit's training rows). The first run computed them once on all rows, so held-out labels moved the
+  two weights of every fit. With --previous DIR the report prints that run's verdict and labels beside these.
 Splits (episode level). Every development episode (dev or cal split, A and C pooled) gets fold sha256("t10probe:" +
   episode key) mod 5. Outer fold k is scored by a probe fitted on the other four folds. Its alarm threshold, per batch,
   is set on the other four folds' surviving segments of that batch from inner out-of-fold scores (each inner fold
@@ -208,15 +212,21 @@ def predict(m, X):
 
 
 def train_labels(rows):
-    """Row label and class-balanced weight; weight 0 = not used for training (fall rows with WINDOW[1] < L <= FAR_ROWS)."""
+    """Row label and training use; use False = not used for training (fall rows with WINDOW[1] < L <= FAR_ROWS)."""
     fall = rows["outcome"] == "fall"
     pos = fall & (rows["lead"] >= WINDOW[0]) & (rows["lead"] <= WINDOW[1])
     neg = ~fall | (rows["lead"] > FAR_ROWS)
-    w = np.zeros(len(pos))
+    return pos.astype(float), pos | neg
+
+
+def balanced_weights(y, rows_in):
+    """Class-balanced weights from the rows in rows_in only (one fit's training rows); 0 elsewhere."""
+    w = np.zeros(len(y))
+    pos, neg = rows_in & (y == 1), rows_in & (y == 0)
     if pos.any() and neg.any():
         n = pos.sum() + neg.sum()
         w[pos], w[neg] = 0.5 * n / pos.sum(), 0.5 * n / neg.sum()
-    return pos.astype(float), w
+    return w
 
 
 def fold_of(episode_keys, k=N_FOLDS):
@@ -228,21 +238,25 @@ def _logloss(p, y, w):
     return float(-(w * (y * np.log(p) + (1 - y) * np.log(1 - p))).sum() / max(w.sum(), 1e-12))
 
 
-def cross_fit(X, y, w, fold):
+def cross_fit(X, y, use, fold):
     """Outer out-of-fold scores [R] and, per outer fold k, the inner out-of-fold scores on rows of folds != k (at the
-    chosen L2) for its thresholds. -> test [R], inner {k: [R] (nan on fold k)}, info {k: l2, coef}."""
+    chosen L2) for its thresholds. Every fit weights its own training rows only (balanced_weights).
+    -> test [R], inner {k: [R] (nan on fold k)}, info {k: l2, coef}."""
+    use = np.asarray(use, bool)
     test, inner, info = np.full(len(y), np.nan), {}, {}
     for k in np.unique(fold):
         tr_k = fold != k
         oof = {l2: np.full(len(y), np.nan) for l2 in L2_GRID}
         for j in np.unique(fold[tr_k]):
-            fit_rows = tr_k & (fold != j) & (w > 0)
+            fit_rows = tr_k & (fold != j) & use
+            w = balanced_weights(y, fit_rows)
             for l2 in L2_GRID:
                 oof[l2][fold == j] = predict(fit_logistic(X[fit_rows], y[fit_rows], w[fit_rows], l2), X[fold == j])
-        use = tr_k & (w > 0)
-        loss = {l2: _logloss(oof[l2][use], y[use], w[use]) for l2 in L2_GRID}
+        fit_k = tr_k & use
+        w = balanced_weights(y, fit_k)                                  # the outer fit's own training rows
+        loss = {l2: _logloss(oof[l2][fit_k], y[fit_k], w[fit_k]) for l2 in L2_GRID}
         best = min(L2_GRID, key=lambda l2: (loss[l2], -l2))             # ties -> the stronger penalty
-        m = fit_logistic(X[use], y[use], w[use], best)
+        m = fit_logistic(X[fit_k], y[fit_k], w[fit_k], best)
         test[fold == k] = predict(m, X[fold == k])
         inner[k] = oof[best]
         info[int(k)] = dict(l2=best, inner_logloss={str(l2): v for l2, v in loss.items()}, coef=m["w"][1:].tolist())
@@ -304,7 +318,10 @@ def metrics(alarm, rows, U, dt, W=None):
 def compare(c, r, mc, mr, dc, dr, coverage_ok):
     """One comparison of candidate c against reference r in one batch (metrics m*, draws d*)."""
     res = dict(candidate=c, reference=r, fa=[mc["fa"], mr["fa"]], warning_s=[mc["warning_s"], mr["warning_s"]],
-               det=[mc["det"], mr["det"]], missed=[mc["missed"], mr["missed"]])
+               det=[mc["det"], mr["det"]], missed=[mc["missed"], mr["missed"]],
+               fa_ci=[mc.get("fa_ci"), mr.get("fa_ci")], false_alarms=[mc.get("false_alarms"), mr.get("false_alarms")],
+               segments=[mc.get("surviving_segments"), mr.get("surviving_segments")],
+               warning_s_ci=[mc.get("warning_s_ci"), mr.get("warning_s_ci")])
     for k in ("warning_s", "det", "fa"):
         res[f"{k}_diff"] = mc[k] - mr[k]
         res[f"{k}_diff_ci"] = ur.ci(dc[k] - dr[k])
@@ -441,18 +458,19 @@ def assemble(wm, traces, dev_dir, cache, policies=None):
     return rows, blocks, fixed, meta
 
 
-def run(wm, traces, dev_dir, out, cache, policies=None, n_boot=N_BOOT):
+def run(wm, traces, dev_dir, out, cache, policies=None, n_boot=N_BOOT, previous=None):
     t0 = time.time()
     out = Path(out)
+    prev = json.loads((Path(previous) / "probe.json").read_text()) if previous else None
     if out.exists():
         raise SystemExit(f"[t10probe] {out} exists")
     rows, blocks, fixed, meta = assemble(wm, traces, dev_dir, cache, policies)
-    y, w = train_labels(rows)
+    y, use = train_labels(rows)
     fold = fold_of(rows["episode_key"])
     scores, inner, fits, names = dict(fixed), {}, {}, {}
     for g in GROUPS:
         X, names[g] = design(blocks, g)
-        scores[f"probe:{g}"], inner[f"probe:{g}"], fits[g] = cross_fit(X, y, w, fold)
+        scores[f"probe:{g}"], inner[f"probe:{g}"], fits[g] = cross_fit(X, y, use, fold)
         print(f"[t10probe] probe {g}: {X.shape[1]} inputs, L2 by fold {[fits[g][k]['l2'] for k in sorted(fits[g])]}",
               flush=True)
     res, alarm = evaluate(rows, scores, fold, inner, meta["dt"], n_boot)
@@ -466,13 +484,20 @@ def run(wm, traces, dev_dir, out, cache, policies=None, n_boot=N_BOOT):
                model=meta["rep"]["model"], rule=meta["rule"], traces=meta["traces"], rows_sha256_dev_run=meta["rows_sha"],
                dev_report_sha256=ur.sha256(Path(dev_dir) / "replay_dev.json"), pairing=meta["pairing"], step_dt=meta["dt"],
                episodes=eps, splits_read=sorted(np.unique(rows["split"]).tolist()),
-               train_rows=dict(positive=int((y * (w > 0)).sum()), negative=int(((1 - y) * (w > 0)).sum()),
-                               unused=int((w == 0).sum())),
+               train_rows=dict(positive=int((y * use).sum()), negative=int(((1 - y) * use).sum()),
+                               unused=int((~use).sum())),
                folds={str(k): int(len(np.unique(rows["episode"][fold == k]))) for k in range(N_FOLDS)},
                fits={g: dict(inputs=names[g], folds=fits[g]) for g in GROUPS}, policies=meta["policies"],
                code_sha256=ur.sha256(__file__), wall_s=round(time.time() - t0, 1))
+    if prev is not None:
+        if prev.get("rows_sha256_dev_run") != res["rows_sha256_dev_run"] or prev.get("model", {}).get("sha256") != res["model"]["sha256"]:
+            raise SystemExit("[t10probe] --previous is a run on other rows or another model")
+        res["previous"] = dict(dir=str(previous), sha256=ur.sha256(Path(previous) / "probe.json"),
+                               code_sha256=prev.get("code_sha256"), verdict=prev["verdict"],
+                               labels={b: {f"{c['candidate']} - {c['reference']}": c["label"] for c in v}
+                                       for b, v in prev["comparisons"].items()})
     out.mkdir(parents=True)
-    np.savez(out / "probe_rows.npz", fold=fold, label=y, train_weight=w,
+    np.savez(out / "probe_rows.npz", fold=fold, label=y, train_use=use,
              **{f"row/{k}": v for k, v in rows.items() if isinstance(v, np.ndarray)},
              **{f"score/{k}": v for k, v in scores.items()}, **{f"alarm/{k}": v for k, v in alarm.items()})
     (out / "probe.json").write_text(json.dumps(ur._safe(res), indent=1))
@@ -485,6 +510,7 @@ def run(wm, traces, dev_dir, out, cache, policies=None, n_boot=N_BOOT):
 def report_text(res):
     f = ur._f
     ci = lambda c: f"[{f(c[0])}, {f(c[1])}]"                                      # noqa: E731
+    prev = res.get("previous", {}).get("labels")
     L = [f"T10 FALL-RISK PROBE  {res['kind']}", f"model {res['model']['sha256'][:12]}  rows {res['rows_sha256_dev_run'][:12]}"
          f"  splits read {res['splits_read']}  step {res['step_dt']} s  window {res['design']['window_rows']} rows",
          f"episodes {json.dumps(res['episodes'])}  train rows {json.dumps(res['train_rows'])}"]
@@ -498,10 +524,14 @@ def report_text(res):
             L.append(f"  {name:16s} {m['missed']:3d}/{m['fall_units']:<3d}       {f(m['det'])}  {f(m['warning_s'])} "
                      f"{ci(m['warning_s_ci']):18s} {f(m['lead_median_detected_s'])}       {f(m['fa'])} {ci(m['fa_ci']):18s}"
                      f" {f(m['fa_episode'])}  {f(m['early_alarm_fall_episodes'])}  {f(m['auroc'])}")
-        L.append("  comparisons (candidate - reference): d warning s [95%], d det, FA cand / ref -> label")
+        L.append("  comparisons (candidate - reference): d warning s [95%], d det | FA candidate k/n = rate [95%] /"
+                 " reference k/n = rate [95%], d FA [95%] -> label" + ("  (previous run's label)" if prev else ""))
         for c in res["comparisons"][b]:
+            fa = " / ".join(f"{c['false_alarms'][i]}/{c['segments'][i]} = {f(c['fa'][i])} {ci(c['fa_ci'][i])}"
+                            for i in (0, 1))
+            old = f"  (was {prev[b].get(c['candidate'] + ' - ' + c['reference'], '-')})" if prev else ""
             L.append(f"    {c['candidate']:12s} - {c['reference']:14s} {f(c['warning_s_diff'])} {ci(c['warning_s_diff_ci'])}"
-                     f"  {f(c['det_diff'])}  {f(c['fa'][0])} / {f(c['fa'][1])} -> {c['label']}")
+                     f"  {f(c['det_diff'])} | FA {fa}, d {f(c['fa_diff'])} {ci(c['fa_diff_ci'])} -> {c['label']}{old}")
         L.append("  matched rate (secondary, thresholds on these segments): d warning s / d det")
         for k, v in res["matched_rate"][b].items():
             L.append(f"    {k:30s} {f(v['warning_s_diff'])} / {f(v['det_diff'])}  (FA {f(v['fa'][0])} / {f(v['fa'][1])})")
@@ -510,6 +540,12 @@ def report_text(res):
     for x, lab in v["Q1"].items():
         L.append(f"[t10probe] Q1 {x}: {lab}")
     L.append(f"[t10probe] Q2 disagreement (probe:WMD vs probe:WM): {v['Q2']}")
+    if "previous" in res:
+        pv = res["previous"]["verdict"]
+        L.append(f"[t10probe] previous run {res['previous']['dir']} (weights on all rows): "
+                 + "; ".join(f"Q1 {x} {pv['Q1'][x]}" for x in v["Q1"]) + f"; Q2 {pv['Q2']}; OUTCOME {pv['OUTCOME']}")
+        L.append(f"[t10probe] OLD -> CORRECTED: OUTCOME {pv['OUTCOME']} -> {v['OUTCOME']}; Q2 {pv['Q2']} -> {v['Q2']}; "
+                 + "; ".join(f"Q1 {x} {pv['Q1'][x]} -> {v['Q1'][x]}" for x in v["Q1"]))
     L.append(f"[t10probe] OUTCOME {v['OUTCOME']} (development data only; the T15 sealed holdout is unspent)")
     return "\n".join(L)
 
@@ -523,10 +559,11 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--policy", action="append", default=[], metavar="NAME=PATH")
     p.add_argument("--n-boot", type=int, default=N_BOOT)
+    p.add_argument("--previous", type=Path, help="an earlier probe output folder of this model, for old vs corrected")
     a = p.parse_args(argv)
     traces = [tuple(x.split("=", 1)) for x in a.trace]
     pols = dict(x.split("=", 1) for x in a.policy)
-    run(a.wm, traces, a.dev, a.out, a.cache, pols, a.n_boot)
+    run(a.wm, traces, a.dev, a.out, a.cache, pols, a.n_boot, a.previous)
     return 0
 
 
