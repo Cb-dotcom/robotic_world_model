@@ -24,7 +24,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import go2_bag as g  # noqa: E402
-from t11_v_check import find_walk  # noqa: E402
+from t11_v_check import find_walk, still_pose  # noqa: E402
 
 LEVER = np.array([0.28945, 0.0, -0.046825])  # tf_static base -> radar translation (m, base frame)
 # Point-LIO pose age at arrival: yaw rate vs /lowstate gyro on turn_1 / turn_2 gave 58 / 52 ms.
@@ -275,13 +275,19 @@ def ramp_lag(t_ref, v_ref, t_x, v_x, win, smooth_s=0.2):
     return cross(b, True) - cross(a, True), cross(b, False) - cross(a, False)
 
 
-def integrate_xy(t, v_body, yaw_t, yaw, win) -> float:
-    """Straight-line displacement over win from body velocity rotated by yaw (m)."""
+def integrate_xy(t, v_body, yaw_t, yaw, win, lever=np.zeros(3)) -> float:
+    """Straight-line displacement over win from base body velocity rotated by yaw (m).
+
+    lever != 0: displacement of that body point instead of the base centre (adds the arm's
+    rotation between the window ends; LEVER gives the lidar point, where the tape was read).
+    """
     m = (t >= win[0]) & (t <= win[1])
     th = np.interp(t[m], yaw_t, yaw)
     vw = np.stack([np.cos(th) * v_body[m, 0] - np.sin(th) * v_body[m, 1],
                    np.sin(th) * v_body[m, 0] + np.cos(th) * v_body[m, 1]], 1)
-    return float(np.hypot(*np.trapezoid(vw, t[m], axis=0)))
+    d = np.trapezoid(vw, t[m], axis=0)
+    arm = lambda a: np.array([np.cos(a) * lever[0] - np.sin(a) * lever[1], np.sin(a) * lever[0] + np.cos(a) * lever[1]])
+    return float(np.hypot(*(d + arm(th[-1]) - arm(th[0]))))
 
 
 # Causal variants, gains picked on the five walks that do not count (w030_1, w030_2, w045_1,
@@ -304,11 +310,17 @@ def walk_eval(d: dict, tape_m: float | None, variants: dict = VARIANTS) -> dict:
     s, e, n = find_walk(ts, np.hypot(vs[:, 0], vs[:, 1]), 0.1, 0.5)
     win = (ts[s] - 1.0, ts[e - 1] + 1.0)
     yaw_imu = yaw_of(quat_rot(ls.cols["quaternion"]))
-    disp_pl = float(np.hypot(*(np.median(pb[(tv > win[0] - 0.5) & (tv < win[0])], 0)
-                               - np.median(pb[(tv > win[1]) & (tv < win[1] + 0.5)], 0))[:2]))
-    out = {"walk_s": float(ts[e - 1] - ts[s]), "walks_in_bag": n, "tape_m": tape_m, "pointlio_base_disp_m": disp_pl,
+    pl_lidar = d[PL_TOPIC].cols["position"]
+
+    def still_disp(p):  # as t11_v_check: 0.5 s still poses at the walk edges, receive clock
+        return float(np.hypot(*(still_pose(tavail, p, ts[s], 0.5, True)[0]
+                                - still_pose(tavail, p, ts[e - 1], 0.5, False)[0])[:2]))
+    # 11 Dec rule (decisions-log 13:48): the counting walks' tape was read under the lidar
+    out = {"walk_s": float(ts[e - 1] - ts[s]), "walks_in_bag": n, "tape_m": tape_m,
+           "pointlio_lidar_disp_m": still_disp(pl_lidar), "pointlio_base_disp_m": still_disp(pb),
            "vs_ref": {"sportmodestate": metrics(tv, v_ref, ts, vs, win)},
-           "disp_m": {"sportmodestate": integrate_xy(ts, vs, tl, yaw_imu, win)}}
+           "disp_m": {"sportmodestate": integrate_xy(ts, vs, tl, yaw_imu, win)},
+           "disp_lidar_m": {"sportmodestate": integrate_xy(ts, vs, tl, yaw_imu, win, LEVER)}}
     steps = np.arange(tl[0], tl[-1], STEP_S)
     for name, gk in variants.items():
         gk = dict(gk)
@@ -317,11 +329,12 @@ def walk_eval(d: dict, tape_m: float | None, variants: dict = VARIANTS) -> dict:
                             tavail, tv, tstamp, pb, R, drive=drive, **gk)
         out["vs_ref"][name] = metrics(tv, v_ref, steps, v, win)
         out["disp_m"][name] = integrate_xy(steps, v, tl, yaw_imu, win)
+        out["disp_lidar_m"][name] = integrate_xy(steps, v, tl, yaw_imu, win, LEVER)
     return out
 
 
 def read_sheet(path) -> dict[str, float]:
-    """walk -> tape straight-line distance (m) for rows that count."""
+    """walk -> tape straight-line distance (m) for rows that count (read under the lidar)."""
     out = {}
     with open(path) as fh:
         for r in csv.DictReader(fh):
@@ -345,11 +358,13 @@ def print_bag(b: str, rep: dict) -> None:
               f"(max {t['base_tf_lever']['max_excursion_cm']:.1f}); fitted arm ahead/left {t['fitted_arm_ahead_left_cm']} cm")
     if "walk" in rep:
         w = rep["walk"]
-        print(f"{b:8s} walk {w['walk_s']:.1f} s, tape {w['tape_m']:.3f} m, Point-LIO base {w['pointlio_base_disp_m']:.3f} m")
+        print(f"{b:8s} walk {w['walk_s']:.1f} s, tape (under lidar) {w['tape_m']:.3f} m, Point-LIO lidar point "
+              f"{w['pointlio_lidar_disp_m']:.3f} m, base point {w['pointlio_base_disp_m']:.3f} m")
         for name, mt in w["vs_ref"].items():
             print(f"{b:8s}   {name:15s} vs PL ref: rmse vx/vy {mt['rmse_vx_vy']} 1s {mt['rmse_1s_vx_vy']} bias {mt['bias_vx_vy']}"
                   f" lag rise/fall {mt['lag_rise_ms']:+.0f}/{mt['lag_fall_ms']:+.0f} ms vx ratio {mt['vx_ratio']:.3f}"
-                  f" | disp {w['disp_m'][name]:.3f} m ({w['disp_m'][name] / w['tape_m']:.3f} of tape)")
+                  f" | lidar-point disp {w['disp_lidar_m'][name]:.3f} m ({w['disp_lidar_m'][name] / w['tape_m']:.3f} of tape),"
+                  f" base point {w['disp_m'][name]:.3f} m")
 
 
 def main(argv=None) -> int:

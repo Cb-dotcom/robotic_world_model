@@ -10,7 +10,7 @@ Base procedure: `t11_lab_2026-12-10.md` (slot, safety, 80 °C limit, Wi-Fi check
 - `/sportmodestate` velocity rises 80–380 ms and falls 220–340 ms before Point-LIO's base velocity on all five measured walks.
 - Point-LIO rotation is about 55 ms behind the `/lowstate` gyro. Its translation onset is later still, and it overshoots (about 0.45 m/s at a 0.30 m/s command).
 - The bags alone cannot tell whether Unitree's estimator anticipates the motion or Point-LIO lags it.
-- The tape was read at the front-left foot. Point-LIO tracks the lidar, which is about 29 cm ahead of the base centre. With 20–25° of yaw drift per walk, these points travel different distances.
+- On 11 Dec the counting walks were read at a floor mark under the lidar (decisions-log 11 Dec 13:48); only w030_1, w030_2 and w045_1 used the front-left foot. Keep the lidar point, but make the mark a plumbed cross and the reading one straight pull read by a second person: the along + lateral pair of readings is where v030_2's 5.7 % miss most likely came from.
 - The header clock steps by up to ±150 ms between bags and slews by up to ±40 ms/min within a bag. The `/lowstate` tick stays within about ±1 ms/min of the Jetson receive clock.
 
 ## 1. Before leaving
@@ -40,7 +40,7 @@ The **tap**: the robot stands still under `mcf`. The second person gives one fir
 
 ## 4. Fresh displacement set (frozen V rule: 3 runs at 0.30 m/s, 3 at 0.45 m/s)
 
-Each mark is the floor point plumbed from the target on the lidar dome. The tape then measures the same point Point-LIO tracks, and no lever arm or lateral reading is needed.
+Each mark is the floor point plumbed from the target on the lidar dome, the point Point-LIO tracks (as on 11 Dec), now with a plumb bob and one straight pull instead of an along + lateral pair.
 
 - [ ] Robot standing at the start, aligned with the line. Hang the plumb bob from the lidar target. The second person marks a **floor cross** under it, initialled with the run ID.
 - [ ] Record: tap, 3 s still, walk, ≥2 s still, tap (§3).
@@ -48,7 +48,7 @@ Each mark is the floor point plumbed from the target on the lidar dome. The tape
 - [ ] **One straight tape pull from start cross to end cross.** The second person holds the zero on the start cross. The reader reads at the end cross, to the mm. Pull a second time and read again. Write both.
 - [ ] Write down: run ID, set speed, both readings, the robot's heading change if easy (a set square against two floor marks), max motor temperature, and any stop. Keep every bag, including spoiled attempts.
 - [ ] Remove or strike out the crosses before the next run so the next marks cannot be confused.
-- [ ] Optional, same walks: also read the front-left foot along/lateral as on 10–11 Dec, for continuity with the old set.
+- [ ] Optional, same walks: also read the along/lateral pair under the lidar as on 11 Dec, to compare it with the straight pull.
 
 | Run | Set m/s | Pull 1, m | Pull 2, m | Heading change | Taps seen in bag? | Max temp | Listed? Reason if spoiled |
 |---|---:|---:|---:|---|---|---|---|

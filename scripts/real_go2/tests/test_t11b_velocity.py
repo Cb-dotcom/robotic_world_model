@@ -141,3 +141,12 @@ def test_read_sheet_counts_only(tmp_path):
     p.write_text("walk,set_speed_mps,forward_cm,sideways_left_cm,counts,note\n"
                  "a,0.3,300,400,yes,\nb,0.3,,,no,not measured\n")
     assert bv.read_sheet(p) == {"a": 5.0}
+
+
+def test_integrate_xy_lidar_point_of_turn_in_place():
+    t = np.arange(0, 10, 0.01)
+    yaw = np.linspace(0, np.pi / 2, len(t))
+    v = np.zeros((len(t), 3))  # base centre still while turning 90 deg
+    assert bv.integrate_xy(t, v, t, yaw, (0, 10)) < 1e-12
+    arm = np.hypot(*bv.LEVER[:2])
+    assert abs(bv.integrate_xy(t, v, t, yaw, (0, 10), bv.LEVER) - np.sqrt(2) * arm) < 1e-6
