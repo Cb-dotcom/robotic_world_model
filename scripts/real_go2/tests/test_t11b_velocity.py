@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""T11b base velocity: synthetic signals with known answers."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import t11_base_velocity as bv  # noqa: E402
+
+
+def rz(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    R = np.zeros((len(yaw), 3, 3))
+    R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1], R[:, 2, 2] = c, -s, s, c, 1
+    return R
+
+
+def quat_z(yaw):
+    return np.stack([np.cos(yaw / 2), 0 * yaw, 0 * yaw, np.sin(yaw / 2)], 1)
+
+
+def test_quat_rot_matches_yaw():
+    y = np.array([0.0, 0.7, -2.0])
+    assert np.allclose(bv.quat_rot(quat_z(y)), rz(y))
+    assert np.allclose(bv.yaw_of(rz(y)), np.unwrap(y))
+
+
+def test_clock_stats_offset_and_drift():
+    ref = np.arange(0, 60e9, 1e7).astype(np.int64)  # 60 s at 100 Hz
+    recv = ref + (50e6 + 2e6 * ref / 60e9).astype(np.int64)  # +50 ms, +2 ms over the minute
+    c = bv.clock_stats(recv, ref)
+    assert abs(c["median_ms"] - 51.0) < 0.05 and abs(c["drift_ms_per_min"] - 2.0) < 0.01
+
+
+def test_lag_xcorr_recovers_delay():
+    t = np.arange(0, 20, 0.001)
+    a = np.sin(2 * np.pi * 0.7 * t) + 0.5 * np.sin(2 * np.pi * 1.9 * t)
+    tb = t[::67]  # ~15 Hz samples of the same signal 55 ms later
+    b = np.interp(tb - 0.055, t, a)
+    lag, r = bv.lag_xcorr(t, a, tb, b)
+    assert abs(lag - 0.055) < 0.003 and r > 0.99
+
+
+def test_rolling_min_is_causal():
+    x = np.array([5.0, 3.0, 4.0, 9.0, 1.0, 7.0])
+    assert bv.rolling_min(x, 2).tolist() == [5, 3, 3, 4, 1, 1]
+
+
+def test_turn_in_place_base_still_and_arm_fitted():
+    yaw = np.linspace(0, np.pi, 200)
+    R = rz(yaw)
+    centre = np.array([1.0, -2.0, 0.3])
+    p_lidar = centre + R @ bv.LEVER
+    assert np.allclose(bv.lidar_to_base(p_lidar, R), centre)
+    c, arm, rms = bv.fit_lever_xy(p_lidar, yaw)
+    assert np.allclose(c, centre[:2]) and np.allclose(arm, bv.LEVER[:2]) and rms < 1e-9
+
+
+def test_pl_valid_time_tracks_offset_step():
+    stamp = np.arange(100) * 67_000_000 + 10**18
+    jitter = np.tile([5, 0, 20, 2], 25) * 1_000_000
+    off = np.where(np.arange(100) < 50, 100_000_000, -50_000_000)  # clock step mid-bag
+    recv = stamp + off + jitter
+    tv = bv.pl_valid_time(recv, stamp, t0_ns=stamp[0], n=4, lag=0.055)
+    true = (stamp - stamp[0]) * 1e-9 + off * 1e-9 - 0.055
+    assert np.allclose(tv[4:50], true[4:50]) and np.allclose(tv[54:], true[54:])
+
+
+def test_reference_velocity_in_body_frame():
+    t = np.arange(50) * 0.067
+    yaw = np.full(50, np.pi / 2)  # body x = world y
+    pb = np.stack([0 * t, 0.3 * t, 0 * t], 1)
+    v = bv.reference_velocity(t, pb, rz(yaw))
+    assert np.allclose(v[2:-2], [0.3, 0, 0]) and np.isnan(v[:2]).all()
+
+
+def _walk(seed=0):
+    """Ramp 0 -> 0.4 m/s along body x (yaw 0.3 rad), IMU at 500 Hz, Point-LIO at 15 Hz."""
+    rng = np.random.default_rng(seed)
+    T = np.arange(0, 12, 0.002)
+    vel = np.clip((T - 3) / 2, 0, 1) * 0.4
+    pos = np.cumsum(vel) * 0.002
+    acc_x = np.gradient(vel, T)
+    yaw = 0.3
+    imu = dict(imu_t=T, acc=np.stack([acc_x, 0 * T, 0 * T + bv.GRAVITY], 1) + [0.05, 0, 0],  # 0.05 bias
+               gyro=np.zeros((len(T), 3)), quat=quat_z(np.full(len(T), 0.0)))
+    st = np.arange(0.05, 12, 0.067)
+    lag = 0.055
+    x = np.interp(st, T, pos)
+    pb = np.stack([np.cos(yaw) * x, np.sin(yaw) * x, 0 * x], 1) + rng.normal(0, 0.0005, (len(st), 3))
+    pl = dict(pl_avail=st + lag, pl_valid=st, pl_stamp_s=st, pb=pb, R_pl=rz(np.full(len(st), yaw)))
+    return T, vel, imu, pl
+
+
+def test_causal_velocity_tracks_ramp():
+    T, vel, imu, pl = _walk()
+    steps = np.arange(0, 12, 0.02)
+    true = np.interp(steps, T, vel)
+    hold = bv.causal_velocity(steps, **imu, **pl, **bv.VARIANTS["pl_hold"])
+    fused = bv.causal_velocity(steps, **imu, **pl, **bv.VARIANTS["imu_pl"])
+    late = steps > 8  # steady 0.4 m/s
+    assert abs(hold[late, 0].mean() - 0.4) < 0.01 and abs(hold[late, 1]).max() < 0.05
+    assert abs(fused[late, 0].mean() - 0.4) < 0.01  # accel bias removed
+    ramp = (steps > 3.5) & (steps < 4.5)
+    # the hold is ~0.055 + 0.034 + ~0.034 s behind; IMU propagation must lag less on the ramp
+    assert np.abs(fused[ramp, 0] - true[ramp]).mean() < np.abs(hold[ramp, 0] - true[ramp]).mean()
+
+
+def test_causal_velocity_uses_no_future_data():
+    T, vel, imu, pl = _walk()
+    steps = np.arange(0, 12, 0.02)
+    a = bv.causal_velocity(steps, **imu, **pl, **bv.VARIANTS["imu_pl"])
+    cut = 6.0
+    imu2 = dict(imu, acc=np.where((imu["imu_t"] > cut)[:, None], 50.0, imu["acc"]))
+    pl2 = dict(pl, pb=np.where((pl["pl_avail"] > cut)[:, None], 99.0, pl["pb"]))
+    b = bv.causal_velocity(steps, **imu2, **pl2, **bv.VARIANTS["imu_pl"])
+    assert np.array_equal(a[steps <= cut], b[steps <= cut]) and not np.array_equal(a, b)
+
+
+def test_causal_velocity_sport_drive_removes_scale():
+    T, vel, imu, pl = _walk()
+    steps = np.arange(0, 12, 0.02)
+    drive = (T, np.stack([0.85 * vel, 0 * T, 0 * T], 1))  # reads 15 % short
+    v = bv.causal_velocity(steps, **imu, **pl, kp=1.0, ki=0.0, drive=drive)
+    assert abs(v[steps > 8, 0].mean() - 0.4) < 0.01
+
+
+def test_ramp_lag_of_shifted_walk():
+    t = np.arange(0, 20, 0.02)
+    v = np.clip((t - 5) / 0.5, 0, 1) * np.clip((15 - t) / 0.5, 0, 1) * 0.3
+    v[::40] += 0.3  # single-sample spikes must not count as the start
+    rise, fall = bv.ramp_lag(t, v, t + 0.12, v, (3.0, 17.0))
+    assert abs(rise - 0.12) < 0.021 and abs(fall - 0.12) < 0.021
+
+
+def test_read_sheet_counts_only(tmp_path):
+    p = tmp_path / "s.csv"
+    p.write_text("walk,set_speed_mps,forward_cm,sideways_left_cm,counts,note\n"
+                 "a,0.3,300,400,yes,\nb,0.3,,,no,not measured\n")
+    assert bv.read_sheet(p) == {"a": 5.0}

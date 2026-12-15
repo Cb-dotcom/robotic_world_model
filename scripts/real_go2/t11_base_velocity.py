@@ -1,0 +1,380 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""T11b (issue #11): base velocity from the 11 Dec lab bags. Off-robot, CPU only.
+
+1. Clocks: per topic, receive time minus header stamp (or /lowstate tick), its spread and
+   its drift within the bag; plus the motion lag of each source behind the /lowstate gyro
+   (yaw-rate cross-correlation). Offsets are descriptive, not sensor latency.
+2. Frames: Point-LIO's pose is the lidar point, LEVER ahead/below the base centre
+   (tf_static base -> radar). p_base = p_lidar - R lever.
+3. A causal 50 Hz body-frame velocity: /lowstate IMU propagation corrected by
+   Point-LIO base displacements (delayed-interval update), compared with a non-causal
+   Point-LIO reference and with /sportmodestate velocity.
+
+Run: python t11_base_velocity.py BAG_DIR --sheet walk_sheet.csv [--json out.json]
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import go2_bag as g  # noqa: E402
+from t11_v_check import find_walk  # noqa: E402
+
+LEVER = np.array([0.28945, 0.0, -0.046825])  # tf_static base -> radar translation (m, base frame)
+# Point-LIO pose age at arrival: yaw rate vs /lowstate gyro on turn_1 / turn_2 gave 58 / 52 ms.
+PL_LAG_S = 0.055
+GRAVITY = 9.81
+STEP_S = 0.02  # 50 Hz policy step
+PL_TOPIC, UO_TOPIC, SP_TOPIC, LS_TOPIC = (
+    "/state_estimation_at_scan", "/utlidar/robot_odom", "/sportmodestate", "/lowstate")
+
+
+# --- small helpers -------------------------------------------------------------
+def quat_rot(q_wxyz: np.ndarray) -> np.ndarray:
+    """(n,4) w,x,y,z -> (n,3,3) body-to-world rotation."""
+    w, x, y, z = np.asarray(q_wxyz, dtype=np.float64).T
+    return np.stack([
+        np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
+    ], -2)
+
+
+def yaw_of(R: np.ndarray) -> np.ndarray:
+    return np.unwrap(np.arctan2(R[:, 1, 0], R[:, 0, 0]))
+
+
+def rolling_min(x: np.ndarray, n: int) -> np.ndarray:
+    """Causal: min of the last n values (current included)."""
+    return np.array([x[max(0, i - n + 1):i + 1].min() for i in range(len(x))])
+
+
+def clock_stats(recv_ns: np.ndarray, ref_ns: np.ndarray) -> dict:
+    """recv - ref in ms: median, 5/95 % spread, linear drift over the bag (ms/min)."""
+    off = (np.asarray(recv_ns, np.int64) - np.asarray(ref_ns, np.int64)) * 1e-6
+    t = (recv_ns - recv_ns[0]) * 1e-9
+    drift = float(np.polyfit(t, off, 1)[0] * 60) if t[-1] > 1 else float("nan")
+    med = float(np.median(off))
+    return {"median_ms": med, "p5_ms": float(np.percentile(off, 5)) - med,
+            "p95_ms": float(np.percentile(off, 95)) - med, "drift_ms_per_min": drift,
+            "dur_s": float(t[-1]), "n": int(len(off))}
+
+
+def lag_xcorr(ta, a, tb, b, maxlag=0.3, dt=0.002):
+    """Delay of signal b behind a (s) by normalized cross-correlation, and its peak r."""
+    grid = np.arange(max(ta[0], tb[0]) + maxlag, min(ta[-1], tb[-1]) - maxlag, dt)
+    A = np.interp(grid, ta, a)
+    lags = np.arange(-maxlag, maxlag + dt / 2, dt)
+    c = np.array([np.corrcoef(A, np.interp(grid + L, tb, b))[0, 1] for L in lags])
+    c = np.nan_to_num(c, nan=-1.0)
+    i = int(np.argmax(c))
+    L = lags[i]
+    if 0 < i < len(c) - 1 and (den := c[i - 1] - 2 * c[i] + c[i + 1]) != 0:
+        L += dt * 0.5 * (c[i - 1] - c[i + 1]) / den
+    return float(L), float(c[i])
+
+
+def boxcar(x: np.ndarray, n: int) -> np.ndarray:
+    return np.convolve(x, np.ones(n) / n, "same")
+
+
+# --- frames ----------------------------------------------------------------------
+def lidar_to_base(p: np.ndarray, R: np.ndarray, lever: np.ndarray = LEVER) -> np.ndarray:
+    """Point-LIO lidar position -> base-centre position (world)."""
+    return p - R @ lever
+
+
+def fit_lever_xy(p: np.ndarray, yaw: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fit p = c + Rz(yaw) a (planar): fixed centre c, arm a in the yawing frame. rms in m."""
+    n = len(yaw)
+    M = np.zeros((2 * n, 4))
+    M[:n, 0] = 1
+    M[n:, 1] = 1
+    M[:n, 2], M[:n, 3] = np.cos(yaw), -np.sin(yaw)
+    M[n:, 2], M[n:, 3] = np.sin(yaw), np.cos(yaw)
+    rhs = np.r_[p[:, 0], p[:, 1]]
+    x = np.linalg.lstsq(M, rhs, rcond=None)[0]
+    return x[:2], x[2:], float(np.sqrt(np.mean((M @ x - rhs) ** 2)))
+
+
+def pl_valid_time(recv_ns, stamp_ns, t0_ns, n=30, lag=PL_LAG_S) -> np.ndarray:
+    """Point-LIO time of validity on the receive clock (s from t0), causal.
+
+    Header stamps are on a clock that steps/slews against the Jetson clock, so the offset is
+    tracked by the running minimum of recv - stamp; lag is the calibrated pose age.
+    """
+    off = (np.asarray(recv_ns, np.int64) - np.asarray(stamp_ns, np.int64)) * 1e-9
+    return (np.asarray(stamp_ns, np.int64) - t0_ns) * 1e-9 + rolling_min(off, n) - lag
+
+
+def reference_velocity(t: np.ndarray, pb: np.ndarray, R: np.ndarray, half: int = 2) -> np.ndarray:
+    """Non-causal body-frame base velocity: centred difference over +-half scans."""
+    v = np.full_like(pb, np.nan)
+    i = np.arange(half, len(t) - half)
+    vw = (pb[i + half] - pb[i - half]) / (t[i + half] - t[i - half])[:, None]
+    v[i] = np.einsum("nji,nj->ni", R[i], vw)
+    return v
+
+
+# --- causal estimator -------------------------------------------------------------
+def causal_velocity(t_steps, imu_t, acc, gyro, quat, pl_avail, pl_valid, pl_stamp_s, pb, R_pl,
+                    kp=0.25, ki=0.02, max_gap_s=0.2, imu=True, drive=None):
+    """Body-frame base velocity at each step from data received up to that step only.
+
+    Propagation: v' = f + R^T g - w x v - b with the mean /lowstate IMU sample of the step.
+    Update, per new Point-LIO message j: z = mean body velocity over [valid_{j-1}, valid_j]
+    from the base displacement; the innovation against the stored estimate over the same
+    interval corrects v (kp), the history after valid_j (kp) and the accel bias b (ki).
+    imu=False: no propagation (kp=1 is a hold of the last Point-LIO interval velocity).
+    drive=(t, v): propagate with the step change of another body velocity (e.g. /sportmodestate)
+    instead of the IMU; the Point-LIO update then removes its scale error and offset.
+    """
+    n = len(t_steps)
+    v_out = np.zeros((n, 3))
+    v, b = np.zeros(3), np.zeros(3)
+    Rimu = quat_rot(quat)
+    gw = np.array([0.0, 0.0, -GRAVITY])
+    i_imu, j_pl = 0, 1
+    hist_t, hist_v = np.full(n, np.inf), np.zeros((n, 3))
+    f, w, Rk = np.zeros(3), np.zeros(3), np.eye(3)
+    for k, tk in enumerate(t_steps):
+        i1 = np.searchsorted(imu_t, tk, side="right")
+        if i1 > i_imu:  # else stale: keep last sample
+            f, w, Rk = acc[i_imu:i1].mean(0), gyro[i_imu:i1].mean(0), Rimu[i1 - 1]
+            i_imu = i1
+        if k and drive is not None:
+            i0, i1d = (np.searchsorted(drive[0], x, side="right") - 1 for x in (t_steps[k - 1], tk))
+            if i0 >= 0:
+                v = v + drive[1][i1d] - drive[1][i0]
+        elif k and imu:
+            dt = tk - t_steps[k - 1]
+            v = v + dt * (f + Rk.T @ gw - np.cross(w, v) - b)
+        hist_t[k], hist_v[k] = tk, v
+        while j_pl < len(pl_avail) and pl_avail[j_pl] <= tk:
+            a, c = j_pl - 1, j_pl
+            j_pl += 1
+            dts = pl_stamp_s[c] - pl_stamp_s[a]
+            if not 0 < dts <= max_gap_s:
+                continue
+            z = 0.5 * (R_pl[a] + R_pl[c]).transpose() @ ((pb[c] - pb[a]) / dts)
+            m = (hist_t[:k + 1] > pl_valid[a]) & (hist_t[:k + 1] <= pl_valid[c])
+            if not m.any():
+                continue
+            e = z - hist_v[:k + 1][m].mean(0)
+            v = v + kp * e
+            hist_v[:k + 1][hist_t[:k + 1] > pl_valid[c]] += kp * e
+            b = b - ki * e
+        v_out[k] = v
+    return v_out
+
+
+# --- per-bag analysis -------------------------------------------------------------
+def load(bag: str | Path) -> dict:
+    info = g.topic_info(bag)
+    return {tp: g.read_topic(bag, tp) for tp in (PL_TOPIC, UO_TOPIC, SP_TOPIC, LS_TOPIC, "/api/sport/request")
+            if info.get(tp, (None, 0))[1] > 0}
+
+
+def clocks(d: dict) -> dict:
+    out = {}
+    for tp in (PL_TOPIC, UO_TOPIC, SP_TOPIC):
+        if tp in d:
+            out[tp] = clock_stats(d[tp].t_ns, d[tp].cols["stamp_ns"])
+    if LS_TOPIC in d:
+        ls = d[LS_TOPIC]
+        out["/lowstate tick"] = clock_stats(ls.t_ns, ls.cols["tick"].astype(np.int64) * 1_000_000)
+        out["/lowstate tick"]["median_ms"] = None  # tick origin is arbitrary
+        if PL_TOPIC in d and SP_TOPIC in d:
+            # motion lags behind the gyro (receive clock); valid only when the robot turns or walks
+            t0 = ls.t_ns[0]
+            tl = (ls.t_ns - t0) * 1e-9
+            gz = boxcar(ls.cols["gyroscope"][:, 2], 68)  # ~ one lidar scan
+            lags = {}
+            for tp in (PL_TOPIC, UO_TOPIC):
+                o = d[tp]
+                tr = (o.t_ns - t0) * 1e-9
+                lags[tp + " recv"] = lag_xcorr(tl, gz, tr, np.gradient(yaw_of(quat_rot(o.cols["quat_wxyz"])), tr))
+            pl = d[PL_TOPIC]
+            tv = pl_valid_time(pl.t_ns, pl.cols["stamp_ns"], t0, lag=0.0)
+            lags[PL_TOPIC + " stamp+runmin"] = lag_xcorr(tl, gz, tv, np.gradient(yaw_of(quat_rot(pl.cols["quat_wxyz"])), tv))
+            sp = d[SP_TOPIC]
+            lags[SP_TOPIC + " yaw_speed recv"] = lag_xcorr(tl, gz, (sp.t_ns - t0) * 1e-9, boxcar(sp.cols["yaw_speed"], 34))
+            out["motion_lag_vs_gyro_s_r"] = lags
+    return out
+
+
+def pl_base(d: dict, t0_ns: int, lever=LEVER):
+    pl = d[PL_TOPIC]
+    R = quat_rot(pl.cols["quat_wxyz"])
+    pb = lidar_to_base(pl.cols["position"], R, lever)
+    tv = pl_valid_time(pl.t_ns, pl.cols["stamp_ns"], t0_ns)
+    return tv, (pl.t_ns - t0_ns) * 1e-9, (pl.cols["stamp_ns"] - pl.cols["stamp_ns"][0]) * 1e-9, pb, R
+
+
+def turn_check(d: dict) -> dict:
+    """Turn in place: how far the lidar point and the base centre move; fitted arm."""
+    rq = d["/api/sport/request"]
+    m = rq.cols["api_id"] == g.SPORT_API_MOVE
+    t0c, t1c = rq.t_ns[m][0], rq.t_ns[m][-1]
+    pl = d[PL_TOPIC]
+    t = pl.t_ns
+    R = quat_rot(pl.cols["quat_wxyz"])
+    yaw = yaw_of(R)
+    before, after = t < t0c, t > t1c + 1.5e9
+    sel = (t > t0c - 0.5e9) & (t < t1c + 1.5e9)
+    out = {"turn_deg": float(np.degrees(np.median(yaw[after]) - np.median(yaw[before])))}
+    for name, lever in (("lidar_point", np.zeros(3)), ("base_tf_lever", LEVER)):
+        p = lidar_to_base(pl.cols["position"], R, lever)
+        p0 = np.median(p[before], 0)
+        out[name] = {"net_cm": float(100 * np.hypot(*(np.median(p[after], 0) - p0)[:2])),
+                     "max_excursion_cm": float(100 * np.hypot(*(p[sel] - p0)[:, :2].T).max())}
+    _, arm, rms = fit_lever_xy(pl.cols["position"][sel], yaw[sel])
+    out["fitted_arm_ahead_left_cm"] = (100 * arm).round(1).tolist()
+    out["fit_rms_cm"] = 100 * rms
+    return out
+
+
+def metrics(t_ref, v_ref, t_x, v_x, win) -> dict:
+    """x against the reference on the walk window (+-1 s): bias, RMSE, 1 s-mean RMSE, lag, ratio."""
+    lo, hi = win
+    m = (t_ref >= lo) & (t_ref <= hi) & np.isfinite(v_ref[:, 0])
+    vi = np.stack([np.interp(t_ref[m], t_x, v_x[:, i]) for i in range(2)], 1)
+    e = vi - v_ref[m, :2]
+    edges = np.arange(lo, hi, 1.0)
+    idx = np.digitize(t_ref[m], edges)
+    e1 = np.array([e[idx == i].mean(0) for i in np.unique(idx)])
+    ok = np.isfinite(v_ref[:, 0])
+    rise, fall = ramp_lag(t_ref[ok], v_ref[ok, 0], t_x, v_x[:, 0], win)
+    return {"bias_vx_vy": e.mean(0).round(4).tolist(), "rmse_vx_vy": np.sqrt((e ** 2).mean(0)).round(4).tolist(),
+            "rmse_1s_vx_vy": np.sqrt((e1 ** 2).mean(0)).round(4).tolist(),
+            "lag_rise_ms": round(1e3 * rise, 1), "lag_fall_ms": round(1e3 * fall, 1),
+            "vx_ratio": float(vi[:, 0].mean() / v_ref[m, 0].mean())}
+
+
+def ramp_lag(t_ref, v_ref, t_x, v_x, win, smooth_s=0.2):
+    """Delay of x behind the reference at the start (rise) and stop (fall) of the walk (s):
+    where 0.2 s-smoothed vx crosses half the reference's median walking speed."""
+    grid = np.arange(win[0], win[1], STEP_S)
+    n = max(1, int(round(smooth_s / STEP_S)))
+    a, b = (boxcar(np.interp(grid, tt, vv), n) for tt, vv in ((t_ref, v_ref), (t_x, v_x)))
+    mid = (grid > win[0] + 2) & (grid < win[1] - 2)
+    lvl = 0.5 * np.median(a[mid])
+
+    hold = int(round(0.5 / STEP_S))  # stay above for 0.5 s: ignores noise blips before / after
+
+    def cross(y, first):
+        ok = np.convolve(y > lvl, np.ones(hold), "valid") == hold  # ok[i]: y[i:i+hold] all above
+        i = np.flatnonzero(ok)
+        return grid[i[0]] if first else grid[i[-1] + hold - 1]
+    return cross(b, True) - cross(a, True), cross(b, False) - cross(a, False)
+
+
+def integrate_xy(t, v_body, yaw_t, yaw, win) -> float:
+    """Straight-line displacement over win from body velocity rotated by yaw (m)."""
+    m = (t >= win[0]) & (t <= win[1])
+    th = np.interp(t[m], yaw_t, yaw)
+    vw = np.stack([np.cos(th) * v_body[m, 0] - np.sin(th) * v_body[m, 1],
+                   np.sin(th) * v_body[m, 0] + np.cos(th) * v_body[m, 1]], 1)
+    return float(np.hypot(*np.trapezoid(vw, t[m], axis=0)))
+
+
+# Causal variants, gains picked on the five walks that do not count (w030_1, w030_2, w045_1,
+# v030_1, v045_3) against the Point-LIO reference; lower kp only added lag there.
+VARIANTS = {
+    "pl_hold": dict(kp=1.0, ki=0.0, imu=False),        # last Point-LIO interval velocity
+    "imu_pl": dict(kp=1.0, ki=0.2),                   # + /lowstate IMU propagation
+    "sport_pl": dict(kp=1.0, ki=0.0, sport_drive=True),  # + /sportmodestate velocity changes
+}
+
+
+def walk_eval(d: dict, tape_m: float | None, variants: dict = VARIANTS) -> dict:
+    ls, sp = d[LS_TOPIC], d[SP_TOPIC]
+    t0 = ls.t_ns[0]
+    tl = (ls.t_ns - t0) * 1e-9
+    ts = (sp.t_ns - t0) * 1e-9
+    vs = sp.cols["velocity"]
+    tv, tavail, tstamp, pb, R = pl_base(d, t0)
+    v_ref = reference_velocity(tstamp, pb, R)
+    s, e, n = find_walk(ts, np.hypot(vs[:, 0], vs[:, 1]), 0.1, 0.5)
+    win = (ts[s] - 1.0, ts[e - 1] + 1.0)
+    yaw_imu = yaw_of(quat_rot(ls.cols["quaternion"]))
+    disp_pl = float(np.hypot(*(np.median(pb[(tv > win[0] - 0.5) & (tv < win[0])], 0)
+                               - np.median(pb[(tv > win[1]) & (tv < win[1] + 0.5)], 0))[:2]))
+    out = {"walk_s": float(ts[e - 1] - ts[s]), "walks_in_bag": n, "tape_m": tape_m, "pointlio_base_disp_m": disp_pl,
+           "vs_ref": {"sportmodestate": metrics(tv, v_ref, ts, vs, win)},
+           "disp_m": {"sportmodestate": integrate_xy(ts, vs, tl, yaw_imu, win)}}
+    steps = np.arange(tl[0], tl[-1], STEP_S)
+    for name, gk in variants.items():
+        gk = dict(gk)
+        drive = (ts, vs) if gk.pop("sport_drive", False) else None
+        v = causal_velocity(steps, tl, ls.cols["accelerometer"], ls.cols["gyroscope"], ls.cols["quaternion"],
+                            tavail, tv, tstamp, pb, R, drive=drive, **gk)
+        out["vs_ref"][name] = metrics(tv, v_ref, steps, v, win)
+        out["disp_m"][name] = integrate_xy(steps, v, tl, yaw_imu, win)
+    return out
+
+
+def read_sheet(path) -> dict[str, float]:
+    """walk -> tape straight-line distance (m) for rows that count."""
+    out = {}
+    with open(path) as fh:
+        for r in csv.DictReader(fh):
+            if r["counts"].strip() == "yes":
+                out[r["walk"]] = float(np.hypot(float(r["forward_cm"]), float(r["sideways_left_cm"] or 0)) / 100)
+    return out
+
+
+def print_bag(b: str, rep: dict) -> None:
+    for tp, c in rep["clocks"].items():
+        if tp.startswith("/"):
+            med = "      -" if c["median_ms"] is None else f"{c['median_ms']:+7.1f}"
+            print(f"{b:8s} recv-{tp:26s} med {med} ms  p5/p95 {c['p5_ms']:+5.1f}/{c['p95_ms']:+5.1f}"
+                  f"  drift {c['drift_ms_per_min']:+6.2f} ms/min over {c['dur_s']:.0f} s")
+    for k, (lag, r) in rep["clocks"].get("motion_lag_vs_gyro_s_r", {}).items():
+        print(f"{b:8s} motion lag behind gyro  {k:34s} {1e3 * lag:+6.0f} ms (r {r:.2f})")
+    if "turn" in rep:
+        t = rep["turn"]
+        print(f"{b:8s} turn {t['turn_deg']:.0f} deg: lidar point moved {t['lidar_point']['net_cm']:.1f} cm "
+              f"(max {t['lidar_point']['max_excursion_cm']:.1f}), base centre {t['base_tf_lever']['net_cm']:.1f} cm "
+              f"(max {t['base_tf_lever']['max_excursion_cm']:.1f}); fitted arm ahead/left {t['fitted_arm_ahead_left_cm']} cm")
+    if "walk" in rep:
+        w = rep["walk"]
+        print(f"{b:8s} walk {w['walk_s']:.1f} s, tape {w['tape_m']:.3f} m, Point-LIO base {w['pointlio_base_disp_m']:.3f} m")
+        for name, mt in w["vs_ref"].items():
+            print(f"{b:8s}   {name:15s} vs PL ref: rmse vx/vy {mt['rmse_vx_vy']} 1s {mt['rmse_1s_vx_vy']} bias {mt['bias_vx_vy']}"
+                  f" lag rise/fall {mt['lag_rise_ms']:+.0f}/{mt['lag_fall_ms']:+.0f} ms vx ratio {mt['vx_ratio']:.3f}"
+                  f" | disp {w['disp_m'][name]:.3f} m ({w['disp_m'][name] / w['tape_m']:.3f} of tape)")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("bag_dir")
+    ap.add_argument("--sheet", required=True, help="walk_sheet.csv (walk, forward_cm, sideways_left_cm, counts)")
+    ap.add_argument("--json")
+    a = ap.parse_args(argv)
+    root = Path(a.bag_dir)
+    tape = read_sheet(a.sheet)
+    bags = sorted(p.name for p in root.iterdir() if (p / "metadata.yaml").exists())
+    report = {}
+    for b in bags:
+        d = load(root / b)
+        rep = {"clocks": clocks(d)}
+        if b.startswith("turn_"):
+            rep["turn"] = turn_check(d)
+        if b in tape:
+            rep["walk"] = walk_eval(d, tape[b])
+        report[b] = rep
+        print_bag(b, rep)
+    if a.json:
+        Path(a.json).write_text(json.dumps(report, indent=1, default=float))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

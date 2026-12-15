@@ -193,6 +193,7 @@ def _low_row(m):
         "foot_force": np.asarray(m.foot_force, dtype=np.float64),
         "quaternion": np.asarray(m.imu_state.quaternion, dtype=np.float64),
         "gyroscope": np.asarray(m.imu_state.gyroscope, dtype=np.float64),
+        "accelerometer": np.asarray(m.imu_state.accelerometer, dtype=np.float64),
         "soc": m.bms_state.soc,
     }
 
