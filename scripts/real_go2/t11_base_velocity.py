@@ -27,6 +27,9 @@ import go2_bag as g  # noqa: E402
 from t11_v_check import find_walk, still_pose  # noqa: E402
 
 LEVER = np.array([0.28945, 0.0, -0.046825])  # tf_static base -> radar translation (m, base frame)
+# Point-LIO's state is the L1 IMU, not the lidar origin: extrinsic_T in unilidar.yaml is the lidar
+# in the IMU frame (0.007698, 0.014655, -0.00667); its axes are about base-aligned (seen in the bags).
+LEVER_IMU = LEVER - np.array([0.007698, 0.014655, -0.00667])
 # Point-LIO pose age at arrival: yaw rate vs /lowstate gyro on turn_1 / turn_2 gave 58 / 52 ms.
 PL_LAG_S = 0.055
 GRAVITY = 9.81
@@ -174,6 +177,63 @@ def causal_velocity(t_steps, imu_t, acc, gyro, quat, pl_avail, pl_valid, pl_stam
     return v_out
 
 
+# --- leg kinematics (independent of Point-LIO and of Unitree's estimator) ----------
+# Go2 URDF geometry as in h0_gait.py (ter_go2): hip joints, thigh offset, link lengths, foot sphere.
+# The bags hold only q, dq (/lowstate, SDK order FR, FL, RR, RL x hip, thigh, calf), the IMU and foot force.
+HIP_XY = np.array([(0.1934, -0.0465), (0.1934, 0.0465), (-0.1934, -0.0465), (-0.1934, 0.0465)])
+HIP_Y, L_LINK, FOOT_R = 0.0955, 0.213, 0.022
+
+
+def foot_fk(q: np.ndarray) -> np.ndarray:
+    """q (n,12) -> foot-sphere centres in the base frame (n,4,3), legs FR, FL, RR, RL."""
+    out = np.zeros((len(q), 4, 3))
+    for leg, (hx, hy) in enumerate(HIP_XY):
+        qh, qt, qc = q[:, 3 * leg], q[:, 3 * leg + 1], q[:, 3 * leg + 2]
+        vx = -L_LINK * (np.sin(qt) + np.sin(qt + qc))
+        vz = -L_LINK * (np.cos(qt) + np.cos(qt + qc))
+        wy = np.sign(hy) * HIP_Y
+        out[:, leg] = np.stack([hx + vx, hy + np.cos(qh) * wy - np.sin(qh) * vz, np.sin(qh) * wy + np.cos(qh) * vz], 1)
+    return out
+
+
+def leg_velocity(q, dq, gyro, quat, roll=True, eps=1e-5):
+    """Per-sample body-frame base velocity from the stance pair of legs (n,3), and the pair mask.
+
+    Contact without force sensors (back-left is faulty): in the trot the diagonal pair whose feet
+    are lower in the gravity frame (IMU roll/pitch) is the stance pair. Stance feet do not slip:
+    v_base = -(J dq + w x p) + w_foot x (FOOT_R up), the last term for the foot sphere rolling.
+    """
+    p = foot_fk(q)
+    vf = np.cross(gyro[:, None, :], p)
+    for j in range(12):  # J dq by central differences
+        dqj = np.zeros(12)
+        dqj[j] = eps
+        vf[:, j // 3] += (foot_fk(q + dqj)[:, j // 3] - foot_fk(q - dqj)[:, j // 3]) / (2 * eps) * dq[:, j, None]
+    R = quat_rot(quat)
+    if roll:
+        up = R[:, 2, :]  # world z in body coordinates (row 2 of body->world)
+        for leg in range(4):
+            qh, s_ = q[:, 3 * leg], dq[:, 3 * leg + 1] + dq[:, 3 * leg + 2]
+            w_foot = gyro + np.stack([dq[:, 3 * leg], np.cos(qh) * s_, np.sin(qh) * s_], 1)
+            vf[:, leg] -= np.cross(w_foot, FOOT_R * up)
+    h = np.einsum("nij,nkj->nki", R, p)[..., 2]
+    fl_rr = h[:, [1, 2]].mean(1) < h[:, [0, 3]].mean(1)
+    v = -np.where(fl_rr[:, None], vf[:, [1, 2]].mean(1), vf[:, [0, 3]].mean(1))
+    return v, fl_rr
+
+
+def step_mean(t_steps, t, x):
+    """Causal 50 Hz: mean of the samples received in (t_{k-1}, t_k]; held when there are none."""
+    idx = np.searchsorted(t, t_steps, side="right")
+    c = np.vstack([np.zeros((1, x.shape[1])), np.cumsum(x, 0)])
+    out = np.zeros((len(t_steps), x.shape[1]))
+    prev = 0
+    for k, i in enumerate(idx):
+        out[k] = (c[i] - c[prev]) / (i - prev) if i > prev else (out[k - 1] if k else 0)
+        prev = max(prev, i)
+    return out
+
+
 # --- per-bag analysis -------------------------------------------------------------
 def load(bag: str | Path) -> dict:
     info = g.topic_info(bag)
@@ -190,6 +250,21 @@ def clocks(d: dict) -> dict:
         ls = d[LS_TOPIC]
         out["/lowstate tick"] = clock_stats(ls.t_ns, ls.cols["tick"].astype(np.int64) * 1_000_000)
         out["/lowstate tick"]["median_ms"] = None  # tick origin is arbitrary
+        if SP_TOPIC in d:
+            # header clock against the 1 kHz tick (continuous over the session, so bags compare):
+            # SP stamp - tick of the latest /lowstate, lower envelope at the start and end of the bag
+            sp = d[SP_TOPIC]
+            j = np.clip(np.searchsorted(ls.t_ns, sp.t_ns, side="right") - 1, 0, len(ls) - 1)
+            hvt = sp.cols["stamp_ns"] * 1e-6 - ls.cols["tick"][j].astype(np.int64)
+            off = (sp.t_ns - sp.cols["stamp_ns"]) * 1e-6
+            sec = ((sp.t_ns - sp.t_ns[0]) // 1_000_000_000).astype(int)
+            env = np.array([off[sec == i].min() for i in np.unique(sec)])
+            out["header_clock"] = {"start_utc_s": float(sp.t_ns[0] * 1e-9), "tick0": int(ls.cols["tick"][0]),
+                                   "sport_stamp_minus_tick_ms_first_last": [float(hvt[:500].min()), float(hvt[-500:].min())],
+                                   "recv_minus_tick_ms_first_last": [float((ls.t_ns[:1000] * 1e-6 - ls.cols["tick"][:1000]).min()),
+                                                                     float((ls.t_ns[-1000:] * 1e-6 - ls.cols["tick"][-1000:]).min())],
+                                   "max_1s_step_ms": float(np.abs(np.diff(env)).max()) if len(env) > 1 else 0.0,
+                                   "max_sport_gap_ms": float(np.diff(sp.t_ns).max() * 1e-6)}
         if PL_TOPIC in d and SP_TOPIC in d:
             # motion lags behind the gyro (receive clock); valid only when the robot turns or walks
             t0 = ls.t_ns[0]
@@ -229,7 +304,7 @@ def turn_check(d: dict) -> dict:
     before, after = t < t0c, t > t1c + 1.5e9
     sel = (t > t0c - 0.5e9) & (t < t1c + 1.5e9)
     out = {"turn_deg": float(np.degrees(np.median(yaw[after]) - np.median(yaw[before])))}
-    for name, lever in (("lidar_point", np.zeros(3)), ("base_tf_lever", LEVER)):
+    for name, lever in (("lidar_point", np.zeros(3)), ("base_tf_lever", LEVER), ("base_imu_lever", LEVER_IMU)):
         p = lidar_to_base(pl.cols["position"], R, lever)
         p0 = np.median(p[before], 0)
         out[name] = {"net_cm": float(100 * np.hypot(*(np.median(p[after], 0) - p0)[:2])),
@@ -237,6 +312,22 @@ def turn_check(d: dict) -> dict:
     _, arm, rms = fit_lever_xy(pl.cols["position"][sel], yaw[sel])
     out["fitted_arm_ahead_left_cm"] = (100 * arm).round(1).tolist()
     out["fit_rms_cm"] = 100 * rms
+    # leg odometry over the same turn: where the base centre turns (no-slip assumption)
+    ls = d[LS_TOPIC]
+    vl, _ = leg_velocity(ls.cols["q"], ls.cols["dq"], ls.cols["gyroscope"], ls.cols["quaternion"])
+    yl = yaw_of(quat_rot(ls.cols["quaternion"]))
+    tl = ls.t_ns * 1e-9
+    vw = np.stack([np.cos(yl) * vl[:, 0] - np.sin(yl) * vl[:, 1], np.sin(yl) * vl[:, 0] + np.cos(yl) * vl[:, 1]], 1)
+    pl_leg = np.vstack([[0, 0], np.cumsum(0.5 * (vw[1:] + vw[:-1]) * np.diff(tl)[:, None], 0)])
+    sl = (ls.t_ns > t0c - 0.5e9) & (ls.t_ns < t1c + 1.5e9)
+    p0 = np.median(pl_leg[ls.t_ns < t0c], 0)
+    _, arm_l, rms_l = fit_lever_xy(pl_leg[sl], yl[sl])
+    out["legs_base"] = {"net_cm": float(100 * np.hypot(*(np.median(pl_leg[ls.t_ns > t1c + 1.5e9], 0) - p0))),
+                        "max_excursion_cm": float(100 * np.hypot(*(pl_leg[sl] - p0).T).max()),
+                        "base_arm_ahead_left_of_turn_centre_cm": (100 * arm_l).round(1).tolist(), "fit_rms_cm": 100 * rms_l}
+    uo = d[UO_TOPIC]
+    su = (uo.t_ns > t0c - 0.5e9) & (uo.t_ns < t1c + 1.5e9)
+    out["robot_odom_arm_cm"] = (100 * fit_lever_xy(uo.cols["position"][su], yaw_of(quat_rot(uo.cols["quat_wxyz"]))[su])[1]).round(1).tolist()
     return out
 
 
@@ -330,6 +421,25 @@ def walk_eval(d: dict, tape_m: float | None, variants: dict = VARIANTS) -> dict:
         out["vs_ref"][name] = metrics(tv, v_ref, steps, v, win)
         out["disp_m"][name] = integrate_xy(steps, v, tl, yaw_imu, win)
         out["disp_lidar_m"][name] = integrate_xy(steps, v, tl, yaw_imu, win, LEVER)
+        if name == "pl_hold":
+            v_hold = v
+    # leg kinematics: independent source; also scored against the Point-LIO hold and Unitree
+    vl, fl_rr = leg_velocity(ls.cols["q"], ls.cols["dq"], ls.cols["gyroscope"], ls.cols["quaternion"])
+    v_leg = step_mean(steps, tl, vl)
+    out["vs_ref"]["legs"] = metrics(tv, v_ref, steps, v_leg, win)
+    out["disp_m"]["legs"] = integrate_xy(steps, v_leg, tl, yaw_imu, win)
+    out["disp_lidar_m"]["legs"] = integrate_xy(steps, v_leg, tl, yaw_imu, win, LEVER)
+    v_leg0 = step_mean(steps, tl, leg_velocity(ls.cols["q"], ls.cols["dq"], ls.cols["gyroscope"],
+                                               ls.cols["quaternion"], roll=False)[0])
+    out["vs_ref"]["legs_no_roll"] = metrics(tv, v_ref, steps, v_leg0, win)
+    out["disp_lidar_m"]["legs_no_roll"] = integrate_xy(steps, v_leg0, tl, yaw_imu, win, LEVER)
+    out["disp_m"]["legs_no_roll"] = integrate_xy(steps, v_leg0, tl, yaw_imu, win)
+    out["legs_vs_pl_hold"] = metrics(steps, v_hold, steps, v_leg, win)
+    out["legs_vs_sport"] = metrics(ts, vs, steps, v_leg, win)
+    walking = (tl > ts[s] + 1) & (tl < ts[e - 1] - 1)
+    ff = ls.cols["foot_force"][walking]  # contact rule vs the three working force sensors
+    out["contact_agree_FR_FL_RR"] = [float(((ff[:, k] > np.median(ff[:, k])) == (fl_rr[walking] ^ (k == 0))).mean())
+                                     for k in range(3)]
     return out
 
 
@@ -349,17 +459,30 @@ def print_bag(b: str, rep: dict) -> None:
             med = "      -" if c["median_ms"] is None else f"{c['median_ms']:+7.1f}"
             print(f"{b:8s} recv-{tp:26s} med {med} ms  p5/p95 {c['p5_ms']:+5.1f}/{c['p95_ms']:+5.1f}"
                   f"  drift {c['drift_ms_per_min']:+6.2f} ms/min over {c['dur_s']:.0f} s")
+    if hc := rep["clocks"].get("header_clock"):
+        a, z = hc["sport_stamp_minus_tick_ms_first_last"]
+        print(f"{b:8s} header clock: SP stamp - tick {a:.1f} -> {z:.1f} ms (tick0 {hc['tick0']}), "
+              f"largest 1 s step of recv - SP stamp {hc['max_1s_step_ms']:.1f} ms, largest SP gap {hc['max_sport_gap_ms']:.0f} ms")
     for k, (lag, r) in rep["clocks"].get("motion_lag_vs_gyro_s_r", {}).items():
         print(f"{b:8s} motion lag behind gyro  {k:34s} {1e3 * lag:+6.0f} ms (r {r:.2f})")
     if "turn" in rep:
         t = rep["turn"]
         print(f"{b:8s} turn {t['turn_deg']:.0f} deg: lidar point moved {t['lidar_point']['net_cm']:.1f} cm "
               f"(max {t['lidar_point']['max_excursion_cm']:.1f}), base centre {t['base_tf_lever']['net_cm']:.1f} cm "
-              f"(max {t['base_tf_lever']['max_excursion_cm']:.1f}); fitted arm ahead/left {t['fitted_arm_ahead_left_cm']} cm")
+              f"(max {t['base_tf_lever']['max_excursion_cm']:.1f}), with the IMU lever {t['base_imu_lever']['net_cm']:.1f} cm "
+              f"(max {t['base_imu_lever']['max_excursion_cm']:.1f}); fitted arm ahead/left {t['fitted_arm_ahead_left_cm']} cm")
+        lb = t["legs_base"]
+        print(f"{b:8s} legs: base centre moved {lb['net_cm']:.1f} cm (max {lb['max_excursion_cm']:.1f}); base is "
+              f"{lb['base_arm_ahead_left_of_turn_centre_cm']} cm ahead/left of the turning centre (robot_odom {t['robot_odom_arm_cm']})")
     if "walk" in rep:
         w = rep["walk"]
         print(f"{b:8s} walk {w['walk_s']:.1f} s, tape (under lidar) {w['tape_m']:.3f} m, Point-LIO lidar point "
               f"{w['pointlio_lidar_disp_m']:.3f} m, base point {w['pointlio_base_disp_m']:.3f} m")
+        print(f"{b:8s}   contact rule agrees with FR/FL/RR force sensors {np.round(w['contact_agree_FR_FL_RR'], 2).tolist()}")
+        for k in ("legs_vs_pl_hold", "legs_vs_sport"):
+            mt = w[k]
+            print(f"{b:8s}   {k:15s}: rmse vx/vy {mt['rmse_vx_vy']} 1s {mt['rmse_1s_vx_vy']} bias {mt['bias_vx_vy']}"
+                  f" lag rise/fall {mt['lag_rise_ms']:+.0f}/{mt['lag_fall_ms']:+.0f} ms vx ratio {mt['vx_ratio']:.3f}")
         for name, mt in w["vs_ref"].items():
             print(f"{b:8s}   {name:15s} vs PL ref: rmse vx/vy {mt['rmse_vx_vy']} 1s {mt['rmse_1s_vx_vy']} bias {mt['bias_vx_vy']}"
                   f" lag rise/fall {mt['lag_rise_ms']:+.0f}/{mt['lag_fall_ms']:+.0f} ms vx ratio {mt['vx_ratio']:.3f}"

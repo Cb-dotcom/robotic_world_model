@@ -150,3 +150,40 @@ def test_integrate_xy_lidar_point_of_turn_in_place():
     assert bv.integrate_xy(t, v, t, yaw, (0, 10)) < 1e-12
     arm = np.hypot(*bv.LEVER[:2])
     assert abs(bv.integrate_xy(t, v, t, yaw, (0, 10), bv.LEVER) - np.sqrt(2) * arm) < 1e-6
+
+
+def test_foot_fk_standing_pose():
+    q = np.tile([0.0, 0.8, -1.6], 4)[None]  # SDK order FR, FL, RR, RL
+    p = bv.foot_fk(q)[0]
+    assert np.allclose(p[:, 1], [-0.142, 0.142, -0.142, 0.142])  # hip y +- thigh offset
+    assert np.allclose(p[:, 2], -2 * 0.213 * np.cos(0.8)) and np.allclose(p[[0, 1], 0], 0.1934)
+
+
+def test_leg_velocity_is_minus_stance_foot_motion():
+    t = np.arange(0, 1, 0.002)
+    q = np.tile([0.05, 0.8, -1.6], (len(t), 4))
+    q[:, [4, 7]] += 0.2 * np.sin(2 * np.pi * t)[:, None]  # FL, RR thighs swing; their pair stays lower?
+    q[:, [1, 10]] -= 0.3  # FR, RL thighs raised a lot: FR+RL feet higher -> FL+RR is the stance pair
+    dq = np.gradient(q, t, axis=0)
+    quat = np.tile([1.0, 0, 0, 0], (len(t), 1))
+    v, fl_rr = bv.leg_velocity(q, dq, np.zeros((len(t), 3)), quat, roll=False)
+    assert fl_rr.all()
+    expect = -np.gradient(bv.foot_fk(q)[:, [1, 2]].mean(1), t, axis=0)
+    assert np.allclose(v[5:-5], expect[5:-5], atol=1e-4)
+
+
+def test_leg_velocity_rolling_term():
+    n = 10
+    q, dq = np.tile([0.0, 0.0, 0.0], (n, 4)), np.zeros((n, 12))
+    gyro = np.tile([0.0, 0.5, 0.0], (n, 1))  # pitch rate, legs straight down
+    quat = np.tile([1.0, 0, 0, 0], (n, 1))
+    v0 = bv.leg_velocity(q, dq, gyro, quat, roll=False)[0]
+    v1 = bv.leg_velocity(q, dq, gyro, quat, roll=True)[0]
+    assert np.allclose(v0[:, 0], 0.5 * 2 * 0.213) and np.allclose(v1[:, 0] - v0[:, 0], 0.5 * bv.FOOT_R)
+
+
+def test_step_mean_causal_and_held():
+    t = np.array([0.001, 0.005, 0.015, 0.045])
+    x = np.array([[1.0], [3.0], [5.0], [7.0]])
+    out = bv.step_mean(np.array([0.0, 0.01, 0.02, 0.03, 0.04, 0.05]), t, x)
+    assert out[:, 0].tolist() == [0.0, 2.0, 5.0, 5.0, 5.0, 7.0]
