@@ -10,7 +10,7 @@ Base procedure: `t11_lab_2026-12-10.md` (slot, safety, 80 °C limit, Wi-Fi check
 - `/sportmodestate` velocity rises 80–380 ms and falls 220–340 ms before Point-LIO's base velocity on all five measured walks.
 - Point-LIO rotation is about 55 ms behind the `/lowstate` gyro. Its translation onset is later still, and it overshoots (about 0.45 m/s at a 0.30 m/s command).
 - The bags alone cannot tell whether Unitree's estimator anticipates the motion or Point-LIO lags it.
-- On 11 Dec the counting walks were read at a floor mark under the lidar (decisions-log 11 Dec 13:48); only w030_1, w030_2 and w045_1 used the front-left foot. Keep the lidar point, but make the mark a plumbed cross and the reading one straight pull read by a second person: the along + lateral pair of readings is where v030_2's 5.7 % miss most likely came from.
+- On 11 Dec the counting walks were read at a floor mark under the lidar (decisions-log 11 Dec 13:48); only w030_1, w030_2 and w045_1 used the front-left foot. Keep the lidar point, but make the mark a plumbed cross and the reading one straight pull read by a second person: v030_2's 5.7 % miss is probably a measuring error.
 - The header clock steps by up to ±150 ms between bags and slews by up to ±40 ms/min within a bag. The `/lowstate` tick stays within about ±1 ms/min of the Jetson receive clock.
 
 ## 1. Before leaving
