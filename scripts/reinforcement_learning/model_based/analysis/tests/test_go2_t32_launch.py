@@ -2,8 +2,10 @@
 dry-run plan (two rounds, a matched control per round, round 2 chained from round 1's policy, model and optimizer), distinct
 seeds and run IDs (T28's and earlier ones refused), fresh-folder refusals, the sub-launches' commands (T28's launcher with
 one recipe; chained start and model; no START in later rounds), the chain check on round 1's files, and the protocol's
-round / stop flow, the round >= 2 optimizer expectation from round r-1's log (no checkpoint fallback), and
-CALIBRATION_DEGENERATE in rounds >= 2 (stop / reuse-previous; round 1 unchanged)."""
+round / stop flow, the round >= 2 optimizer expectation from round r-1's log (no checkpoint fallback), the round >= 2
+saved-optimizer check on the scheduled saves (first scheduled and final checkpoint), CALIBRATION_DEGENERATE in rounds >= 2
+(stop / reuse-previous; round 1 unchanged), the lock bound to the T28 verifier's verify.json, T28's verdict and the recipe's
+pass flag (re-checked at every GPU stage and on resume), and the cost of every attempted sub-launch, stopped ones included."""
 import json
 from pathlib import Path
 import subprocess
@@ -29,22 +31,42 @@ def no_prefixes(monkeypatch):
     monkeypatch.delenv("D8_PYTHONPATH", raising=False)
 
 
-def t28_record(tmp_path, complete=True):
-    p = tmp_path / "t28_completion.json"
-    p.write_text(json.dumps(dict(complete=complete, problems=[])))
-    return p, L.sha256(p)
+def t28_record(tmp_path, passes=None, run="logs/p2/t28_retention_1215_1830", report_sha=None, comp=True, **verify):
+    """A synthetic verified T28 launch: its folder under <tmp>/t28root (completion, verdict on its report, arms' pass
+    flags) and the verifier's verify.json naming it relative to that root, as approvals/t28_verify.py writes it."""
+    root = tmp_path / "t28root"
+    folder = root / run
+    for d in ("verdict", "report"):
+        (folder / d).mkdir(parents=True, exist_ok=True)
+    (folder / "launch_manifest.json").write_text(json.dumps(dict(head="1cc4dd1")))
+    (folder / "completion.json").write_text(json.dumps(dict(complete=comp, problems=[] if comp else ["x"])))
+    (folder / "report" / "report.json").write_text(json.dumps(dict(policies={})))
+    passes = dict(S=True, M=False) if passes is None else passes
+    (folder / "verdict" / "verdict.json").write_text(json.dumps(dict(
+        outcome="SHIFT_ONLY_RETAINS", report_sha256=report_sha or L.sha256(folder / "report" / "report.json"),
+        arms={k: dict(passes=v) for k, v in passes.items()})))
+    v = tmp_path / "t28_verify" / "verify.json"
+    v.parent.mkdir(exist_ok=True)
+    v.write_text(json.dumps(dict(dict(run=run, ok=True, complete=True, problems=[], tool_sha256=L.T28_VERIFIER_SHA256), **verify)))
+    return v, L.sha256(v), root
 
 
-def lock_args(tmp_path, approval="2026-12-20 10:00 T32 launch approved (Charbel)"):
-    p, sha = t28_record(tmp_path)
-    return ["--t28-verified", str(p), "--t28-sha256", sha, "--approval", approval]
+def make_lock(tmp_path, recipe="S", approval="2026-12-20 T32 launch approved", **kw):
+    v, sha, root = t28_record(tmp_path, **kw)
+    lock = dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe=recipe, approval=approval)
+    return dict(lock, t28=L.t28_evidence(v, root, recipe)[1])
+
+
+def lock_args(tmp_path, approval="2026-12-20 10:00 T32 launch approved (Charbel)", **kw):
+    p, sha, root = t28_record(tmp_path, **kw)
+    return ["--t28-verified", str(p), "--t28-sha256", sha, "--t28-root", str(root), "--approval", approval]
 
 
 # ---------------------------------------------------------------- the lock
 @pytest.mark.parametrize("drop, want", [
     (("--t28-verified", "--t28-sha256", "--approval"), ["--t28-verified", "--t28-sha256 is missing", "--approval is missing"]),
     (("--approval",), ["--approval is missing"]),
-    (("--t28-verified",), ["--t28-verified <path to T28 completion.json> is missing"]),
+    (("--t28-verified",), ["--t28-verified <path to the T28 verifier's verify.json> is missing"]),
     (("--t28-sha256",), ["--t28-sha256 is missing"])])
 def test_real_mode_refuses_without_both_parts_and_names_them(tmp_path, capsys, monkeypatch, drop, want):
     monkeypatch.setattr(L.T32Round, "init", lambda *a, **k: pytest.fail("a sub-launch was initialized"))
@@ -66,16 +88,77 @@ def test_placeholder_approvals_are_refused(tmp_path, capsys, approval):
     assert "--approval" in capsys.readouterr().out and not out.exists()
 
 
-def test_t28_record_must_match_its_hash_and_be_complete(tmp_path):
-    p, sha = t28_record(tmp_path)
-    ok = "2026-12-20 T32 launch approved"
-    assert L.lock_problems(str(p), sha, ok) == [] and L.lock_problems(str(p), sha.upper(), ok) == []
-    assert "!= --t28-sha256" in L.lock_problems(str(p), "0" * 64, ok)[0]
-    assert "no such file" in L.lock_problems(str(tmp_path / "nope.json"), sha, ok)[0]
-    p.write_text(json.dumps(dict(complete=False)))
-    assert "not record a complete" in L.lock_problems(str(p), L.sha256(p), ok)[0]
-    p.write_text("not json")
-    assert "not a T28 completion.json" in L.lock_problems(str(p), L.sha256(p), ok)[0]
+OK = "2026-12-20 T32 launch approved"
+
+
+def problems(tmp_path, recipe="S", **kw):
+    v, sha, root = t28_record(tmp_path, **kw)
+    return L.lock_problems(dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe=recipe, approval=OK))
+
+
+def test_verified_t28_record_passes_and_is_recorded(tmp_path):
+    assert problems(tmp_path) == [] and problems(tmp_path, recipe="M", passes=dict(S=False, M=True)) == []
+    v, sha, root = t28_record(tmp_path)
+    assert L.lock_problems(dict(t28_verified=str(v), t28_sha256=sha.upper(), t28_root=str(root), recipe="S", approval=OK)) == []
+    q, rec = L.t28_evidence(v, root, "S")
+    folder = root / "logs/p2/t28_retention_1215_1830"
+    assert q == [] and rec == dict(verify_sha256=sha, run=str(folder), outcome="SHIFT_ONLY_RETAINS", recipe="S", recipe_passes=True,
+                                   **{f"{k}_sha256": L.sha256(folder / f) for k, f in L.T28_FILES.items()})
+    v2 = tmp_path / "abs.json"                                                      # an absolute run folder needs no root
+    v2.write_text(json.dumps(dict(json.loads(v.read_text()), run=str(folder))))
+    assert L.t28_evidence(v2, "/nowhere", "S")[0] == []
+
+
+@pytest.mark.parametrize("kw, match", [
+    (dict(ok=False), "ok is False"), (dict(ok=1), "ok is 1"), (dict(complete=False), "complete is False"),
+    (dict(problems=["x"]), "problems is"), (dict(tool_sha256="0" * 64), "tool_sha256"),
+    (dict(run="logs/p2/elsewhere"), "no launch_manifest.json"),
+    (dict(comp=False), "does not record a complete T28 launch"),
+    (dict(report_sha="a" * 64), "is not report.json's"),
+    (dict(passes=dict(S=False, M=True)), "arms.S.passes is False"),                 # the other recipe passed: still refused
+    (dict(passes=dict(M=True)), "without arms.S"),
+    (dict(passes=dict(S="true")), "arms.S.passes is 'true'")])
+def test_each_t28_refusal_is_named(tmp_path, kw, match):
+    if "run" in kw:                                                                 # verify.json names a folder that is not there
+        v, sha, root = t28_record(tmp_path)
+        v.write_text(json.dumps(dict(json.loads(v.read_text()), run=kw["run"])))
+        got = L.lock_problems(dict(t28_verified=str(v), t28_sha256=L.sha256(v), t28_root=str(root), recipe="S", approval=OK))
+    else:
+        got = problems(tmp_path, **kw)
+    assert any(match in x for x in got), got
+
+
+def test_t28_record_must_match_its_hash_and_parse(tmp_path):
+    v, sha, root = t28_record(tmp_path)
+    lock = dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe="S", approval=OK)
+    assert "!= --t28-sha256" in L.lock_problems(dict(lock, t28_sha256="0" * 64))[0]
+    assert "no such file" in L.lock_problems(dict(lock, t28_verified=str(tmp_path / "nope.json")))[0]
+    assert "no launch_manifest.json" in L.lock_problems(dict(lock, t28_root=str(tmp_path / "other")))[0]   # wrong --t28-root
+    v.write_text("not json")
+    assert "not a T28 verify.json" in L.lock_problems(dict(lock, t28_sha256=L.sha256(v)))[0]
+
+
+def test_recipe_that_failed_is_refused_by_main_even_if_the_other_passed(tmp_path, capsys):
+    out = tmp_path / "real"
+    assert L.main(lock_args(tmp_path, passes=dict(S=False, M=True)) + ["--out", str(out)]) == 2      # default recipe S
+    assert "arms.S.passes is False" in capsys.readouterr().out and not out.exists()
+    assert L.main(lock_args(tmp_path, passes=dict(S=True, M=False)) + ["--recipe", "M", "--out", str(out)]) == 2
+    assert "arms.M.passes is False" in capsys.readouterr().out and not out.exists()
+
+
+def test_main_records_the_t28_evidence_in_the_lock_and_resume_rechecks_it(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(L.Protocol, "run", lambda self: seen.append(self.lock) or 0)
+    out = tmp_path / "real"
+    args = lock_args(tmp_path) + ["--out", str(out)]
+    assert L.main(args) == 0
+    lock = json.loads((out / "t32_manifest.json").read_text())["lock"]
+    assert lock == seen[0] and lock["recipe"] == "S" and lock["t28"]["recipe_passes"] is True
+    assert set(lock["t28"]) >= {f"{k}_sha256" for k in ("verify", "launch_manifest", "completion", "verdict", "report")}
+    assert L.main(args + ["--resume"]) == 0
+    folder = Path(lock["t28"]["run"])
+    (folder / "launch_manifest.json").write_text("{}")                             # T28's manifest edited after the launch
+    assert L.main(args + ["--resume"]) == 2 and len(seen) == 2
 
 
 # ---------------------------------------------------------------- the dry-run plan
@@ -269,15 +352,23 @@ def test_gpu_stages_need_the_lock_and_it_is_rechecked(tmp_path, monkeypatch):
     fake = {n: (lambda n=n: calls.append(n) or ([], "ok")) for n, _ in L.T32Round.STAGES}
     lc, _ = sub(root, paths, L.T32Round, "cpu", 1, [1, 2, 3], "U")
     assert lc.run(stages=fake) == "needs_approval:record" and calls == ["import_check", "preflight"]
-    p, sha = t28_record(tmp_path)
-    lock = dict(t28_verified=str(p), t28_sha256=sha, approval="2026-12-20 T32 launch approved")
-    with pytest.raises(L.StageError, match="placeholder"):
-        sub(root, paths, L.T32Round, "bad", 1, [1, 2, 3], "U", lock=dict(lock, approval="<row>"))
-    assert not (root / "t32" / "bad").exists()
+    lock = make_lock(tmp_path)
+    for bad, match, name in ((dict(lock, approval="<row>"), "placeholder", "bad"), (dict(lock, recipe="M"), "recipe M", "bad2"),
+                             ({k: v for k, v in lock.items() if k != "t28"}, "no T28 record", "bad3")):
+        with pytest.raises(L.StageError, match=match):
+            sub(root, paths, L.T32Round, name, 1, [1, 2, 3], "U", lock=bad)
+        assert not (root / "t32" / name).exists()
     lc, _ = sub(root, paths, L.T32Round, "gpu", 1, [1, 2, 3], "U", lock=lock)
-    assert lc.manifest["gpu_allowed"]
+    assert lc.manifest["gpu_allowed"] and lc.manifest["approval"]["t28"] == lock["t28"]
     lc.check_approval()
-    p.write_text(json.dumps(dict(complete=True, edited=1)))
+    verdict = Path(lock["t28"]["run"]) / "verdict" / "verdict.json"
+    good = verdict.read_text()
+    verdict.write_text(good.replace('"outcome"', '"note": 1, "outcome"'))       # still passes, but not the recorded file
+    with pytest.raises(L.StageError, match="T32 lock: the T28 record changed since the launch: verdict_sha256"):
+        lc.check_approval()
+    verdict.write_text(good)
+    lc.check_approval()
+    Path(lock["t28_verified"]).write_text("{}")
     with pytest.raises(L.StageError, match="T32 lock"):
         lc.check_approval()
 
@@ -439,36 +530,164 @@ def test_a_chain_without_a_recorded_learning_rate_stops_before_round_2(tmp_path,
     assert not comp["complete"] and "round 2 block 1: x.log: names 0 wandb offline runs" in comp["problems"][0]
 
 
+# ---------------------------------------------------------------- the cost of every attempt, stopped ones included
+def npz(path, envs=64, steps=5000):
+    import numpy as np
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, metadata=np.array(json.dumps(dict(num_envs=envs, num_steps=steps))))
+
+
+def gate_stopped_launch(folder):
+    """A sub-launch stopped by the calibration gate after one failed record attempt: the retried record stage wrote its
+    four recordings and collection log, then raised CALIBRATION_DEGENERATE; the first attempt left one recording and
+    one cut-off file, no log."""
+    (folder / "status").mkdir(parents=True)
+    for name, state, wall in (("import_check", "done", 4.0), ("preflight", "done", 30.0), ("record.attempt1", "error", 500.0),
+                              ("record", "gate_failed", 1400.0)):
+        (folder / "status" / f"{name}.json").write_text(json.dumps(dict(stage=name, state=state, wall_s=wall)))
+    for k in t28.KINDS:
+        npz(folder / "record" / "r1" / f"{k}.npz")
+    entries = [dict(kind=k, file=str(folder / "record" / "r1" / f"{k}.npz"), env_steps=320000, exposure_s=6400.0, falls=f,
+                    resets=200 + f) for k, f in zip(t28.KINDS, (3, 2, 0, 0))]
+    (folder / "record" / "collection_log.json").write_text(json.dumps(t19.collection_log(entries)))
+    npz(folder / "record.attempt1" / "r1" / "probe.npz")
+    (folder / "record.attempt1" / "r1" / "batch.npz").write_bytes(b"cut off")
+
+
+def test_launch_cost_of_a_gate_stopped_sub_launch(tmp_path):
+    gate_stopped_launch(tmp_path / "r2_b1_U")
+    c = L.launch_cost(tmp_path / "r2_b1_U")
+    assert c["recordings"] == 6 and [x["folder"] for x in c["record"]] == ["record", "record.attempt1"]
+    assert c["record"][0] == dict(folder="record", recordings=4, logged=4, env_steps=1_280_000, exposure_s=25600.0, falls=5, resets=805,
+                                  per_kind=c["record"][0]["per_kind"])
+    assert c["record"][1]["files"] == {"record.attempt1/r1/batch.npz": None, "record.attempt1/r1/probe.npz": 320000}
+    assert c["env_steps"] is None and c["falls"] is None                     # the cut-off file's size is unknown
+    assert c["stages"]["record"] == dict(state="gate_failed", kind="gpu", wall_s=1400.0) and c["stages"]["record.attempt1"]["kind"] == "gpu"
+    assert (c["wall_s"], c["gpu_wall_s"], c["refits"], c["lanes"]) == (1934.0, 1900.0, 0, 0)
+
+
+@pytest.mark.parametrize("stopped", ["r1", "r2_b1_U"])
+def test_gate_stopped_blocks_are_listed_with_their_cost(tmp_path, monkeypatch, stopped):
+    P = L.plan(L.config(out=str(tmp_path / "t32")))
+    (tmp_path / "t32" / "status").mkdir(parents=True)
+    pr = L.Protocol(P, dict(t28_sha256="x"))
+
+    def fake_sub(self, name, cls, settings, paths, expect=None):
+        if name == stopped:
+            gate_stopped_launch(self.out / name)
+            self.write_status(name, state="gate_failed", note="gate_failed:record: CALIBRATION_DEGENERATE")
+            return "gate_failed", "gate_failed:record: CALIBRATION_DEGENERATE"
+        (self.out / name / "status").mkdir(parents=True)
+        self.write_status(name, state="done", note="complete")
+        return "done", "complete"
+    scored = []
+    monkeypatch.setattr(L.Protocol, "sub", fake_sub)
+    monkeypatch.setattr(L.Protocol, "chain_inputs", lambda self, r, k: dict(U=("u", "su"), F=("f", "sf"), M=("m", "sm"), opt=dict(U=OPT2, F=OPT2)))
+    monkeypatch.setattr(L.Protocol, "score", lambda self, r, g: scored.append(self.costs()) or dict(
+        outcome="SCORED", reasons=[], quorum=2, continuing=[1, 2, 3], next_round=True))
+    assert pr.run() == (3 if stopped == "r1" else 0)
+    comp = json.loads((tmp_path / "t32" / "completion.json").read_text())
+    assert list(comp["stopped"]) == [stopped] and comp["stopped"][stopped]["state"] == "gate_failed"
+    assert comp["stopped"][stopped]["recordings"] == 6 and comp["stopped"][stopped]["stages"]["record"]["wall_s"] == 1400.0
+    assert comp["cost_totals"]["recordings"] == 6 and comp["cost_totals"]["stopped"] == [stopped]
+    if stopped == "r2_b1_U":                                   # the round-2 readout already counts the stopped block
+        assert scored[-1][stopped]["recordings"] == 6 and "r2_b1_F" not in comp["costs"]
+
+
+def test_a_protocol_error_still_writes_the_costs(tmp_path, monkeypatch):
+    P = L.plan(L.config(out=str(tmp_path / "t32")))
+    (tmp_path / "t32" / "status").mkdir(parents=True)
+
+    def boom(self, name, *a, **k):
+        gate_stopped_launch(self.out / name)
+        raise L.StageError("r1: chained inputs changed")
+    monkeypatch.setattr(L.Protocol, "sub", boom)
+    (tmp_path / "t32" / "t32_manifest.json").write_text(json.dumps(dict(plan=P, lock=dict(t28_sha256="x"))))
+    assert L.start_real(P, dict(t28_sha256="x"), resume=True) == 1
+    comp = json.loads((tmp_path / "t32" / "completion.json").read_text())
+    assert "protocol stopped: r1: chained inputs changed" in comp["problems"][0] and comp["costs"]["r1"]["recordings"] == 6
+    assert comp["costs"]["r1"]["state"] == "not run by the protocol"
+
+
 # ---------------------------------------------------------------- the round >= 2 optimizer check at the swap
-def train_stage(tmp_path, monkeypatch, restored):
+def train_stage(tmp_path, monkeypatch, restored, ckpts=None, shadow=False):
+    """A round-2 launch whose training (T18's stage) is faked: each lane's log and record as e1_train / T18 write them,
+    and the saved policies' optimizer read through a fake t23.adam_steps (no torch): the first scheduled save of a
+    start at 4597 is policy_4600.pt (4 updates), the last policy_4896.pt (300 updates)."""
     root, paths = repo(tmp_path, monkeypatch)
-    u1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "m1"))
-    lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", start_policy=u1, h24_model=m1)
+    u1, m1, f1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "m1", "f1"))
+    if shadow:
+        lu, _ = sub(root, paths, L.T32Shadow, "r2_b1_F", 2, [1], "F", start_policy=f1)
+    else:
+        lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", start_policy=u1, h24_model=m1)
+    start = f1 if shadow else u1
+    run = tmp_path / "run"
+    run.mkdir()
+    (lu.out / "train").mkdir(exist_ok=True)
+    for arm in lu.arms():
+        (lu.out / "train" / f"{arm}.json").write_text(json.dumps(dict(run_dir=str(run))))
+        (lu.out / "train" / f"{arm}.log").write_text(f"[t22] optimizer continued from {start}: learning rate 2.400000e-04, "
+                                                      "Adam steps [12000]\n[e1] saved optimizer\n; saved optimizer\n")
+    ck = {start: restored, str(run / "policy_4600.pt"): (4600, {12080}, 2.4e-4), str(run / "policy_4896.pt"): (4896, {18000}, 2.4e-4)}
+    ck.update(ckpts or {})
+    for f, v in ck.items():
+        if f != start and v is not None:
+            Path(f).write_bytes(b"pt")
     seen = []
-    monkeypatch.setattr(L.t23, "adam_steps", lambda p: restored if p == u1 else pytest.fail(p))
-    monkeypatch.setattr(t28.T28Launch, "stage_train", lambda self: seen.append(t28.START_OPTIMIZER) or ([], "trained"))
-    return lu, seen
+    monkeypatch.setattr(L.t23, "adam_steps", lambda p: ck[str(p)] if Path(p).is_file() else pytest.fail(f"read {p}"))
+    monkeypatch.setattr(L.t18.T18Launch, "stage_train", lambda self: seen.append("trained") or ([], "trained"))
+    monkeypatch.setattr(t28.T28Launch, "stage_train", lambda self: pytest.fail("T28's check reads policy_<it0 + 2>.pt"))
+    return lu, seen, run
 
 
-def test_round_2_train_matches_the_recorded_optimizer(tmp_path, monkeypatch):
-    lu, seen = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4e-4))
-    assert lu.stage_train() == ([], "trained") and seen == [(4597, {12000}, "2.400000e-04")]
-    assert t28.START_OPTIMIZER == (4298, {6000}, "2.562891e-04")                      # restored after the call
+@pytest.mark.parametrize("shadow", [False, True])
+def test_round_2_train_matches_the_recorded_optimizer_and_the_save_schedule(tmp_path, monkeypatch, shadow):
+    lu, seen, _ = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4e-4), shadow=shadow)
+    outs, note = lu.stage_train()
+    assert seen == ["trained"] and note.startswith("trained; restored optimizer and Adam steps checked at 4 and 300 updates")
+    assert "policy_4600.pt, policy_4896.pt; save interval 50" in note and L.save_interval() == 50
+    assert all(json.loads((lu.out / "train" / f"{a}.json").read_text())["optimizer"] == "restored" for a in lu.arms())
+    assert t28.START_OPTIMIZER == (4298, {6000}, "2.562891e-04")
+
+
+@pytest.mark.parametrize("ckpts, match", [
+    ({"policy_4600.pt": (4600, {12081}, 2.4e-4)}, "policy_4600.pt has iteration 4600 and Adam steps \\[12081\\], expected 4600 and 12080"),
+    ({"policy_4600.pt": (4599, {12080}, 2.4e-4)}, "policy_4600.pt has iteration 4599"),
+    ({"policy_4896.pt": (4896, {17980}, 2.4e-4)}, "policy_4896.pt has iteration 4896 and Adam steps \\[17980\\], expected 4896 and 18000"),
+    ({"policy_4600.pt": None}, "policy_4600.pt is missing"),
+    ({"policy_4896.pt": None}, "policy_4896.pt is missing")])
+def test_round_2_train_stops_on_a_wrong_or_missing_scheduled_checkpoint(tmp_path, monkeypatch, ckpts, match):
+    lu, seen, _ = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4e-4), {str(tmp_path / "run" / k): v for k, v in ckpts.items()})
+    with pytest.raises(L.StageError, match=match):                   # a StageError, never FileNotFoundError
+        lu.stage_train()
+
+
+def test_round_2_train_stops_on_a_log_without_the_restore_line(tmp_path, monkeypatch):
+    lu, seen, _ = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4e-4))
+    log = lu.out / "train" / f"{lu.arms()[0]}.log"
+    log.write_text(log.read_text().replace("Adam steps [12000]", "Adam steps [6000]"))
+    with pytest.raises(L.StageError, match="the log does not show the restored optimizer"):
+        lu.stage_train()
 
 
 @pytest.mark.parametrize("restored", [(4597, {12000}, 2.5e-4), (4597, {12020}, 2.4e-4), (4598, {12000}, 2.4e-4),
                                       (4597, {12000}, 2.400005e-4)])
 def test_round_2_train_stops_on_an_optimizer_mismatch(tmp_path, monkeypatch, restored):
-    lu, seen = train_stage(tmp_path, monkeypatch, restored)
+    lu, seen, _ = train_stage(tmp_path, monkeypatch, restored)
     with pytest.raises(L.StageError, match="round 1's training log recorded iteration 4597, Adam steps 12000, lr 2.400000e-04"):
         lu.stage_train()
     assert seen == []
 
 
 def test_round_2_train_within_t28s_tolerance(tmp_path, monkeypatch):
-    lu, seen = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4000001e-4))   # equal at %.6e, as T28 compares
+    lu, seen, _ = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4000001e-4))   # equal at %.6e, as T28 compares
     lu.stage_train()
-    assert seen == [(4597, {12000}, "2.400000e-04")]
+    assert seen == ["trained"]
+
+
+def test_save_interval_is_go2_flat_cfgs():
+    from configs.go2_flat_cfg import Go2FlatConfig
+    assert L.save_interval() == Go2FlatConfig().policy_training_config.save_interval == 50
 
 
 # ---------------------------------------------------------------- CALIBRATION_DEGENERATE: stop / reuse-previous
@@ -577,13 +796,17 @@ def test_score_and_status_record_calibration_per_block(tmp_path, monkeypatch):
     (out / "r2_b2_U" / "retrain" / "calibration_reuse.json").write_text(json.dumps(dict(calibration=L.reuse_text(2, DEGENERATE))))
     pr = L.Protocol(P, None)
     pr.ran, pr.reports = {1: [1, 2, 3], 2: [1, 2, 3]}, {"r1", "r2_b1_U", "r2_b1_F", "r2_b2_U", "r2_b2_F", "r2_b3_U", "r2_b3_F"}
-    monkeypatch.setattr(L.score, "readout", lambda *a: dict(outcome="SCORED", reasons=[], rounds=[], quorum=2, continuing=[1, 2, 3],
-                                                             next_round=False, exposure_multiple=1, bars={}, start={}))
+    seen = []
+    monkeypatch.setattr(L.score, "readout", lambda *a, costs=None: seen.append(costs) or dict(
+        outcome="SCORED", reasons=[], rounds=[], quorum=2, continuing=[1, 2, 3], next_round=False, exposure_multiple=1, bars={},
+        start={}, costs=costs))
     monkeypatch.setattr(L.score, "text", lambda v: "NEXT ROUND: no\n")
     pr.score(2, {})
     cal = json.loads((out / "score" / "r2.json").read_text())["calibration"]
     assert cal["r2b2"] == "calibration: reused from round 1 (0 complete falls, 40 surviving episodes in cal.npz)"
     assert cal["r2b1"] == cal["r1b1"] == "fresh: recalibrated on this round's calibration" and len(cal) == 6
+    assert sorted(seen[0]) == ["r1", "r2_b1_F", "r2_b1_U", "r2_b2_F", "r2_b2_U", "r2_b3_F", "r2_b3_U"]       # every attempt's cost
+    assert json.loads((out / "score" / "r2.json").read_text())["costs"]["r2_b2_U"]["recordings"] == 0
 
 
 def test_swapped_restores_module_globals():

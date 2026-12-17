@@ -27,11 +27,20 @@ friction vs START); x0.30 falls and movement reported as T28 does.
 Modes (no GPU code is imported or called at import time or in a dry run):
   --dry-run  binds every round, block, lane, recording, refit, evaluation cell, run ID, seed, input and output path and
              the GPU-h estimate; writes plan.json + plan.txt to a fresh folder (--out, or a new temp folder); returns 0.
-  real       refuses (exit 2, naming what is missing) unless BOTH --t28-verified <T28 completion.json> with sha256 =
-             --t28-sha256 (and "complete": true) AND a non-empty --approval with no '<' and no 'PLACEHOLDER' are given.
+  real       refuses (exit 2, naming what is missing, nothing written) unless BOTH the T28 record AND a non-empty
+             --approval with no '<' and no 'PLACEHOLDER' are given. The T28 record: --t28-verified is the T28 verifier's
+             verify.json (approvals/t28_verify.py, sha256 T28_VERIFIER_SHA256) with sha256 = --t28-sha256, saying ok,
+             complete, no problems and the pinned tool_sha256; the launch folder it names (a relative "run" resolves against
+             --t28-root, default /workspace/wt/t28, where the verifier runs) has completion.json complete, a
+             verdict/verdict.json whose report_sha256 is report/report.json's, and arms.<--recipe>.passes true. The
+             hashes of verify.json and of T28's launch_manifest.json, completion.json, verdict.json and report.json, the
+             outcome and the recipe's pass flag go into the lock (t32_manifest.json and every sub-launch manifest) and are
+             re-checked before every GPU stage and on --resume.
              Refuses an existing --out (unless --resume of the same plan and lock). Writes t32_manifest.json,
-             status/<step>.json per protocol step, the sub-launches' own status files, score/r<r>.json and completion.json.
-             Exit 0 complete, 3 complete but stopped early (gate or stop rule), 1 not complete (resume), 2 refused.
+             status/<step>.json per protocol step, the sub-launches' own status files, score/r<r>.json and completion.json
+             (both with the cost of every attempted sub-launch: recordings, env steps, falls, resets, refits, lanes, stage
+             wall seconds; sub-launches stopped by a gate or an error included). Exit 0 complete, 3 complete but stopped
+             early (gate or stop rule), 1 not complete (resume), 2 refused.
 
 UNRESOLVED (draft section 10 and the gate; each a flag with the default below, to be fixed in a dated decision):
   --recipe S            Shift-only; T28's verified score decides (only one of arms.S/M passes: that one; both: S)
@@ -58,6 +67,10 @@ Choices where the draft is open or silent (see the T32 hand-off):
   - Shift-only still records the nominal batch: go2_t28_split (reused unchanged) needs it; +1 recording per collection.
   - A gate failure stops the block (STOP-GATE); in round 1 one sub-launch holds every block, so it stops the protocol.
   - Round r >= 2 holds out every earlier round's probe and calibration recordings (U chain and shadow).
+  - Rounds >= 2 check each lane's saved optimizer on the checkpoints training actually writes (every
+    Go2FlatConfig save_interval = 50 iterations and the last): the first scheduled save after the start and the final
+    one (round 2: policy_4600.pt at 4 updates, policy_4896.pt at 300). T28's check reads policy_<start + 2>.pt, a
+    scheduled save only for H24A's start at 4298; round 1 keeps T28's check unchanged.
   - A chained start's expected optimizer is fixed before its launch from round r-1's training log (last logged
     iteration; restored Adam steps + 20 per logged update; the last Loss/policy_learning_rate of the wandb offline run
     the log names in its "wandb sync" line) and written into the round-r manifest; the train stage compares it with the
@@ -130,7 +143,7 @@ def config(**given):
 # ---------------------------------------------------------------- the plan (pure: no file is read or written)
 def start_optimizer(r, n):
     """(iteration, Adam steps) of a round-r start: H24A's, then + (n - 1) iterations and + 20 n steps per earlier round
-    (T28's check: after k updates policy_<it0 + k - 1>.pt holds it0 + k - 1 and steps + 20 k)."""
+    (after k updates policy_<it0 + k - 1>.pt, when saved, holds it0 + k - 1 and steps + 20 k)."""
     return H24A_IT + (n - 1) * (r - 1), H24A_STEPS + t23.STEPS_PER_UPDATE * n * (r - 1)
 
 
@@ -314,11 +327,31 @@ def recorded_optimizer(log):
     return [its[-1], int(start[0][2]) + t23.STEPS_PER_UPDATE * len(its), f"{lrs[-1]:.6e}"]
 
 
-def stop_branch_digest(path):
-    """go2_t16_horizon_pilot.aux_digest of a world-model checkpoint (torch; workstation only)."""
-    import torch
+def save_interval():
+    """Go2FlatConfig's policy save interval: policy_training.py saves policy_<it>.pt when it % interval == 0, and the last."""
+    import configs.go2_flat_cfg as cfg
+    if Path(cfg.__file__).resolve() != MB / "configs" / "go2_flat_cfg.py":
+        raise StageError(f"configs.go2_flat_cfg resolved to {cfg.__file__}, not {MB / 'configs'}")
+    return int(cfg.Go2FlatConfig().policy_training_config.save_interval)
+
+
+def stop_branch_digest(ckpt):
+    """go2_t16_horizon_pilot.aux_digest of a world-model checkpoint (a path, or the loaded checkpoint dict; torch,
+    workstation only). A checkpoint without stop-branch tensors is refused: its digest would be the empty hash."""
     import go2_t16_horizon_pilot as hp
-    return hp.aux_digest(torch.load(path, map_location="cpu", weights_only=False)["system_dynamics_state_dict"])
+    if not isinstance(ckpt, dict):
+        import torch
+        ckpt = torch.load(ckpt, map_location="cpu", weights_only=False)
+    sd = ckpt["system_dynamics_state_dict"]
+    if not any(k.startswith(hp.AUX_PREFIXES) for k in sd):
+        raise StageError(f"no stop-branch tensors ({', '.join(hp.AUX_PREFIXES)}) in the world model's state dict")
+    return hp.aux_digest(sd)
+
+
+def stop_branch_kept(prev, refit, pilot_aux):
+    """reuse-previous's check: (kept, digest of prev): the refit's stop branch and its fit record's aux_sha256 are prev's."""
+    want = stop_branch_digest(prev)
+    return pilot_aux == want and stop_branch_digest(refit) == want, want
 
 
 def reuse_text(r, counts):
@@ -335,29 +368,79 @@ def calibration_note(folder):
 
 
 # ---------------------------------------------------------------- the lock
-def lock_problems(t28_verified, t28_sha256, approval):
-    """[] only with a T28 completion.json whose sha256 is the given one (and complete) and a real approval string."""
-    p = []
-    if not t28_verified:
-        p.append("--t28-verified <path to T28 completion.json> is missing")
-    elif not Path(t28_verified).is_file():
-        p.append(f"--t28-verified {t28_verified}: no such file")
-    if not t28_sha256:
+T28_VERIFIER_SHA256 = "940ac81cd9c4a038164f7a21ae683aafc3c491aaee7f543a29a4ebfb029b5d17"   # approvals/t28_verify.py
+T28_ROOT = "/workspace/wt/t28"            # the verifier runs there: verify.json's relative "run" resolves against it
+T28_FILES = dict(launch_manifest="launch_manifest.json", completion="completion.json", verdict="verdict/verdict.json",
+                 report="report/report.json")
+
+
+def t28_evidence(verified, root, recipe):
+    """(problems, record): the T28 verifier's verify.json says ok, complete, no problems, written by the pinned verifier;
+    the launch folder it names is complete, its verdict was computed on its report and arms.<recipe>.passes is true.
+    The record holds the files' sha256, the outcome and the recipe's pass flag (None when a file is missing)."""
+    try:
+        v = json.loads(Path(verified).read_text())
+        run = Path(v["run"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return [f"--t28-verified {verified} is not a T28 verify.json ({e!r})"], None
+    p = [f"verify.json: {k} is {v.get(k)!r}, not {w!r}" for k, w, bad in (
+        ("ok", True, v.get("ok") is not True), ("complete", True, v.get("complete") is not True),
+        ("problems", [], v.get("problems") != []), ("tool_sha256", T28_VERIFIER_SHA256, v.get("tool_sha256") != T28_VERIFIER_SHA256)) if bad]
+    folder = run if run.is_absolute() else Path(root) / run
+    missing = [rel for rel in T28_FILES.values() if not (folder / rel).is_file()]
+    if missing:
+        return p + [f"T28 launch folder {folder} (verify.json run {str(run)!r}, --t28-root {root}): no {', '.join(missing)}"], None
+    try:
+        comp, vd = (json.loads((folder / T28_FILES[k]).read_text()) for k in ("completion", "verdict"))
+        passes, complete = vd["arms"][recipe]["passes"], comp.get("complete")
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return p + [f"T28 completion.json / verdict.json in {folder} unreadable or without arms.{recipe} ({e!r})"], None
+    if complete is not True:
+        p.append(f"{folder / T28_FILES['completion']} does not record a complete T28 launch")
+    rep = sha256(folder / T28_FILES["report"])
+    if vd.get("report_sha256") != rep:
+        p.append(f"T28 verdict report_sha256 {str(vd.get('report_sha256'))[:12]} is not report.json's {rep[:12]}")
+    if passes is not True:
+        p.append(f"T28 verdict: arms.{recipe}.passes is {passes!r} (outcome {vd.get('outcome')}): recipe {recipe} did not pass")
+    rec = dict(verify_sha256=sha256(verified), run=str(folder), outcome=vd.get("outcome"), recipe=recipe, recipe_passes=passes,
+               **{f"{k}_sha256": sha256(folder / rel) for k, rel in T28_FILES.items()})
+    return p, rec
+
+
+def lock_problems(lock):
+    """[] only with the verified T28 record (t28_evidence; lock t28_verified, t28_sha256 = verify.json's sha256, t28_root,
+    recipe) and a real approval string. A lock that carries the launch-time record ("t28") must still match it."""
+    p, v, want, approval = [], lock.get("t28_verified"), lock.get("t28_sha256"), lock.get("approval")
+    if not v:
+        p.append("--t28-verified <path to the T28 verifier's verify.json> is missing")
+    elif not Path(v).is_file():
+        p.append(f"--t28-verified {v}: no such file")
+    if not want:
         p.append("--t28-sha256 is missing")
-    elif t28_verified and Path(t28_verified).is_file():
-        got = sha256(t28_verified)
-        if got != t28_sha256.strip().lower():
-            p.append(f"--t28-verified sha256 {got} != --t28-sha256 {t28_sha256}")
+    elif v and Path(v).is_file():
+        got = sha256(v)
+        if got != want.strip().lower():
+            p.append(f"--t28-verified sha256 {got} != --t28-sha256 {want}")
         else:
-            try:
-                if json.loads(Path(t28_verified).read_text()).get("complete") is not True:
-                    p.append(f"{t28_verified} does not record a complete T28 launch")
-            except (ValueError, AttributeError) as e:
-                p.append(f"{t28_verified} is not a T28 completion.json ({e!r})")
+            q, rec = t28_evidence(v, lock.get("t28_root") or T28_ROOT, lock.get("recipe"))
+            p += q
+            if not q and "t28" in lock and lock["t28"] != rec:
+                p.append("the T28 record changed since the launch: " + ", ".join(
+                    k for k in sorted(set(rec) | set(lock["t28"] or {})) if rec.get(k) != (lock["t28"] or {}).get(k)))
     if not (approval or "").strip():
         p.append("--approval is missing or empty")
     elif "<" in approval or "PLACEHOLDER" in approval.upper():
         p.append(f"--approval {approval!r} is a placeholder (contains '<' or PLACEHOLDER)")
+    return p
+
+
+def launch_lock_problems(lock, recipe):
+    """A sub-launch's lock: lock_problems, the launch-time T28 record present, and the recipe this launch runs."""
+    p = lock_problems(lock)
+    if "t28" not in lock:
+        p.append("the lock carries no T28 record (main records it at launch)")
+    if lock.get("recipe") != recipe:
+        p.append(f"the lock was checked for recipe {lock.get('recipe')}, this launch runs {recipe}")
     return p
 
 
@@ -413,7 +496,7 @@ class T32Round(t28.T28Launch):
     def init(cls, out, lock, paths, settings, root=".", rsl_root=None):
         """T18's init (fresh folder, clean tree, inputs hashed, code pinned) without a decisions-log row; GPU stages are
         allowed only with the T32 lock, re-checked before every GPU stage (check_approval)."""
-        p = lock_problems(lock.get("t28_verified"), lock.get("t28_sha256"), lock.get("approval")) if lock is not None else []
+        p = launch_lock_problems(lock, settings["recipe"]) if lock is not None else []
         if p:
             raise StageError("T32 lock: " + "; ".join(p))
         man = super().init(out, None, paths, settings, root=root, rsl_root=rsl_root)
@@ -422,8 +505,7 @@ class T32Round(t28.T28Launch):
         return man
 
     def check_approval(self):
-        a = self.manifest["approval"] or {}
-        p = lock_problems(a.get("t28_verified"), a.get("t28_sha256"), a.get("approval"))
+        p = launch_lock_problems(self.manifest["approval"] or {}, self.S("recipe"))
         if p:
             raise StageError("T32 lock: " + "; ".join(p))
 
@@ -517,8 +599,36 @@ class T32Round(t28.T28Launch):
         if (got_it, got_steps, f"{got_lr:.6e}") != (it, {steps}, lr):
             raise StageError(f"start optimizer: checkpoint iteration {got_it}, Adam steps {sorted(got_steps)}, lr {got_lr:.6e}; "
                              f"round {r - 1}'s training log recorded iteration {it}, Adam steps {steps}, lr {lr}")
-        with swapped(t28, START_OPTIMIZER=(it, {steps}, lr)):
-            return super().stage_train()
+        outs, note = t18.T18Launch.stage_train(self)       # as T28's stage_train, with the checks on the save schedule
+        return outs, note + self.check_saved_optimizer(it, steps, lr)
+
+    def check_saved_optimizer(self, it0, base, lr):
+        """T28's per-lane checks (restore line, '; saved optimizer', Adam steps) on the checkpoints policy_training.py
+        actually writes: the first scheduled save (iteration % save_interval == 0) and the final one, each holding
+        base + 20 per update so far. T28 reads policy_<it0 + 2>.pt, a scheduled save only when it0 = 4298 (round 1)."""
+        n, every = self.S("ppo_iterations"), save_interval()
+        final = it0 + n - 1
+        first = min(it0 + (-it0) % every, final)
+        start = str(Path(self.inp("start_policy")).resolve())
+        for arm in self.arms():
+            p = self.out / "train" / f"{arm}.json"
+            rec = json.loads(p.read_text())
+            text = (self.out / "train" / f"{arm}.log").read_text(errors="replace")
+            line = RESTORE_LINE.findall(text)
+            if [(str(Path(x).resolve()), y, int(z)) for x, y, z in line] != [(start, lr, base)] or \
+                    not re.search(r"; saved optimizer$", text, re.M):
+                raise StageError(f"{arm}: the log does not show the restored optimizer ({line})")
+            for i in sorted({first, final}):
+                f, want = Path(rec["run_dir"]) / f"policy_{i}.pt", base + t23.STEPS_PER_UPDATE * (i - it0 + 1)
+                if not f.is_file():
+                    raise StageError(f"{arm}: {f} is missing (saved every {every} iterations and at the last, from {it0})")
+                got, st, _ = t23.adam_steps(f)
+                if got != i or st != {want}:
+                    raise StageError(f"{arm}: {f.name} has iteration {got} and Adam steps {sorted(st)}, expected {i} and {want}")
+            rec.update(optimizer="restored")
+            p.write_text(json.dumps(rec, indent=1))
+        return (f"; restored optimizer and Adam steps checked at {first - it0 + 1} and {n} updates (policy_{first}.pt, "
+                f"policy_{final}.pt; save interval {every})")
 
     # ------------------------------------------------------------ CALIBRATION_DEGENERATE in rounds >= 2
     def reuse_mode(self):
@@ -547,8 +657,8 @@ class T32Round(t28.T28Launch):
             raise StageError("calibration reuse is for one-block chained launches only")
         r, c = reuse[0], counts[f"r{t28.blk(reuse[0])}"]
         wm, pj = self.out / "refit" / f"r{r}" / "wm.pt", self.out / "refit" / f"r{r}" / "wm.pt.pilot.json"
-        want = stop_branch_digest(self.inp("h24_model"))
-        if json.loads(pj.read_text()).get("aux_sha256") != want or stop_branch_digest(wm) != want:
+        kept, want = stop_branch_kept(self.inp("h24_model"), wm, json.loads(pj.read_text()).get("aux_sha256"))
+        if not kept:
             raise StageError(f"r{r}: the refit's stop branch is not M_r-1's recalibrated one ({self.inp('h24_model')})")
         dst = self.round_model(r)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -609,6 +719,44 @@ class T32Shadow(T32Round):
         return [p, p.with_suffix(".txt")], f"pipeline {rep['verdicts']['pipeline']}"
 
 
+def launch_cost(folder):
+    """What one sub-launch spent, read from its folder whatever state it stopped in (done, gate, error, running): every
+    stage attempt's state and wall seconds (status/<stage>[.attemptN].json); every recording on disk per record attempt
+    (record/ and retried record.attemptN/), with env steps, exposure, falls and resets from that attempt's collection
+    log, or env steps from each file's metadata when the stage stopped before writing the log; refits, lanes and
+    evaluation cells on disk."""
+    f, kinds = Path(folder), dict(t28.STAGES)
+    stages = {}
+    for p in sorted((f / "status").glob("*.json")):
+        x = json.loads(p.read_text())
+        stages[p.stem] = dict(state=x.get("state"), kind=kinds.get(p.stem.split(".")[0]), wall_s=x.get("wall_s"))
+    record = []
+    for d in sorted(x for x in f.glob("record*") if x.is_dir()):
+        files, cp = sorted(d.glob("r*/*.npz")), d / "collection_log.json"
+        if cp.is_file():
+            c = json.loads(cp.read_text())
+            record.append(dict(folder=d.name, recordings=len(files), logged=len(c["entries"]), env_steps=c["total_env_steps"],
+                               exposure_s=c["total_exposure_s"], falls=sum(k["falls"] for k in c["per_kind"].values()),
+                               resets=sum(k["resets"] for k in c["per_kind"].values()), per_kind=c["per_kind"]))
+            continue
+        steps = {}
+        for x in files:
+            try:
+                steps[str(x.relative_to(f))] = t28.fresh_count([x])
+            except Exception:                   # a recording cut off mid-write: counted, its size unknown
+                steps[str(x.relative_to(f))] = None
+        record.append(dict(folder=d.name, recordings=len(files), logged=0, files=steps,
+                           env_steps=None if None in steps.values() else sum(steps.values()), exposure_s=None, falls=None,
+                           resets=None, note="no collection log (the record stage stopped before writing it): env steps "
+                                             "from each file's metadata; falls and resets not counted"))
+    wall = [x["wall_s"] for x in stages.values() if x["wall_s"] is not None]
+    known = {k: None if None in [x[k] for x in record] else sum(x[k] for x in record) for k in ("env_steps", "exposure_s", "falls", "resets")}
+    return dict(stages=stages, record=record, recordings=sum(x["recordings"] for x in record), **known,
+                refits=len(list(f.glob("refit*/r*/wm.pt"))), lanes=len(list(f.glob("train*/*.json"))),
+                cells=len(list(f.glob("eval*/f*/*/episodes.csv"))), wall_s=sum(wall),
+                gpu_wall_s=sum(x["wall_s"] for x in stages.values() if x["wall_s"] is not None and x["kind"] == "gpu"))
+
+
 def round_completion(L):
     """A sub-launch is complete when every stage is done with unchanged outputs and its report validated every cell."""
     problems = [f"stage {n} is {(L.status(n) or {}).get('state', 'not run')}" for n, _ in L.STAGES
@@ -652,7 +800,7 @@ def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None):
 class Protocol:
     def __init__(self, P, lock, root=".", paths=None, rsl_root=None, retry=None):
         self.P, self.lock, self.root, self.paths, self.rsl_root, self.retry = P, lock, Path(root), paths or {}, rsl_root, retry
-        self.out = Path(P["out"])
+        self.out, self.ran, self.reports = Path(P["out"]), {}, set()
 
     def status(self, step):
         p = self.out / "status" / f"{step}.json"
@@ -714,6 +862,21 @@ class Protocol:
                                  f"expects {so['iteration']} / {so['adam_steps']}")
         return dict(U=pol(LU, b["tags"]["U"]), F=pol(LF, b["tags"]["F"]), M=(str(m), rec), opt=opt)
 
+    def costs(self):
+        """Every sub-launch attempted so far, in any state (gate-stopped and errored ones included), with its cost."""
+        out = {}
+        for rd in self.P["rounds"]:
+            for la in rd["launches"]:
+                if not Path(la["folder"]).is_dir():
+                    continue
+                st = self.status(la["name"]) or {}
+                try:
+                    c = launch_cost(la["folder"])
+                except Exception as e:                  # the cost record must not stop the protocol's own record
+                    c = dict(error=f"cost not readable: {e!r}")
+                out[la["name"]] = dict(round=rd["round"], state=st.get("state", "not run by the protocol"), note=st.get("note"), **c)
+        return out
+
     def score(self, r, gates):
         rounds = [dict(round=rd["round"], blocks=[dict(block=b["block"], seed=b["seed"], **b["tags"]) for b in rd["blocks"]
                                                   if b["block"] in self.ran[rd["round"]]]) for rd in self.P["rounds"][:r]]
@@ -723,7 +886,7 @@ class Protocol:
             pol.update(rep["policies"])
             coll[name] = rep["collection"].get("per_kind")
         bar = json.loads((self.out / "r1" / "bar.json").read_text())["t19"]
-        v = score.readout(pol, rounds, bar, gates, self.P["settings"]["blocks"])
+        v = score.readout(pol, rounds, bar, gates, self.P["settings"]["blocks"], costs=self.costs())
         p = self.out / "score" / f"r{r}.json"
         p.parent.mkdir(exist_ok=True)
         cal = {f"r{rd['round']}b{b['block']}": calibration_note(b["launch"]["U"]) for rd in self.P["rounds"][:r]
@@ -778,8 +941,10 @@ class Protocol:
 
     def finish(self, error=None, stop=None):
         done = error is None
+        costs = self.costs()
         rec = dict(complete=done, stopped_early=stop, problems=[error] if error else [], scored=sorted(self.ran),
-                   final_round=max(self.ran) if done else None, utc=now())
+                   final_round=max(self.ran) if done else None, utc=now(), cost_totals=score.cost_totals(costs),
+                   stopped={k: c for k, c in costs.items() if c["state"] != "done"}, costs=costs)
         (self.out / "completion.json").write_text(json.dumps(rec, indent=1))
         print(f"[t32] {'COMPLETE' if done else 'NOT COMPLETE: ' + error}" + (f" (stopped early: {stop})" if stop else ""))
         return 1 if error else (3 if stop else 0)
@@ -792,15 +957,21 @@ def start_real(P, lock, root=".", paths=None, rsl_root=None, resume=False, retry
         if not mp.is_file():
             raise StageError(f"--resume: {out} has no t32_manifest.json")
         man = json.loads(mp.read_text())
-        if json.dumps(man["plan"], sort_keys=True) != json.dumps(P, sort_keys=True) or man["lock"]["t28_sha256"] != lock["t28_sha256"]:
-            raise StageError("--resume: the settings or the T28 record differ from the launch's")
+        if json.dumps(man["plan"], sort_keys=True) != json.dumps(P, sort_keys=True) or \
+                any(man["lock"].get(k) != lock.get(k) for k in ("t28_sha256", "t28_root", "recipe", "t28")):
+            raise StageError("--resume: the settings or the T28 record (verify.json, T28's manifest, completion, verdict, "
+                             "report, recipe pass flag) differ from the launch's")
     else:
         if out.exists():
             raise StageError(f"{out} exists: T32 always starts in a fresh folder (or --resume the same plan)")
         (out / "status").mkdir(parents=True)
         mp.write_text(json.dumps(dict(protocol=P["protocol"], created_utc=now(), lock=lock, plan=P), indent=1))
         (out / "plan.txt").write_text(plan_text(P) + "\n")
-    return Protocol(P, lock, root, paths, rsl_root, retry).run()
+    pr = Protocol(P, lock, root, paths, rsl_root, retry)
+    try:
+        return pr.run()
+    except StageError as e:                             # completion.json still records what every attempt spent
+        return pr.finish(error=f"protocol stopped: {e}")
 
 
 # ---------------------------------------------------------------- command line
@@ -810,8 +981,9 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="bind and print the plan; run nothing")
     p.add_argument("--out", type=Path, default=None, help="fresh folder (dry run default: a new temp folder; real default "
                                                           "logs/p2/t32_repeated_<UTC MMDD_HHMM>)")
-    p.add_argument("--t28-verified", default=None, help="T28 completion.json (real mode)")
-    p.add_argument("--t28-sha256", default=None)
+    p.add_argument("--t28-verified", default=None, help="the T28 verifier's verify.json (approvals/t28_verify.py; real mode)")
+    p.add_argument("--t28-sha256", default=None, help="sha256 of that verify.json")
+    p.add_argument("--t28-root", default=T28_ROOT, help=f"where verify.json's relative run folder resolves [{T28_ROOT}]")
     p.add_argument("--approval", default=None, help="the approval record text (real mode)")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--retry", default=None, help="retry this stage of the first sub-launch that stopped on it")
@@ -831,11 +1003,15 @@ def main(argv=None):
         p.add_argument(f"--{k.replace('_', '-')}", type=rounds_list, default=None, help="rounds separated by ';' (see docstring)")
     a = p.parse_args(argv)
     try:
-        if not a.dry_run:                                   # the lock, before anything is read or written
-            problems = lock_problems(a.t28_verified, a.t28_sha256, a.approval)
+        if not a.dry_run:                                   # the lock, before anything is written
+            lock = dict(t28_verified=a.t28_verified and str(Path(a.t28_verified).resolve()), t28_sha256=a.t28_sha256,
+                        t28_root=str(Path(a.t28_root).resolve()), recipe=config(out="-", recipe=a.recipe)["recipe"],
+                        approval=a.approval)
+            problems = lock_problems(lock)
             if problems:
                 print("[t32] REFUSED (real mode is locked): " + "; ".join(problems))
                 return 2
+            lock.update(t28_sha256=a.t28_sha256.strip().lower(), t28=t28_evidence(lock["t28_verified"], lock["t28_root"], lock["recipe"])[1])
         out = a.out
         if a.dry_run and out is None:
             out = Path(tempfile.mkdtemp(prefix="t32_dry_")) / "plan"
@@ -852,7 +1028,6 @@ def main(argv=None):
             (out / "plan.txt").write_text(text + "\n")
             print("[t32] DRY RUN: nothing runs; no GPU code is imported or called\n" + text + f"\n[t32] plan written to {out}")
             return 0
-        lock = dict(t28_verified=str(Path(a.t28_verified).resolve()), t28_sha256=a.t28_sha256.strip().lower(), approval=a.approval)
         return start_real(P, lock, resume=a.resume, retry=a.retry)
     except StageError as e:
         print(f"[t32] ERROR: {e}")

@@ -108,3 +108,29 @@ def test_cli_writes_once(tmp_path, capsys):
         sc.main(["--input", str(inp), "--out", str(tmp_path / "v.json")])
     inp.write_text(json.dumps(dict(policies=policies(), rounds=[R1], bar=dict(BAR, min_pairs=2))))
     assert sc.main(["--input", str(inp), "--out", str(tmp_path / "w.json")]) == 3
+
+
+COST = dict(state="gate_failed", recordings=4, env_steps=1_280_000, exposure_s=25600.0, falls=7, resets=900, refits=1, lanes=0,
+            cells=0, wall_s=4000.0, gpu_wall_s=3900.0, record=[])
+
+
+def test_a_gate_stopped_block_keeps_its_cost_and_totals_count_every_attempt():
+    p = policies()
+    for f in ("0.3", "1"):
+        del p[f"U9203@{f}"], p[f"C9203@{f}"], p[f"F9203@{f}"]
+    costs = {"r1": dict(COST, state="done", recordings=12), "r2_b1_U": dict(COST, state="done"), "r2_b3_U": COST,
+             "r2_b2_F": dict(COST, state="done", env_steps=None)}
+    v = sc.readout(p, [R1, R2], BAR, gates={"r2b3": "NO_STOP_WEIGHT"}, costs=costs)
+    gated = v["rounds"][1]["blocks"][2]
+    assert gated["stops"] == ["STOP-GATE"] and gated["cost"] == {"r2_b3_U": COST}
+    assert v["rounds"][0]["blocks"][1]["cost"] == {"r1": costs["r1"]} and v["rounds"][1]["blocks"][1]["cost"] == {"r2_b2_F": costs["r2_b2_F"]}
+    t = v["cost_totals"]
+    assert (t["recordings"], t["refits"], t["wall_s"], t["launches"]) == (24, 4, 16000.0, 4) and t["stopped"] == ["r2_b3_U"]
+    assert t["env_steps"] is None and t["falls"] == 28                        # one attempt's size unknown: no total claimed
+    txt = sc.text(v)
+    assert "spent by r2_b3_U (gate_failed): 4 recordings (1280000 env steps, 7 falls, 900 resets)" in txt
+    assert "COST of every attempted sub-launch (4; stopped: r2_b3_U): 24 recordings (unknown env steps" in txt
+    assert txt.splitlines()[-1].startswith("NEXT ROUND")                      # the launcher's status note
+    del p["C9202@1"]
+    v = sc.readout(p, [R1, R2], BAR, gates={"r2b3": "NO_STOP_WEIGHT"}, costs=costs)
+    assert v["outcome"] == "INCOMPLETE" and v["costs"] == costs and sc.text(v).splitlines()[-1].startswith("T32 READOUT: INCOMPLETE")
