@@ -2,7 +2,8 @@
 dry-run plan (two rounds, a matched control per round, round 2 chained from round 1's policy, model and optimizer), distinct
 seeds and run IDs (T28's and earlier ones refused), fresh-folder refusals, the sub-launches' commands (T28's launcher with
 one recipe; chained start and model; no START in later rounds), the chain check on round 1's files, and the protocol's
-round / stop flow."""
+round / stop flow, the round >= 2 optimizer expectation from round r-1's log (no checkpoint fallback), and
+CALIBRATION_DEGENERATE in rounds >= 2 (stop / reuse-previous; round 1 unchanged)."""
 import json
 from pathlib import Path
 import subprocess
@@ -204,11 +205,14 @@ def repo(tmp_path, monkeypatch):
     return root, paths
 
 
-def sub(root, paths, cls, name, r, blocks, chain, lock=None, **inputs):
-    P = L.plan(L.config(out=str(root / "t32")))
+OPT2 = [4597, 12000, "2.400000e-04"]          # round 2's expected start optimizer, as round 1's log would record it
+
+
+def sub(root, paths, cls, name, r, blocks, chain, lock=None, cal="stop", **inputs):
+    P = L.plan(L.config(out=str(root / "t32"), cal_degenerate=cal))
     held = {str(root / "logs" / "in" / "u1.pt"): L.sha256(root / "logs" / "in" / "u1.pt")} if r > 1 else {}
-    cls.init(root / "t32" / name, lock, dict(paths, **inputs), L.launch_settings(P, r, blocks, chain, held), root=root,
-             rsl_root=root.parent / "rsl_rl_rwm")
+    cls.init(root / "t32" / name, lock, dict(paths, **inputs), L.launch_settings(P, r, blocks, chain, held, OPT2 if r > 1 else None),
+             root=root, rsl_root=root.parent / "rsl_rl_rwm")
     return cls(root / "t32" / name, root=root), P
 
 
@@ -240,7 +244,7 @@ def test_round_2_launches_start_from_round_1s_policy_model_and_optimizer(tmp_pat
     u1, f1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "f1", "m1"))
     lu, _ = sub(root, paths, L.T32Chain, "r2_b2_U", 2, [2], "U", start_policy=u1, h24_model=m1)
     c = lu.commands()
-    assert lu.arms() == ("C9202", "U9202") and lu.rounds() == ["2S"] and lu.S("start_optimizer") == [4597, 12000]
+    assert lu.arms() == ("C9202", "U9202") and lu.rounds() == ["2S"] and lu.S("start_optimizer") == OPT2
     assert {arg(x, "--checkpoint") for x in c["record"]} == {u1} and [arg(x, "--seed") for x in c["record"]] == ["3202", "3212", "3222", "3232"]
     assert [arg(x, "--init") for x in c["refit"]] == [m1] and arg(c["refit"][0], "--seed") == "322"
     cc, uu = c["train"]
@@ -278,6 +282,34 @@ def test_gpu_stages_need_the_lock_and_it_is_rechecked(tmp_path, monkeypatch):
         lc.check_approval()
 
 
+def train_log(start=4298, n=300, steps=6000, lr=True, final="2.4e-04"):
+    """A round-1 lane's log as e1_train writes it, with one 'Learning rate:' line per update when lr."""
+    L_ = [f"[t22] optimizer continued from /x/policy_{start}.pt: learning rate 2.562891e-04, Adam steps [{steps}]"]
+    for i in range(n):
+        L_.append(f" Learning iteration {start + i}/{start + n - 1} ")
+        if lr:
+            L_.append(f"                 Learning rate: {final if i == n - 1 else '2.5e-04'}")
+    return "\n".join(L_) + "\n"
+
+
+def test_recorded_optimizer_reads_only_the_log(tmp_path):
+    p = tmp_path / "t.log"
+    p.write_text(train_log())
+    assert L.recorded_optimizer(p) == OPT2
+    p.write_text(train_log(n=3, steps=12000, final="1.23456789e-4"))
+    assert L.recorded_optimizer(p) == [4300, 12060, "1.234568e-04"]
+    for text, match in ((train_log(lr=False), "records no learning rate"), ("", "no unique restored-optimizer line"),
+                        (train_log().replace("Learning rate: 2.4e-04", "x"), "records no learning rate")):
+        p.write_text(text)
+        with pytest.raises(L.StageError, match=match):
+            L.recorded_optimizer(p)
+    with pytest.raises(L.StageError, match="no unique"):
+        L.recorded_optimizer(tmp_path / "missing.log")
+    P = L.plan(L.config(out="x"))
+    with pytest.raises(L.StageError, match="round 1's training log"):
+        L.launch_settings(P, 2, [1], "U", {})
+
+
 def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
     root, paths = repo(tmp_path, monkeypatch)
     lc, P = sub(root, paths, L.T32Round, "r1", 1, [1, 2, 3], "U")
@@ -287,8 +319,7 @@ def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
         run.mkdir(parents=True)
         (run / "policy_4597.pt").write_bytes(tag.encode())
         (lc.out / "train").mkdir(exist_ok=True)
-        (lc.out / "train" / f"{tag}.log").write_text(f"Learning iteration 4597/4597\nTraining completed. Policy saved to "
-                                                     f"logs/offline/go2_flat/{run.name}.\n")
+        (lc.out / "train" / f"{tag}.log").write_text(train_log() + f"Training completed. Policy saved to logs/offline/go2_flat/{run.name}.\n")
         (lc.out / "train" / f"{tag}.json").write_text(json.dumps(dict(policy=str(run / "policy_4597.pt"),
                                                                       policy_sha256=L.sha256(run / "policy_4597.pt"))))
         pol[tag] = str(run / "policy_4597.pt")
@@ -302,7 +333,17 @@ def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
     (lc.out / "report" / "report.json").write_text(json.dumps(dict(validated_cells=[0] * 28)))
     pr = L.Protocol(P, None, root=root)
     ch = pr.chain_inputs(2, 2)
-    assert ch == dict(U=(pol["U9102"], L.sha256(pol["U9102"])), F=(pol["F9102"], L.sha256(pol["F9102"])), M=(str(m), L.sha256(m)))
+    assert ch == dict(U=(pol["U9102"], L.sha256(pol["U9102"])), F=(pol["F9102"], L.sha256(pol["F9102"])), M=(str(m), L.sha256(m)),
+                      opt=dict(U=OPT2, F=OPT2))
+    log = lc.out / "train" / "F9102.log"
+    good = log.read_text()
+    log.write_text(good.replace("Adam steps [6000]", "Adam steps [5000]"))       # round 1 restored another optimizer
+    with pytest.raises(L.StageError, match="the plan expects 4597 / 12000"):
+        pr.chain_inputs(2, 2)
+    log.write_text(train_log(lr=False) + good.splitlines(True)[-1])              # no learning rate in the log: stop
+    with pytest.raises(L.StageError, match="records no learning rate"):
+        pr.chain_inputs(2, 2)
+    log.write_text(good)
     m.write_bytes(b"changed")
     with pytest.raises(L.StageError, match="retrain stage's recorded output|outputs changed"):
         pr.chain_inputs(2, 2)
@@ -323,9 +364,10 @@ def protocol(tmp_path, monkeypatch, states=None, readouts=None):
 
     def fake_sub(self, name, cls, settings, paths, expect=None):
         calls.append(dict(name=name, cls=cls.__name__, blocks=[x["block"] for x in settings["lanes"]], paths=paths, expect=expect,
-                          lanes=settings["lanes"]))
+                          lanes=settings["lanes"], opt=settings["start_optimizer"], cal=settings["cal_degenerate"]))
         return (states or {}).get(name, ("done", "complete"))
-    chain = lambda self, r, k: dict(U=(f"u{r - 1}{k}.pt", "su"), F=(f"f{r - 1}{k}.pt", "sf"), M=(f"m{r - 1}{k}.pt", "sm"))
+    chain = lambda self, r, k: dict(U=(f"u{r - 1}{k}.pt", "su"), F=(f"f{r - 1}{k}.pt", "sf"), M=(f"m{r - 1}{k}.pt", "sm"),
+                                    opt=dict(U=OPT2, F=[4597, 12000, "9.000000e-05"]))
     seen = []
 
     def fake_score(self, r, gates):
@@ -343,6 +385,8 @@ def test_protocol_runs_round_1_then_chains_every_block(tmp_path, monkeypatch):
     assert code == 0 and comp["complete"] and comp["stopped_early"] is None and comp["final_round"] == 2
     assert [c["name"] for c in calls] == ["r1"] + [f"r2_b{k}_{x}" for k in (1, 2, 3) for x in "UF"]
     assert calls[0]["blocks"] == [1, 2, 3] and calls[0]["paths"] == dict(e16_asset="e")
+    assert calls[0]["opt"] == [4298, 6000, "2.562891e-04"] and {c["cal"] for c in calls} == {"stop"}
+    assert [c["opt"] for c in calls[1:3]] == [OPT2, [4597, 12000, "9.000000e-05"]]     # each chain's own round-1 log
     for k in (1, 2, 3):
         u, f = calls[2 * k - 1], calls[2 * k]
         assert (u["cls"], f["cls"]) == ("T32Chain", "T32Shadow")
@@ -364,6 +408,168 @@ def test_protocol_stops_on_gates_and_on_the_stop_rule(tmp_path, monkeypatch):
     assert seen[-1] == (2, {"r2b1": "NO_STOP_WEIGHT"})
     code, calls, seen, comp = protocol(tmp_path / "d", monkeypatch, states={"r2_b2_F": ("error", "blocked:train")})
     assert code == 1 and not comp["complete"] and "r2_b2_F" in comp["problems"][0]
+
+
+def test_a_chain_without_a_recorded_learning_rate_stops_before_round_2(tmp_path, monkeypatch):
+    def no_lr(self, r, k):
+        raise L.StageError("x.log: the training log records no learning rate for its final update")
+    monkeypatch.setattr(L.Protocol, "chain_inputs", no_lr)
+    P = L.plan(L.config(out=str(tmp_path / "t32")))
+    (tmp_path / "t32" / "status").mkdir(parents=True)
+    names = []
+    monkeypatch.setattr(L.Protocol, "sub", lambda self, name, *a, **k: names.append(name) or ("done", "complete"))
+    monkeypatch.setattr(L.Protocol, "score", lambda self, r, g: dict(outcome="SCORED", reasons=[], quorum=2, continuing=[1, 2, 3],
+                                                                     next_round=True))
+    assert L.Protocol(P, dict(t28_sha256="x")).run() == 1 and names == ["r1"]
+    comp = json.loads((tmp_path / "t32" / "completion.json").read_text())
+    assert not comp["complete"] and "round 2 block 1: x.log: the training log records no learning rate" in comp["problems"][0]
+
+
+# ---------------------------------------------------------------- the round >= 2 optimizer check at the swap
+def train_stage(tmp_path, monkeypatch, restored):
+    root, paths = repo(tmp_path, monkeypatch)
+    u1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "m1"))
+    lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", start_policy=u1, h24_model=m1)
+    seen = []
+    monkeypatch.setattr(L.t23, "adam_steps", lambda p: restored if p == u1 else pytest.fail(p))
+    monkeypatch.setattr(t28.T28Launch, "stage_train", lambda self: seen.append(t28.START_OPTIMIZER) or ([], "trained"))
+    return lu, seen
+
+
+def test_round_2_train_matches_the_recorded_optimizer(tmp_path, monkeypatch):
+    lu, seen = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4e-4))
+    assert lu.stage_train() == ([], "trained") and seen == [(4597, {12000}, "2.400000e-04")]
+    assert t28.START_OPTIMIZER == (4298, {6000}, "2.562891e-04")                      # restored after the call
+
+
+@pytest.mark.parametrize("restored", [(4597, {12000}, 2.5e-4), (4597, {12020}, 2.4e-4), (4598, {12000}, 2.4e-4),
+                                      (4597, {12000}, 2.400005e-4)])
+def test_round_2_train_stops_on_an_optimizer_mismatch(tmp_path, monkeypatch, restored):
+    lu, seen = train_stage(tmp_path, monkeypatch, restored)
+    with pytest.raises(L.StageError, match="round 1's training log recorded iteration 4597, Adam steps 12000, lr 2.400000e-04"):
+        lu.stage_train()
+    assert seen == []
+
+
+def test_round_2_train_within_t28s_tolerance(tmp_path, monkeypatch):
+    lu, seen = train_stage(tmp_path, monkeypatch, (4597, {12000}, 2.4000001e-4))   # equal at %.6e, as T28 compares
+    lu.stage_train()
+    assert seen == [(4597, {12000}, "2.400000e-04")]
+
+
+# ---------------------------------------------------------------- CALIBRATION_DEGENERATE: stop / reuse-previous
+DEGENERATE = dict(file="cal.npz", sha256="c", falls=0, surviving=40)
+
+
+def record_stage(monkeypatch, counts):
+    """T28's record stage reduced to its calibration gate call (the part T32 changes)."""
+    def fake(self):
+        t19.calibration_gate(counts, self.blocks()[0]["round"])
+        return [], "recorded"
+    monkeypatch.setattr(t28.T28Launch, "stage_record", fake)
+
+
+@pytest.mark.parametrize("cal", ["stop", "reuse-previous"])
+def test_round_1_keeps_t28s_calibration_gate(tmp_path, monkeypatch, cal):
+    root, paths = repo(tmp_path, monkeypatch)
+    lc, _ = sub(root, paths, L.T32Round, "r1", 1, [1, 2, 3], "U", cal=cal)
+    record_stage(monkeypatch, DEGENERATE)
+    with pytest.raises(L.t18.StageGate, match="CALIBRATION_DEGENERATE"):
+        lc.stage_record()
+    monkeypatch.setattr(t28.T28Launch, "stage_retrain", lambda self: ([], "T28 retrain"))
+    assert lc.stage_retrain() == ([], "T28 retrain")
+
+
+def chained(tmp_path, monkeypatch, cal):
+    root, paths = repo(tmp_path, monkeypatch)
+    u1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "m1"))
+    lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", cal=cal, start_policy=u1, h24_model=m1)
+    return lu, m1
+
+
+def test_stop_mode_halts_the_block(tmp_path, monkeypatch):
+    lu, _ = chained(tmp_path, monkeypatch, "stop")
+    record_stage(monkeypatch, DEGENERATE)
+    with pytest.raises(L.t18.StageGate, match="CALIBRATION_DEGENERATE"):
+        lu.stage_record()
+    calls = []
+    fake = {n: (lambda n=n: calls.append(n) or ([], "ok")) for n, _ in lu.STAGES}
+    fake["record"] = lu.stage_record
+    lu.manifest["gpu_allowed"] = True
+    monkeypatch.setattr(L.T32Round, "check_approval", lambda self: None)
+    monkeypatch.setattr(L.T32Round, "guard", lambda self: None)
+    (lu.out / "status" / "import_check.json").write_text(json.dumps(dict(state="done", outputs={})))
+    assert lu.run(stages=fake) == "gate_failed:record" and "refit" not in calls and "train" not in calls
+
+
+def reuse_files(lu, digest="d" * 64):
+    (lu.out / "record").mkdir(exist_ok=True)
+    (lu.out / "record" / "calibration_counts.json").write_text(json.dumps(dict(r1=DEGENERATE)))
+    (lu.out / "refit" / "r1S").mkdir(parents=True)
+    (lu.out / "refit" / "r1S" / "wm.pt").write_bytes(b"refit: M_2 dynamics, M_1 stop branch")
+    (lu.out / "refit" / "r1S" / "wm.pt.pilot.json").write_text(json.dumps(dict(aux_sha256=digest)))
+    (lu.out / "retrain").mkdir(exist_ok=True)
+
+
+def test_reuse_previous_continues_and_is_recorded(tmp_path, monkeypatch):
+    lu, m1 = chained(tmp_path, monkeypatch, "reuse-previous")
+    record_stage(monkeypatch, DEGENERATE)
+    outs, note = lu.stage_record()
+    assert note == "recorded; calibration: reused from round 1 (0 complete falls, 40 surviving episodes in cal.npz)"
+    record_stage(monkeypatch, dict(DEGENERATE, falls=3, surviving=0))                 # no survivor: still T28's gate
+    with pytest.raises(L.t18.StageGate, match="CALIBRATION_DEGENERATE"):
+        lu.stage_record()
+    reuse_files(lu)
+    monkeypatch.setattr(L, "stop_branch_digest", lambda p: "d" * 64)
+    monkeypatch.setattr(t28.T28Launch, "stage_retrain", lambda self: pytest.fail("option 1 ran on a degenerate calibration"))
+    outs, note = lu.stage_retrain()
+    m2 = lu.round_model("1S")
+    assert m2.read_bytes() == b"refit: M_2 dynamics, M_1 stop branch" and m2 in outs
+    assert "calibration: reused from round 1 (0 complete falls" in note
+    rec = json.loads((lu.out / "retrain" / "calibration_reuse.json").read_text())
+    assert rec["stop_branch_from"] == m1 and rec["counts"]["falls"] == 0 and rec["model_sha256"] == L.sha256(m2)
+    assert json.loads((lu.out / "retrain" / "stop_settings.json").read_text())["chosen_w"] == {"r1S": None}
+    assert L.calibration_note(lu.out).startswith("calibration: reused from round 1 (0 complete falls")
+    assert L.calibration_note(tmp_path / "nothing") == "none: no refit"
+
+
+def test_reuse_previous_refuses_a_stop_branch_that_is_not_m_r_minus_1s(tmp_path, monkeypatch):
+    lu, _ = chained(tmp_path, monkeypatch, "reuse-previous")
+    reuse_files(lu, digest="e" * 64)
+    monkeypatch.setattr(L, "stop_branch_digest", lambda p: "d" * 64)
+    with pytest.raises(L.StageError, match="stop branch is not M_r-1's"):
+        lu.stage_retrain()
+    assert not lu.round_model("1S").exists()
+
+
+def test_reuse_previous_with_a_normal_calibration_recalibrates(tmp_path, monkeypatch):
+    lu, _ = chained(tmp_path, monkeypatch, "reuse-previous")
+    reuse_files(lu)
+    (lu.out / "record" / "calibration_counts.json").write_text(json.dumps(dict(r1=dict(DEGENERATE, falls=4))))
+    monkeypatch.setattr(t28.T28Launch, "stage_retrain", lambda self: ([], "T28 retrain"))
+    assert lu.stage_retrain() == ([], "T28 retrain") and not (lu.out / "retrain" / "calibration_reuse.json").exists()
+
+
+def test_score_and_status_record_calibration_per_block(tmp_path, monkeypatch):
+    P = L.plan(L.config(out=str(tmp_path / "t32"), cal_degenerate="reuse-previous"))
+    out = tmp_path / "t32"
+    for name in ("r1", "r2_b1_U", "r2_b1_F", "r2_b2_U", "r2_b2_F", "r2_b3_U", "r2_b3_F"):
+        (out / name / "report").mkdir(parents=True)
+        (out / name / "report" / "report.json").write_text(json.dumps(dict(policies={}, collection=dict(per_kind={}))))
+    (out / "status").mkdir()
+    (out / "r1" / "bar.json").write_text(json.dumps(t28.score.BAR))
+    for name in ("r1", "r2_b1_U", "r2_b2_U", "r2_b3_U"):
+        (out / name / "retrain").mkdir()
+    (out / "r2_b2_U" / "retrain" / "calibration_reuse.json").write_text(json.dumps(dict(calibration=L.reuse_text(2, DEGENERATE))))
+    pr = L.Protocol(P, None)
+    pr.ran, pr.reports = {1: [1, 2, 3], 2: [1, 2, 3]}, {"r1", "r2_b1_U", "r2_b1_F", "r2_b2_U", "r2_b2_F", "r2_b3_U", "r2_b3_F"}
+    monkeypatch.setattr(L.score, "readout", lambda *a: dict(outcome="SCORED", reasons=[], rounds=[], quorum=2, continuing=[1, 2, 3],
+                                                             next_round=False, exposure_multiple=1, bars={}, start={}))
+    monkeypatch.setattr(L.score, "text", lambda v: "NEXT ROUND: no\n")
+    pr.score(2, {})
+    cal = json.loads((out / "score" / "r2.json").read_text())["calibration"]
+    assert cal["r2b2"] == "calibration: reused from round 1 (0 complete falls, 40 surviving episodes in cal.npz)"
+    assert cal["r2b1"] == cal["r1b1"] == "fresh: recalibrated on this round's calibration" and len(cal) == 6
 
 
 def test_swapped_restores_module_globals():

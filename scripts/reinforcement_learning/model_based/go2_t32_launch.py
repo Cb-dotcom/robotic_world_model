@@ -40,6 +40,11 @@ UNRESOLVED (draft section 10 and the gate; each a flag with the default below, t
   --update-rule warm    option (a), warm start from M_{r-1} on round-r data only; option (b) cumulative refit from H24
                         on all U-chain data is NOT implemented (refused)
   --shadow / --no-shadow  F-chain shadow collection (default yes)
+  --cal-degenerate stop   rounds >= 2, a U-chain x0.30 calibration with 0 complete falls (CALIBRATION_DEGENERATE):
+                        'stop' (the draft's rule: STOP-GATE for the block) or 'reuse-previous' (M_r = the round-r refit:
+                        its dynamics heads, and the stop branch the refit kept frozen from M_{r-1}'s recalibrated model,
+                        checked by digest; recorded as "calibration: reused from round r-1" with the fall count in the
+                        status and score files). A calibration with no survivor always stops. Round 1: T28's gate.
   --ppo-seeds           9101.. (round 1), 9201.. (round 2): 9000 + 100 r + k, shared by U, C and F of a block-round
   --eval-seeds 90,91    one pair = 1x exposure (two pairs = 2x); fresh, outside 42-51, 60-63, 70-71, 80-81
   --eval-envs 32 --eval-steps 10000   evaluation exposure per seed (12,800 s per policy and friction at 1x)
@@ -53,7 +58,11 @@ Choices where the draft is open or silent (see the T32 hand-off):
   - Shift-only still records the nominal batch: go2_t28_split (reused unchanged) needs it; +1 recording per collection.
   - A gate failure stops the block (STOP-GATE); in round 1 one sub-launch holds every block, so it stops the protocol.
   - Round r >= 2 holds out every earlier round's probe and calibration recordings (U chain and shadow).
-  - The learning-rate check of a chained start is read from that start's own file (T28 registered H24A's in advance).
+  - A chained start's expected optimizer is fixed before its launch from round r-1's training log (last logged
+    iteration; restored Adam steps + 20 per logged update; the final "Learning rate:" value) and written into the
+    round-r manifest; the train stage compares it with the start checkpoint's optimizer state (T28's %.6e equality).
+    A log without one learning-rate line per update stops the protocol: there is no fallback to the checkpoint.
+    NOTE: policy_training.log (17 Dec) prints no per-update learning rate, so today round 2 stops at this check.
 """
 from __future__ import annotations
 
@@ -62,6 +71,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import tempfile
 import time
@@ -100,8 +111,9 @@ def default_seeds(key, rounds, blocks):
     return [[base + 100 * r + k for k in range(1, blocks + 1)] for r in range(1, rounds + 1)]
 
 
-DEFAULTS = dict(recipe="S", rounds=2, blocks=3, update_rule="warm", shadow=True, ppo_iterations=300, eval_seeds=[90, 91],
-                eval_envs=32, eval_steps=10000, friction=0.30, run_base=6201)
+DEFAULTS = dict(recipe="S", rounds=2, blocks=3, update_rule="warm", shadow=True, cal_degenerate="stop", ppo_iterations=300,
+                eval_seeds=[90, 91], eval_envs=32, eval_steps=10000, friction=0.30, run_base=6201)
+CAL_MODES = ("stop", "reuse-previous")
 
 
 def config(**given):
@@ -129,6 +141,8 @@ def check_config(cfg):
     if cfg["update_rule"] != "warm":
         raise StageError(f"--update-rule {cfg['update_rule']}: only 'warm' (draft option (a)) is implemented; the cumulative "
                          "refit from H24 (option (b)) needs a pooled-data prepare that T28's stages do not have")
+    if cfg["cal_degenerate"] not in CAL_MODES:
+        raise StageError(f"--cal-degenerate must be one of {CAL_MODES}, not {cfg['cal_degenerate']!r}")
     if R not in (2, 3) or not 1 <= B <= 9:
         raise StageError(f"rounds must be 2 or 3 (draft R) and blocks 1-9: rounds {R}, blocks {B}")
     if not 0 < cfg["friction"] < 1 or cfg["ppo_iterations"] < 3 or cfg["eval_envs"] < 1 or cfg["eval_steps"] < 1:
@@ -230,7 +244,11 @@ def plan_text(P):
     L.append(f"START (unchanged H24A, round 1 only): cells {', '.join(P['start_cells'])}")
     for rd in P["rounds"]:
         so = rd["start_optimizer"]
-        L.append(f"ROUND {rd['round']}: starts at iteration {so['iteration']}, Adam steps {so['adam_steps']}")
+        L.append(f"ROUND {rd['round']}: starts at iteration {so['iteration']}, Adam steps {so['adam_steps']}" + (
+            f", learning rate {t28.START_OPTIMIZER[2]} (T28's registered H24A optimizer)" if rd["round"] == 1 else
+            "; expected iteration, Adam steps and learning rate read before launch from round "
+            f"{rd['round'] - 1}'s training logs (no fallback to the checkpoint); CALIBRATION_DEGENERATE: "
+            f"{cfg['cal_degenerate']}"))
         for la in rd["launches"]:
             L.append(f"  sub-launch {la['name']} ({la['cls']}) {la['folder']}: stages {' -> '.join(la['stages'])}")
         for b in rd["blocks"]:
@@ -249,6 +267,46 @@ def plan_text(P):
     L.append(f"GPU estimate {g['low_h']:.1f}-{g['high_h']:.1f} h at {g['exposure_multiple']:g}x exposure ({g['counts']['record']} "
              f"recordings, {g['counts']['refit']} refits, {g['counts']['lane']} lanes, {g['counts']['cell']} cells; {g['note']})")
     return "\n".join(L)
+
+
+# ---------------------------------------------------------------- a chained start's expected optimizer
+RESTORE_LINE = re.compile(r"^\[t22\] optimizer continued from (\S+): learning rate (\S+), Adam steps \[(\d+)\]$", re.M)
+LR_LINE = re.compile(r"^\s*Learning rate:\s*([-+0-9.eE]+)\s*$", re.M)
+
+
+def recorded_optimizer(log):
+    """[iteration, Adam steps, learning rate] at the end of a lane, from its training log only: the last logged iteration,
+    the restored Adam steps + 20 per logged update, and the last "Learning rate:" line (one per update required)."""
+    text = Path(log).read_text(errors="replace") if Path(log).is_file() else ""
+    start = RESTORE_LINE.findall(text)
+    its = [int(i) for i in re.findall(r"Learning iteration (\d+)/\d+", text)]
+    if len(start) != 1 or not its:
+        raise StageError(f"{log}: no unique restored-optimizer line or no logged iteration")
+    lrs = LR_LINE.findall(text)
+    if len(lrs) != len(its):
+        raise StageError(f"{log}: the training log records no learning rate for its final update ({len(lrs)} 'Learning rate:' "
+                         f"lines for {len(its)} iterations); the next round's check does not fall back to the checkpoint")
+    return [its[-1], int(start[0][2]) + t23.STEPS_PER_UPDATE * len(its), f"{float(lrs[-1]):.6e}"]
+
+
+def stop_branch_digest(path):
+    """go2_t16_horizon_pilot.aux_digest of a world-model checkpoint (torch; workstation only)."""
+    import torch
+    import go2_t16_horizon_pilot as hp
+    return hp.aux_digest(torch.load(path, map_location="cpu", weights_only=False)["system_dynamics_state_dict"])
+
+
+def reuse_text(r, counts):
+    return (f"calibration: reused from round {r - 1} ({counts['falls']} complete falls, {counts['surviving']} surviving "
+            f"episodes in {counts['file']})")
+
+
+def calibration_note(folder):
+    """Per sub-launch: whether its model kept round r-1's stop calibration (never silent)."""
+    j = Path(folder) / "retrain" / "calibration_reuse.json"
+    if j.is_file():
+        return json.loads(j.read_text())["calibration"]
+    return "fresh: recalibrated on this round's calibration" if (Path(folder) / "retrain").is_dir() else "none: no refit"
 
 
 # ---------------------------------------------------------------- the lock
@@ -429,10 +487,55 @@ class T32Round(t28.T28Launch):
         r = self.S("t32")["round"]
         if r == 1:
             return super().stage_train()                  # T28's registered H24A optimizer
-        it, steps = self.S("start_optimizer")
-        lr = t23.adam_steps(self.inp("start_policy"))[2]  # torch, workstation only
-        with swapped(t28, START_OPTIMIZER=(it, {steps}, f"{lr:.6e}")):
+        it, steps, lr = self.S("start_optimizer")          # round r-1's training log, fixed before this launch
+        got_it, got_steps, got_lr = t23.adam_steps(self.inp("start_policy"))    # torch, workstation only
+        if (got_it, got_steps, f"{got_lr:.6e}") != (it, {steps}, lr):
+            raise StageError(f"start optimizer: checkpoint iteration {got_it}, Adam steps {sorted(got_steps)}, lr {got_lr:.6e}; "
+                             f"round {r - 1}'s training log recorded iteration {it}, Adam steps {steps}, lr {lr}")
+        with swapped(t28, START_OPTIMIZER=(it, {steps}, lr)):
             return super().stage_train()
+
+    # ------------------------------------------------------------ CALIBRATION_DEGENERATE in rounds >= 2
+    def reuse_mode(self):
+        return self.S("t32")["round"] >= 2 and self.S("cal_degenerate") == "reuse-previous"
+
+    def stage_record(self):
+        if not self.reuse_mode():
+            return super().stage_record()                 # round 1 and 'stop': T28's gate unchanged
+        gate, seen = t19.calibration_gate, []
+
+        def keep_going(counts, r):                        # 0 falls with survivors: reuse; anything else: T28's gate
+            if counts["falls"] == 0 and counts["surviving"] > 0:
+                seen.append(counts)
+            else:
+                gate(counts, r)
+        with swapped(t19, calibration_gate=keep_going):
+            outs, note = super().stage_record()
+        return outs, note + "".join(f"; {reuse_text(self.S('t32')['round'], c)}" for c in seen)
+
+    def stage_retrain(self):
+        counts = json.loads((self.out / "record" / "calibration_counts.json").read_text()) if self.reuse_mode() else {}
+        reuse = [r for r in self.rounds() if counts.get(f"r{t28.blk(r)}", {}).get("falls") == 0]
+        if not reuse:
+            return super().stage_retrain()
+        if len(self.rounds()) != 1:
+            raise StageError("calibration reuse is for one-block chained launches only")
+        r, c = reuse[0], counts[f"r{t28.blk(reuse[0])}"]
+        wm, pj = self.out / "refit" / f"r{r}" / "wm.pt", self.out / "refit" / f"r{r}" / "wm.pt.pilot.json"
+        want = stop_branch_digest(self.inp("h24_model"))
+        if json.loads(pj.read_text()).get("aux_sha256") != want or stop_branch_digest(wm) != want:
+            raise StageError(f"r{r}: the refit's stop branch is not M_r-1's recalibrated one ({self.inp('h24_model')})")
+        dst = self.round_model(r)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(wm, dst)
+        text = reuse_text(self.S("t32")["round"], c)
+        rec = dict(calibration=text, counts=c, dynamics_from=str(wm), dynamics_sha256=sha256(wm),
+                   stop_branch_from=self.inp("h24_model"), stop_branch_digest=want, model=str(dst), model_sha256=sha256(dst))
+        j = self.out / "retrain" / "calibration_reuse.json"
+        j.write_text(json.dumps(rec, indent=1))
+        p = self.out / "retrain" / "stop_settings.json"
+        p.write_text(json.dumps(dict(chosen_w={f"r{r}": None}, calibration={f"r{r}": text}), indent=1))
+        return [dst, j, p], f"r{r}: {text}; M_r = the refit (stop branch frozen from M_r-1)"
 
     def pipeline_checks(self):
         c = super().pipeline_checks()
@@ -456,7 +559,7 @@ class T32Shadow(T32Round):
         if not self.S("shadow"):
             return [], "no shadow collection (--no-shadow)"
         with swapped(t19, calibration_gate=lambda counts, r: None):    # never calibrated on: no CALIBRATION_DEGENERATE
-            return super().stage_record()
+            return t28.T28Launch.stage_record(self)
 
     def pipeline_checks(self):
         return {}
@@ -498,8 +601,13 @@ def round_completion(L):
     return problems
 
 
-def launch_settings(P, r, blocks, chain, prior_held_out):
-    """A sub-launch's settings: T28's fixed parts + this round's seeds, lanes and runs from the plan."""
+def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None):
+    """A sub-launch's settings: T28's fixed parts + this round's seeds, lanes and runs from the plan; start_opt
+    [iteration, Adam steps, lr] (rounds >= 2: from round r-1's training log; round 1: T28's registered H24A)."""
+    if r == 1:
+        start_opt = [t28.START_OPTIMIZER[0], min(t28.START_OPTIMIZER[1]), t28.START_OPTIMIZER[2]]
+    elif start_opt is None:
+        raise StageError(f"round {r}: the expected start optimizer must come from round {r - 1}'s training log")
     cfg, rd = P["settings"], P["rounds"][r - 1]
     bs = [b for b in rd["blocks"] if b["block"] in blocks]
     lanes = [dict(block=b["block"], seed=b["seed"], F=b["tags"]["F"] if chain == "F" else b["tags"]["C"],
@@ -511,7 +619,7 @@ def launch_settings(P, r, blocks, chain, prior_held_out):
                 ppo_seeds=cfg["ppo_seeds"][r - 1], **{k: cfg[k][r - 1] for k in SEED_KEYS[1:]}, eval_seeds=cfg["eval_seeds"],
                 eval_frictions=[cfg["friction"], 1.0], friction=cfg["friction"], eval_envs=cfg["eval_envs"],
                 eval_steps=cfg["eval_steps"], ppo_iterations=cfg["ppo_iterations"], shadow=cfg["shadow"],
-                start_optimizer=[rd["start_optimizer"]["iteration"], rd["start_optimizer"]["adam_steps"]],
+                start_optimizer=list(start_opt), cal_degenerate=cfg["cal_degenerate"],
                 prior_held_out=prior_held_out, bar=bar)
 
 
@@ -556,7 +664,7 @@ class Protocol:
             state, note = "gate_failed", f"{res}: {(L.status(res.split(':', 1)[1]) or {}).get('note')}"
         else:
             state, note = "error", res + (f": {(L.status(res.split(':', 1)[1].split(' ')[0]) or {}).get('note')}" if ":" in res else "")
-        self.write_status(name, state=state, folder=str(folder), note=note)
+        self.write_status(name, state=state, folder=str(folder), note=note, calibration=calibration_note(folder))
         return state, note
 
     def chain_inputs(self, r, k):
@@ -573,7 +681,13 @@ class Protocol:
         rec = (LU.status("retrain") or {}).get("outputs", {}).get(os.path.relpath(m.resolve(), LU.out.resolve()))
         if rec is None or rec != sha256(m):
             raise StageError(f"M_{r - 1},{k} {m} is not the retrain stage's recorded output")
-        return dict(U=pol(LU, b["tags"]["U"]), F=pol(LF, b["tags"]["F"]), M=(str(m), rec))
+        so = self.P["rounds"][r - 1]["start_optimizer"]
+        opt = {c: recorded_optimizer(L.out / "train" / f"{b['tags'][c]}.log") for c, L in (("U", LU), ("F", LF))}
+        for c, o in opt.items():
+            if o[:2] != [so["iteration"], so["adam_steps"]]:
+                raise StageError(f"{b['tags'][c]}: round {r - 1}'s log ends at iteration {o[0]} with {o[1]} Adam steps; the plan "
+                                 f"expects {so['iteration']} / {so['adam_steps']}")
+        return dict(U=pol(LU, b["tags"]["U"]), F=pol(LF, b["tags"]["F"]), M=(str(m), rec), opt=opt)
 
     def score(self, r, gates):
         rounds = [dict(round=rd["round"], blocks=[dict(block=b["block"], seed=b["seed"], **b["tags"]) for b in rd["blocks"]
@@ -587,7 +701,9 @@ class Protocol:
         v = score.readout(pol, rounds, bar, gates, self.P["settings"]["blocks"])
         p = self.out / "score" / f"r{r}.json"
         p.parent.mkdir(exist_ok=True)
-        p.write_text(json.dumps(dict(v, collection=coll, gates=gates), indent=1, default=float))
+        cal = {f"r{rd['round']}b{b['block']}": calibration_note(b["launch"]["U"]) for rd in self.P["rounds"][:r]
+               for b in rd["blocks"] if b["block"] in self.ran[rd["round"]]}
+        p.write_text(json.dumps(dict(v, collection=coll, gates=gates, calibration=cal), indent=1, default=float))
         p.with_suffix(".txt").write_text(score.text(v))
         self.write_status(f"score_r{r}", state="done" if v["outcome"] == "SCORED" else "error", note=score.text(v).splitlines()[-1])
         return v
@@ -607,10 +723,13 @@ class Protocol:
                 self.reports.add("r1")
             else:
                 for k in alive:
-                    ch = self.chain_inputs(r, k)
+                    try:
+                        ch = self.chain_inputs(r, k)
+                    except StageError as e:
+                        return self.finish(error=f"round {r} block {k}: {e}")
                     held = self.held_out_now()
                     nu, nf = f"r{r}_b{k}_U", f"r{r}_b{k}_F"
-                    state, note = self.sub(nu, T32Chain, launch_settings(self.P, r, [k], "U", held),
+                    state, note = self.sub(nu, T32Chain, launch_settings(self.P, r, [k], "U", held, ch["opt"]["U"]),
                                            dict(self.paths, start_policy=ch["U"][0], h24_model=ch["M"][0]),
                                            expect=dict(start_policy=ch["U"][1], h24_model=ch["M"][1]))
                     if state == "gate_failed":
@@ -618,7 +737,7 @@ class Protocol:
                         continue
                     if state != "done":
                         return self.finish(error=f"{nu}: {note}")
-                    state, note = self.sub(nf, T32Shadow, launch_settings(self.P, r, [k], "F", held),
+                    state, note = self.sub(nf, T32Shadow, launch_settings(self.P, r, [k], "F", held, ch["opt"]["F"]),
                                            dict(self.paths, start_policy=ch["F"][0]), expect=dict(start_policy=ch["F"][1]))
                     if state != "done":
                         return self.finish(error=f"{nf}: {note}")
@@ -676,6 +795,7 @@ def main(argv=None):
     p.add_argument("--blocks", type=int, default=None, help="[3]")
     p.add_argument("--update-rule", default=None, help="[warm] (cumulative: not implemented)")
     p.add_argument("--shadow", action=argparse.BooleanOptionalAction, default=None, help="[yes]")
+    p.add_argument("--cal-degenerate", choices=CAL_MODES, default=None, help="[stop] UNRESOLVED: rounds >= 2 only")
     p.add_argument("--ppo-iterations", type=int, default=None, help="[300]")
     p.add_argument("--eval-seeds", type=lambda x: [int(v) for v in x.split(",")], default=None, help="[90,91]")
     p.add_argument("--eval-envs", type=int, default=None, help="[32]")
