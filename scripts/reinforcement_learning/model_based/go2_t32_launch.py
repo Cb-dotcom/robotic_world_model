@@ -59,10 +59,10 @@ Choices where the draft is open or silent (see the T32 hand-off):
   - A gate failure stops the block (STOP-GATE); in round 1 one sub-launch holds every block, so it stops the protocol.
   - Round r >= 2 holds out every earlier round's probe and calibration recordings (U chain and shadow).
   - A chained start's expected optimizer is fixed before its launch from round r-1's training log (last logged
-    iteration; restored Adam steps + 20 per logged update; the final "Learning rate:" value) and written into the
-    round-r manifest; the train stage compares it with the start checkpoint's optimizer state (T28's %.6e equality).
-    A log without one learning-rate line per update stops the protocol: there is no fallback to the checkpoint.
-    NOTE: policy_training.log (17 Dec) prints no per-update learning rate, so today round 2 stops at this check.
+    iteration; restored Adam steps + 20 per logged update; the last Loss/policy_learning_rate of the wandb offline run
+    the log names in its "wandb sync" line) and written into the round-r manifest; the train stage compares it with the
+    start checkpoint's optimizer state (T28's %.6e equality). A log naming no unique wandb run, or a run without one
+    learning rate per logged update, stops the protocol: there is no fallback to the checkpoint.
 """
 from __future__ import annotations
 
@@ -271,22 +271,47 @@ def plan_text(P):
 
 # ---------------------------------------------------------------- a chained start's expected optimizer
 RESTORE_LINE = re.compile(r"^\[t22\] optimizer continued from (\S+): learning rate (\S+), Adam steps \[(\d+)\]$", re.M)
-LR_LINE = re.compile(r"^\s*Learning rate:\s*([-+0-9.eE]+)\s*$", re.M)
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+WANDB_SYNC = re.compile(r"wandb sync (\S*offline-run-\S+)")
+
+
+def wandb_lrs(run_dir):
+    """Loss/policy_learning_rate per logged update, read from a wandb offline run with wandb's own reader (workstation
+    only: wandb 0.26.1 in the container; the printed values go to wandb only, policy_training.py:157-186)."""
+    files = sorted(Path(run_dir).glob("run-*.wandb"))
+    if len(files) != 1:
+        raise StageError(f"{run_dir}: {len(files)} run-*.wandb files, expected 1")
+    from wandb.proto import wandb_internal_pb2 as pb
+    from wandb.sdk.internal import datastore
+    ds, lrs = datastore.DataStore(), []
+    ds.open_for_scan(str(files[0]))
+    while (d := ds.scan_data()) is not None:
+        r = pb.Record()
+        r.ParseFromString(d)
+        if r.WhichOneof("record_type") == "history":
+            lrs += [float(json.loads(i.value_json)) for i in r.history.item
+                    if (i.key or "/".join(i.nested_key)) == "Loss/policy_learning_rate"]
+    return lrs
 
 
 def recorded_optimizer(log):
-    """[iteration, Adam steps, learning rate] at the end of a lane, from its training log only: the last logged iteration,
-    the restored Adam steps + 20 per logged update, and the last "Learning rate:" line (one per update required)."""
-    text = Path(log).read_text(errors="replace") if Path(log).is_file() else ""
+    """[iteration, Adam steps, learning rate] at the end of a lane, from its training log and the wandb offline run that
+    log names: the last logged iteration, the restored Adam steps + 20 per logged update, and the run's last learning
+    rate (one per logged update required)."""
+    text = ANSI.sub("", Path(log).read_text(errors="replace")) if Path(log).is_file() else ""
     start = RESTORE_LINE.findall(text)
     its = [int(i) for i in re.findall(r"Learning iteration (\d+)/\d+", text)]
     if len(start) != 1 or not its:
         raise StageError(f"{log}: no unique restored-optimizer line or no logged iteration")
-    lrs = LR_LINE.findall(text)
+    runs = sorted(set(WANDB_SYNC.findall(text)))
+    if len(runs) != 1:
+        raise StageError(f"{log}: names {len(runs)} wandb offline runs ('wandb sync' lines), expected 1; the next round's "
+                         f"check does not fall back to the checkpoint")
+    lrs = wandb_lrs(runs[0])
     if len(lrs) != len(its):
-        raise StageError(f"{log}: the training log records no learning rate for its final update ({len(lrs)} 'Learning rate:' "
-                         f"lines for {len(its)} iterations); the next round's check does not fall back to the checkpoint")
-    return [its[-1], int(start[0][2]) + t23.STEPS_PER_UPDATE * len(its), f"{float(lrs[-1]):.6e}"]
+        raise StageError(f"{runs[0]}: {len(lrs)} learning rates for {len(its)} logged iterations in {log}; the next "
+                         f"round's check does not fall back to the checkpoint")
+    return [its[-1], int(start[0][2]) + t23.STEPS_PER_UPDATE * len(its), f"{lrs[-1]:.6e}"]
 
 
 def stop_branch_digest(path):

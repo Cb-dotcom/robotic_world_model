@@ -282,29 +282,42 @@ def test_gpu_stages_need_the_lock_and_it_is_rechecked(tmp_path, monkeypatch):
         lc.check_approval()
 
 
-def train_log(start=4298, n=300, steps=6000, lr=True, final="2.4e-04"):
-    """A round-1 lane's log as e1_train writes it, with one 'Learning rate:' line per update when lr."""
+RUN = "/workspace/wt/t32/wandb/offline-run-20261218_090000-abcd1234"
+
+
+def train_log(start=4298, n=300, steps=6000, run=RUN):
+    """A round-1 lane's log as e1_train writes it: wandb's closing lines (with its colour codes) name the offline run."""
     L_ = [f"[t22] optimizer continued from /x/policy_{start}.pt: learning rate 2.562891e-04, Adam steps [{steps}]"]
-    for i in range(n):
-        L_.append(f" Learning iteration {start + i}/{start + n - 1} ")
-        if lr:
-            L_.append(f"                 Learning rate: {final if i == n - 1 else '2.5e-04'}")
+    L_ += [f" Learning iteration {start + i}/{start + n - 1} " for i in range(n)]
+    if run:
+        L_ += ["\x1b[1;34mwandb\x1b[0m: You can sync this run to the cloud by running:",
+               f"\x1b[1;34mwandb\x1b[0m: \x1b[1mwandb sync {run}\x1b[0m",
+               f"\x1b[1;34mwandb\x1b[0m: Find logs at: \x1b[1;35m{run.split('/workspace/wt/t32/')[-1]}/logs\x1b[0m"]
     return "\n".join(L_) + "\n"
 
 
-def test_recorded_optimizer_reads_only_the_log(tmp_path):
+def test_recorded_optimizer_reads_the_log_and_its_wandb_run(tmp_path, monkeypatch):
+    runs, lrs = [], {RUN: [2.5e-4] * 299 + [2.4e-4]}
+    monkeypatch.setattr(L, "wandb_lrs", lambda r: runs.append(r) or lrs.get(r, []))
     p = tmp_path / "t.log"
     p.write_text(train_log())
-    assert L.recorded_optimizer(p) == OPT2
-    p.write_text(train_log(n=3, steps=12000, final="1.23456789e-4"))
+    assert L.recorded_optimizer(p) == OPT2 and runs == [RUN]
+    lrs[RUN] = [2.5e-4, 2.5e-4, 1.23456789e-4]
+    p.write_text(train_log(n=3, steps=12000))
     assert L.recorded_optimizer(p) == [4300, 12060, "1.234568e-04"]
-    for text, match in ((train_log(lr=False), "records no learning rate"), ("", "no unique restored-optimizer line"),
-                        (train_log().replace("Learning rate: 2.4e-04", "x"), "records no learning rate")):
+    for text, match in ((train_log(run=None), "names 0 wandb offline runs"), ("", "no unique restored-optimizer line"),
+                        (train_log() + f"wandb sync {RUN}x\n", "names 2 wandb offline runs"),
+                        (train_log(n=4, steps=12000), "3 learning rates for 4 logged iterations")):
         p.write_text(text)
         with pytest.raises(L.StageError, match=match):
             L.recorded_optimizer(p)
     with pytest.raises(L.StageError, match="no unique"):
         L.recorded_optimizer(tmp_path / "missing.log")
+
+
+def test_wandb_lrs_needs_exactly_one_run_file(tmp_path):
+    with pytest.raises(L.StageError, match="0 run-\\*.wandb files"):
+        L.wandb_lrs(tmp_path)
     P = L.plan(L.config(out="x"))
     with pytest.raises(L.StageError, match="round 1's training log"):
         L.launch_settings(P, 2, [1], "U", {})
@@ -313,6 +326,7 @@ def test_recorded_optimizer_reads_only_the_log(tmp_path):
 def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
     root, paths = repo(tmp_path, monkeypatch)
     lc, P = sub(root, paths, L.T32Round, "r1", 1, [1, 2, 3], "U")
+    monkeypatch.setattr(L, "wandb_lrs", lambda r: [2.5e-4] * 299 + [2.4e-4])
     pol = {}
     for tag in lc.arms():
         run = root / "logs" / "offline" / "go2_flat" / f"2026-12-21_{P['runs'][tag]}"
@@ -340,8 +354,8 @@ def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
     log.write_text(good.replace("Adam steps [6000]", "Adam steps [5000]"))       # round 1 restored another optimizer
     with pytest.raises(L.StageError, match="the plan expects 4597 / 12000"):
         pr.chain_inputs(2, 2)
-    log.write_text(train_log(lr=False) + good.splitlines(True)[-1])              # no learning rate in the log: stop
-    with pytest.raises(L.StageError, match="records no learning rate"):
+    log.write_text(train_log(run=None) + good.splitlines(True)[-1])              # the log names no wandb run: stop
+    with pytest.raises(L.StageError, match="names 0 wandb offline runs"):
         pr.chain_inputs(2, 2)
     log.write_text(good)
     m.write_bytes(b"changed")
@@ -412,7 +426,7 @@ def test_protocol_stops_on_gates_and_on_the_stop_rule(tmp_path, monkeypatch):
 
 def test_a_chain_without_a_recorded_learning_rate_stops_before_round_2(tmp_path, monkeypatch):
     def no_lr(self, r, k):
-        raise L.StageError("x.log: the training log records no learning rate for its final update")
+        raise L.StageError("x.log: names 0 wandb offline runs ('wandb sync' lines), expected 1")
     monkeypatch.setattr(L.Protocol, "chain_inputs", no_lr)
     P = L.plan(L.config(out=str(tmp_path / "t32")))
     (tmp_path / "t32" / "status").mkdir(parents=True)
@@ -422,7 +436,7 @@ def test_a_chain_without_a_recorded_learning_rate_stops_before_round_2(tmp_path,
                                                                      next_round=True))
     assert L.Protocol(P, dict(t28_sha256="x")).run() == 1 and names == ["r1"]
     comp = json.loads((tmp_path / "t32" / "completion.json").read_text())
-    assert not comp["complete"] and "round 2 block 1: x.log: the training log records no learning rate" in comp["problems"][0]
+    assert not comp["complete"] and "round 2 block 1: x.log: names 0 wandb offline runs" in comp["problems"][0]
 
 
 # ---------------------------------------------------------------- the round >= 2 optimizer check at the swap
