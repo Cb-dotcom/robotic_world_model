@@ -241,6 +241,58 @@ def load(bag: str | Path) -> dict:
             if info.get(tp, (None, 0))[1] > 0}
 
 
+def envelope_fit(tick_ms: np.ndarray, y_ms: np.ndarray, win_ms: int = 1000) -> dict:
+    """Clock offset y (ms) against the tick: lower envelope per win_ms of tick (drops transport
+    jitter), then a line. offset at the first/last tick, slew (ms/min and ppm), rms about the line,
+    largest change between neighbouring windows (a step shows here, a slew does not)."""
+    tick_ms = np.asarray(tick_ms, np.int64)
+    k = (tick_ms - tick_ms[0]) // win_ms
+    cut = np.r_[0, np.flatnonzero(np.diff(k)) + 1]
+    ey = np.minimum.reduceat(np.asarray(y_ms, np.float64), cut)
+    ex = np.array([tick_ms[a + np.argmin(y_ms[a:b])] for a, b in zip(cut, np.r_[cut[1:], len(y_ms)])], np.float64)
+    if len(ey) < 2:
+        return {"tick0": int(tick_ms[0]), "tick1": int(tick_ms[-1]), "offset_ms": float(ey[0]), "offset_end_ms": float(ey[0]),
+                "slew_ms_per_min": float("nan"), "slew_ppm": float("nan"), "rms_ms": 0.0, "max_step_ms": 0.0}
+    a, b = np.polyfit(ex - tick_ms[0], ey, 1)
+    return {"tick0": int(tick_ms[0]), "tick1": int(tick_ms[-1]), "offset_ms": float(b),
+            "offset_end_ms": float(b + a * (tick_ms[-1] - tick_ms[0])), "slew_ms_per_min": float(a * 60_000),
+            "slew_ppm": float(a * 1e6), "rms_ms": float(np.sqrt(np.mean((ey - (b + a * (ex - tick_ms[0]))) ** 2))),
+            "max_step_ms": float(np.abs(np.diff(ey)).max())}
+
+
+def session_clock(fits: list[tuple[str, dict]], step_ms: float = 5.0) -> list[dict]:
+    """Bags in tick order: change of an offset across each gap and the rate it implies.
+
+    A change bigger than the in-bag slews would explain (largest |slew| of the two bags times the
+    gap, + step_ms) is flagged as a step during the gap; else it fits a continuous slew."""
+    fits = sorted(fits, key=lambda f: f[1]["tick0"])
+    out = []
+    for (b0, f0), (b1, f1) in zip(fits, fits[1:]):
+        gap_min = (f1["tick0"] - f0["tick1"]) / 60_000
+        jump = f1["offset_ms"] - f0["offset_end_ms"]
+        bound = np.nanmax([abs(f0["slew_ms_per_min"]), abs(f1["slew_ms_per_min"]), 0.0]) * gap_min + step_ms
+        out.append({"from": b0, "to": b1, "gap_min": gap_min, "change_ms": jump,
+                    "rate_ms_per_min": jump / gap_min if gap_min > 0 else float("nan"), "step_in_gap": bool(abs(jump) > bound)})
+    return out
+
+
+_TS_KEYS = ("System clock synchronized", "NTP service", "Time zone", "Reference ID", "Stratum", "System time",
+            "Last offset", "RMS offset", "Frequency", "Skew", "Leap status")
+
+
+def read_timesync(path) -> dict:
+    """A timesync_<label>.txt written by the checklist §2 block: Jetson epoch and the chrony /
+    timedatectl fields that say whether and how the Jetson clock is being steered."""
+    out = {}
+    for line in Path(path).read_text(errors="replace").splitlines():
+        if line.startswith(("JETSON_EPOCH ", "LABEL ")):
+            k, v = line.split(" ", 1)
+            out[k] = v.strip()
+        elif ":" in line and (k := line.split(":", 1)[0].strip()) in _TS_KEYS:
+            out[k] = line.split(":", 1)[1].strip()
+    return out
+
+
 def clocks(d: dict) -> dict:
     out = {}
     for tp in (PL_TOPIC, UO_TOPIC, SP_TOPIC):
@@ -251,19 +303,22 @@ def clocks(d: dict) -> dict:
         out["/lowstate tick"] = clock_stats(ls.t_ns, ls.cols["tick"].astype(np.int64) * 1_000_000)
         out["/lowstate tick"]["median_ms"] = None  # tick origin is arbitrary
         if SP_TOPIC in d:
-            # header clock against the 1 kHz tick (continuous over the session, so bags compare):
-            # SP stamp - tick of the latest /lowstate, lower envelope at the start and end of the bag
+            # header clock and Jetson clock against the 1 kHz tick, which runs on over the session
             sp = d[SP_TOPIC]
             j = np.clip(np.searchsorted(ls.t_ns, sp.t_ns, side="right") - 1, 0, len(ls) - 1)
-            hvt = sp.cols["stamp_ns"] * 1e-6 - ls.cols["tick"][j].astype(np.int64)
-            off = (sp.t_ns - sp.cols["stamp_ns"]) * 1e-6
-            sec = ((sp.t_ns - sp.t_ns[0]) // 1_000_000_000).astype(int)
-            env = np.array([off[sec == i].min() for i in np.unique(sec)])
-            out["header_clock"] = {"start_utc_s": float(sp.t_ns[0] * 1e-9), "tick0": int(ls.cols["tick"][0]),
-                                   "sport_stamp_minus_tick_ms_first_last": [float(hvt[:500].min()), float(hvt[-500:].min())],
-                                   "recv_minus_tick_ms_first_last": [float((ls.t_ns[:1000] * 1e-6 - ls.cols["tick"][:1000]).min()),
-                                                                     float((ls.t_ns[-1000:] * 1e-6 - ls.cols["tick"][-1000:]).min())],
-                                   "max_1s_step_ms": float(np.abs(np.diff(env)).max()) if len(env) > 1 else 0.0,
+            tk = ls.cols["tick"].astype(np.int64)
+            # Pairing a stamp with the latest tick directly is as noisy as the two topics' bursts
+            # (12-22 ms); both clocks have tight lower envelopes against the receive clock, so
+            # stamp - tick = (recv - tick) - (recv - stamp), on the tick axis.
+            rvt = envelope_fit(tk, ls.t_ns * 1e-6 - tk)
+            rms_ = envelope_fit(tk[j], (sp.t_ns - sp.cols["stamp_ns"]) * 1e-6)
+            svt = {"tick0": rms_["tick0"], "tick1": rms_["tick1"],
+                   **{k: rvt[k] - rms_[k] for k in ("slew_ms_per_min", "slew_ppm")},
+                   "offset_ms": rvt["offset_ms"] + rvt["slew_ms_per_min"] * (rms_["tick0"] - rvt["tick0"]) / 60_000 - rms_["offset_ms"],
+                   "offset_end_ms": rvt["offset_ms"] + rvt["slew_ms_per_min"] * (rms_["tick1"] - rvt["tick0"]) / 60_000 - rms_["offset_end_ms"],
+                   "rms_ms": float(np.hypot(rvt["rms_ms"], rms_["rms_ms"])), "max_step_ms": rms_["max_step_ms"]}
+            out["header_clock"] = {"start_utc_s": float(sp.t_ns[0] * 1e-9), "tick0": int(tk[0]),
+                                   "stamp_vs_tick": svt, "recv_vs_tick": rvt, "recv_minus_stamp": rms_,
                                    "max_sport_gap_ms": float(np.diff(sp.t_ns).max() * 1e-6)}
         if PL_TOPIC in d and SP_TOPIC in d:
             # motion lags behind the gyro (receive clock); valid only when the robot turns or walks
@@ -460,9 +515,10 @@ def print_bag(b: str, rep: dict) -> None:
             print(f"{b:8s} recv-{tp:26s} med {med} ms  p5/p95 {c['p5_ms']:+5.1f}/{c['p95_ms']:+5.1f}"
                   f"  drift {c['drift_ms_per_min']:+6.2f} ms/min over {c['dur_s']:.0f} s")
     if hc := rep["clocks"].get("header_clock"):
-        a, z = hc["sport_stamp_minus_tick_ms_first_last"]
-        print(f"{b:8s} header clock: SP stamp - tick {a:.1f} -> {z:.1f} ms (tick0 {hc['tick0']}), "
-              f"largest 1 s step of recv - SP stamp {hc['max_1s_step_ms']:.1f} ms, largest SP gap {hc['max_sport_gap_ms']:.0f} ms")
+        for k in ("stamp_vs_tick", "recv_vs_tick", "recv_minus_stamp"):
+            f = hc[k]
+            print(f"{b:8s} {k:13s} slew {f['slew_ms_per_min']:+6.2f} ms/min ({f['slew_ppm']:+5.0f} ppm), rms {f['rms_ms']:.2f} ms,"
+                  f" largest 1 s step {f['max_step_ms']:.1f} ms (tick {f['tick0']}-{f['tick1']})")
     for k, (lag, r) in rep["clocks"].get("motion_lag_vs_gyro_s_r", {}).items():
         print(f"{b:8s} motion lag behind gyro  {k:34s} {1e3 * lag:+6.0f} ms (r {r:.2f})")
     if "turn" in rep:
@@ -509,6 +565,21 @@ def main(argv=None) -> int:
             rep["walk"] = walk_eval(d, tape[b])
         report[b] = rep
         print_bag(b, rep)
+    fits = {k: [(b, r["clocks"]["header_clock"][k]) for b, r in report.items() if "header_clock" in r["clocks"]]
+            for k in ("stamp_vs_tick", "recv_vs_tick")}
+    session = {k: session_clock(v) for k, v in fits.items()}
+    for k, rows in session.items():
+        ref = min(f["offset_ms"] for _, f in fits[k]) if fits[k] else 0.0
+        print(f"session {k}: offsets relative to {ref:.1f} ms")
+        for (b, f) in sorted(fits[k], key=lambda x: x[1]["tick0"]):
+            print(f"  {b:8s} {f['offset_ms'] - ref:+8.1f} -> {f['offset_end_ms'] - ref:+8.1f} ms")
+        for r in rows:
+            print(f"  gap {r['from']} -> {r['to']}: {r['gap_min']:.1f} min, change {r['change_ms']:+.1f} ms"
+                  f" ({r['rate_ms_per_min']:+.1f} ms/min){'  STEP?' if r['step_in_gap'] else ''}")
+    ts = {p.name: read_timesync(p) for p in sorted(root.glob("timesync_*.txt"))}
+    for name, t in ts.items():
+        print(f"{name}: " + "; ".join(f"{k} {v}" for k, v in t.items()))
+    report["_session"] = {"clock_gaps": session, "timesync": ts}
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, default=float))
     return 0

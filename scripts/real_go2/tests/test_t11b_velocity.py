@@ -187,3 +187,59 @@ def test_step_mean_causal_and_held():
     x = np.array([[1.0], [3.0], [5.0], [7.0]])
     out = bv.step_mean(np.array([0.0, 0.01, 0.02, 0.03, 0.04, 0.05]), t, x)
     assert out[:, 0].tolist() == [0.0, 2.0, 5.0, 5.0, 5.0, 7.0]
+
+
+def test_envelope_fit_slew_jitter_and_step():
+    rng = np.random.default_rng(1)
+    tick = np.arange(0, 120_000, 2)  # 2 min at 500 Hz
+    clean = 50.0 + 4.0 * tick / 60_000  # +4 ms/min slew
+    y = clean + rng.exponential(3.0, len(tick))  # one-sided transport jitter
+    f = bv.envelope_fit(tick, y)
+    assert abs(f["slew_ms_per_min"] - 4.0) < 0.05 and abs(f["offset_ms"] - 50.0) < 0.1 and f["max_step_ms"] < 1.0
+    stepped = bv.envelope_fit(tick, y + np.where(tick >= 60_000, 20.0, 0.0))
+    assert 19.0 < stepped["max_step_ms"] < 21.0
+
+
+def test_session_clock_flags_only_unexplained_gap_changes():
+    def fit(t0, t1, off0, slew):
+        return {"tick0": t0, "tick1": t1, "offset_ms": off0, "offset_end_ms": off0 + slew * (t1 - t0) / 60_000,
+                "slew_ms_per_min": slew}
+    a = fit(0, 60_000, 0.0, 2.0)  # ends at +2 ms
+    slewed = fit(660_000, 720_000, 2.0 + 15.0, 2.0)  # 10 min gap, +15 ms: within 2 ms/min * 10 + 5
+    stepped = fit(660_000, 720_000, 2.0 + 60.0, 2.0)
+    assert not bv.session_clock([("a", a), ("b", slewed)])[0]["step_in_gap"]
+    r = bv.session_clock([("b", stepped), ("a", a)])[0]  # sorted by tick
+    assert r["from"] == "a" and r["step_in_gap"] and abs(r["rate_ms_per_min"] - 6.0) < 1e-9
+
+
+def test_read_timesync(tmp_path):
+    p = tmp_path / "timesync_start.txt"
+    p.write_text("JETSON_EPOCH 1799000000.123\nLABEL start\n"
+                 "               Local time: Fri 2027-01-08 10:00:00 CET\n"
+                 "System clock synchronized: yes\n              NTP service: active\n"
+                 "Reference ID    : C0A87B01 (192.168.123.1)\nSystem time     : 0.000123456 seconds fast of NTP time\n"
+                 "Frequency       : 12.345 ppm slow\nLeap status     : Normal\n")
+    t = bv.read_timesync(p)
+    assert t["JETSON_EPOCH"] == "1799000000.123" and t["System clock synchronized"] == "yes"
+    assert t["System time"].startswith("0.000123456") and t["Frequency"] == "12.345 ppm slow" and "Local time" not in t
+
+
+def test_clocks_header_vs_tick_through_receive_clock():
+    """Header clock slews +10 ms/min against the tick; the receive clock runs with the tick."""
+    class T:  # minimal stand-in for go2_bag.Table
+        def __init__(self, t_ns, **cols):
+            self.t_ns, self.cols = np.asarray(t_ns, np.int64), cols
+
+        def __len__(self):
+            return len(self.t_ns)
+    rng = np.random.default_rng(2)
+    tick = np.arange(1_000_000, 1_060_000, 2)  # 60 s at 500 Hz, ms
+    recv_ls = (tick + 5_000_000_000_000 + rng.exponential(1.0, len(tick))) * 1_000_000
+    t_sp = tick[::1] + 0.3
+    stamp = (t_sp + 5_000_000_000_000 - 40.0 + 10.0 * (tick - tick[0]) / 60_000) * 1_000_000
+    recv_sp = np.maximum.accumulate((t_sp + 5_000_000_000_000 + rng.exponential(2.0, len(tick))) * 1_000_000)  # bag order
+    d = {bv.LS_TOPIC: T(recv_ls, tick=tick, gyroscope=np.zeros((len(tick), 3))),
+         bv.SP_TOPIC: T(recv_sp, stamp_ns=stamp.astype(np.int64))}
+    hc = bv.clocks(d)["header_clock"]
+    assert abs(hc["stamp_vs_tick"]["slew_ms_per_min"] - 10.0) < 0.2
+    assert abs(hc["recv_vs_tick"]["slew_ms_per_min"]) < 0.2 and hc["recv_minus_stamp"]["max_step_ms"] < 2.0
