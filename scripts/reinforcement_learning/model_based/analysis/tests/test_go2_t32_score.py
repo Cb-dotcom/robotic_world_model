@@ -128,7 +128,7 @@ def test_a_gate_stopped_block_keeps_its_cost_and_totals_count_every_attempt():
     assert (t["recordings"], t["refits"], t["wall_s"], t["launches"]) == (24, 4, 16000.0, 4) and t["stopped"] == ["r2_b3_U"]
     assert t["env_steps"] is None and t["falls"] == 28                        # one attempt's size unknown: no total claimed
     txt = sc.text(v)
-    assert "spent by r2_b3_U (gate_failed): 4 recordings (1280000 env steps, 7 falls, 900 resets)" in txt
+    assert "spent by r2_b3_U (gate_failed): 4 recordings (1280000 env steps, 7 recording falls, 900 resets)" in txt
     assert "COST of every attempted sub-launch (4; stopped: r2_b3_U): 24 recordings (unknown env steps" in txt
     assert txt.splitlines()[-1].startswith("NEXT ROUND")                      # the launcher's status note
     del p["C9202@1"]
@@ -162,7 +162,9 @@ def test_fewer_blocks_are_named_and_every_block_is_listed():
                                                 "record": dict(state="gate_failed", wall_s=1400.0)})}}
     st = {3: ("stopped", "r2_b3_U STOP-GATE (gate_failed:record: CALIBRATION_DEGENERATE)")}
     v = sc.readouts(policies(), {1: rows(R1), 2: rows(R2, st, cost)}, BAR)
-    assert v["R2"]["label"] == "R2 on 2 of 3 blocks: PASS" and v["R3"]["label"].startswith("R3 on 2 of 3 blocks:")
+    assert v["R2"]["label"] == ("R2 on 2 of 3 blocks: PARTIAL, DESCRIPTIVE ONLY (a scientific PASS needs all 3 planned "
+                                "blocks); on these blocks the rule's criteria were met")
+    assert v["R2"]["scientific_pass"] is False and v["R3"]["label"].startswith("R3 on 2 of 3 blocks:")
     assert [b["status"] for b in v["R2"]["blocks"]] == ["complete", "complete", "stopped"]
     t = sc.readout_text(v["R2"])
     assert "block 3 seed 9203: stopped (r2_b3_U STOP-GATE (gate_failed:record: CALIBRATION_DEGENERATE))" in t
@@ -221,3 +223,59 @@ def test_off_pilot_is_descriptive_on_off_minus_on():
     assert sc.off_readout(p, r, BAR)["label"].startswith("T29 descriptive pilot (2 of 3 blocks; the 3-block sensitivity")
     p["OFF9101@1"] = P(3, 0.93, 0.95, 6400.0)
     assert sc.off_readout(p, r, BAR)["label"].endswith("NOT COMPARABLE (unequal exposure)")
+
+
+# ---------------------------------------------------------------- independent review 2026-12-18: regressions
+@pytest.mark.parametrize("n_done", [1, 2])
+def test_r1_r2_partial_blocks_never_pass(n_done):
+    """The reviewer's case: PASS on 1 of 3 blocks. Fewer than the planned blocks is PARTIAL, DESCRIPTIVE ONLY."""
+    st = {k: ("stopped", "STOP-GATE") for k in (1, 2, 3)[n_done:]}
+    v = sc.readouts(policies(), {1: rows(R1, st), 2: rows(R2, st)}, BAR)
+    for k in ("R1", "R2"):
+        assert "PASS" not in v[k]["label"].replace("a scientific PASS needs", "") and "PARTIAL, DESCRIPTIVE ONLY" in v[k]["label"]
+        assert v[k]["scientific_pass"] is False and v[k]["full"] is False and v[k]["verdict"]["passes"]   # criteria met, no PASS
+        assert v[k]["label"].startswith(f"{k} on {n_done} of 3 blocks: PARTIAL")
+
+
+def test_r1_full_three_blocks_is_the_only_pass_and_stop_rule_is_unchanged():
+    v = sc.readouts(policies(), {1: rows(R1), 2: rows(R2)}, BAR)
+    assert v["R1"]["scientific_pass"] is True and v["R1"]["label"] == "R1 on 3 of 3 blocks: PASS"
+    # the same block set gives the same continuation decision as before the fix (2 of 3 continue, quorum 2)
+    r = sc.readout(policies(edit={"U9102@1": dict(falls=9)}), [R1], BAR)
+    assert r["continuing"] == [1, 3] and r["next_round"] and r["quorum"] == 2
+    # a partial FAIL is still descriptive, never FAIL as a scientific label
+    st = {3: ("failed", "r1 error")}
+    f = sc.readouts(policies(edit={"U9101@0.3": dict(falls=20)}), {1: rows(R1, st)}, BAR)["R1"]
+    assert "PARTIAL, DESCRIPTIVE ONLY" in f["label"] and "criteria were not met" in f["label"] and not f["scientific_pass"]
+
+
+@pytest.mark.parametrize("edit, want", [
+    # the reviewer's case: nominal U speed 0.10, tracking 0.40 with fewer falls than C -> no HELPS
+    ({f"U920{k}@1": dict(falls=0, speed_ratio=0.10, track_per_step=0.40) for k in (1, 2, 3)}, "NOT INTERPRETABLE"),
+    ({"U9201@1": dict(falls=0, speed_ratio=0.79)}, "NOT INTERPRETABLE"),            # < nominal speed_min 0.80
+    ({"C9202@1": dict(track_per_step=0.927)}, "NOT INTERPRETABLE"),                 # < START(nominal) 0.958 - 0.030
+    ({"C9202@1": dict(track_per_step=0.929)}, "NO CLEAR INCREMENT"),                # >= 0.928: moves
+    # x0.30 track 0.91 passes vs START(x0.30) 0.92 - 0.03 but would fail vs START(nominal) 0.958 - 0.03: surface's own START
+    ({**{f"U920{k}@0.3": dict(track_per_step=0.91) for k in (1, 2, 3)}, **{f"C920{k}@0.3": dict(track_per_step=0.91) for k in (1, 2, 3)}},
+     "SECOND REFIT HELPS@0.3")])
+def test_r3_movement_guard_on_both_surfaces(edit, want):
+    v = sc.readouts(policies(edit=edit), {1: rows(R1), 2: rows(R2)}, BAR)["R3"]
+    fr, lab = ("0.3", want.split("@")[0]) if "@" in want else ("1", want)
+    assert v["frictions"][fr]["label"] == lab
+    if lab == "NOT INTERPRETABLE":
+        assert "SECOND REFIT HELPS" not in v["frictions"]["1"]["label"]
+    assert "nominal: speed_ratio >= 0.80 and tracking >= START(nominal) - 0.030" in sc.RULES["R3"]
+
+
+def test_cost_parts_keep_collection_off_and_trace_falls_apart():
+    costs = {"r1": dict(COST, state="done", recordings=12, falls=5), "r2_b1_F": dict(COST, state="done", falls=2),
+             "r1_off": dict(COST, state="done", recordings=0, env_steps=0, exposure_s=0.0, falls=0, resets=0, lanes=3, cells=12),
+             "r1_traces": dict(COST, state="done", recordings=18, falls=40)}
+    t = sc.cost_totals(costs)
+    assert t["falls"] == 47 and t["parts"]["core collection"]["falls"] == 7 and t["parts"]["diagnostic traces"]["falls"] == 40
+    assert t["parts"]["diagnostic traces"]["recordings"] == 18 and t["parts"]["T29 OFF pilot"]["cells"] == 12
+    v = sc.readout(policies(), [R1], BAR, costs=costs)
+    txt = sc.text(v)
+    core = next(x for x in txt.splitlines() if x.startswith("  core collection: "))
+    assert core.startswith("  core collection: 16 recordings (2560000 env steps, 7 recording falls")
+    assert "  diagnostic traces: 18 recordings" in txt and "40 recording falls" in txt and "evaluation falls are the cells'" in txt

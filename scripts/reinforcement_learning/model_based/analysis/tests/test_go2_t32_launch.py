@@ -890,16 +890,17 @@ def test_dry_run_marks_decided_and_inherited_settings(tmp_path, capsys):
     P, _ = dry(tmp_path)
     text = capsys.readouterr().out
     for k, v in (("recipe", '"M"'), ("rounds", "2"), ("blocks", "3"), ("update_rule", '"warm"'), ("shadow", "true"),
-                 ("cal_degenerate", '"reuse-previous"')):
+                 ("cal_degenerate", '"reuse-previous"'), ("traces", '"on"')):
         assert f"  {k} = {v} [decided 2026-12-18]" in text
     for k, v in (("ppo_iterations", "300"), ("eval_seeds", "[90, 91]"), ("eval_envs", "32"), ("eval_steps", "10000"),
                  ("friction", "0.3"), ("run_base", "6201"), ("trace_seeds", "[[3051, 3052, 3053], [3061, 3062, 3063]]")):
         assert f"  {k} = {v} [inherited default]" in text
-    assert '  traces = "off" [default, NOT decided]' in text and "restored in every lane [decided 2026-12-18; not a flag]" in text
+    assert "restored in every lane [decided 2026-12-18; not a flag]" in text
     assert "UNRESOLVED" not in text and "UNRESOLVED" not in L.__doc__
-    _, _ = dry(tmp_path / "s", "--recipe", "S", "--traces", "on")
+    _, _ = dry(tmp_path / "s", "--recipe", "S", "--traces", "off")
     text = capsys.readouterr().out
-    assert '  recipe = "S" [set: NOT the decided 2026-12-18 value "M"]' in text and '  traces = "on" [set, NOT decided]' in text
+    assert '  recipe = "S" [set: NOT the decided 2026-12-18 value "M"]' in text
+    assert '  traces = "off" [set: NOT the decided 2026-12-18 value "on"]' in text
 
 
 def test_off_pilot_lanes_differ_from_u_1_only_in_the_penalty_and_run(tmp_path):
@@ -915,7 +916,7 @@ def test_off_pilot_lanes_differ_from_u_1_only_in_the_penalty_and_run(tmp_path):
             [c.replace("r1/eval", "E").replace(u["tag"], "T") for c in b["cells"][u["tag"]]]      # same seeds and frictions
     assert set(P["runs"][x["tag"]] for x in off["lanes"]).isdisjoint(set(P["runs"][t] for t in P["runs"] if not t.startswith("OFF")))
     tr = P["side"][1]
-    assert not tr["enabled"] and len(tr["recordings"]) == 18 and {x["seed"] for x in tr["recordings"]} == {3051, 3052, 3053, 3061, 3062, 3063}
+    assert tr["enabled"] and len(tr["recordings"]) == 18 and {x["seed"] for x in tr["recordings"]} == {3051, 3052, 3053, 3061, 3062, 3063}
     assert {(x["tag"][:1], x["friction"]) for x in tr["recordings"]} == {(a, f) for a in "UOF" for f in (0.3, 1.0)}
     seeds = {x["seed"] for r in P["rounds"] for b in r["blocks"] for x in b["recordings"]} | set(P["settings"]["eval_seeds"])
     assert not {x["seed"] for x in tr["recordings"]} & (seeds | L.RESERVED_SEEDS | L.EVAL_USED)
@@ -944,7 +945,7 @@ def test_budget_includes_the_off_pilot_and_traces_at_both_rates(tmp_path, capsys
     assert abs(on["t28_measured_h"] - off["t28_measured_h"] - 18 * per["record"] / 3600) < 1e-9
     assert abs(off["planned_low_h"] - (g["low_h"] + (3 * 1400 + 12 * 410) / 3600)) < 1e-9
     assert abs(on["planned_high_h"] - (g["high_h"] + (3 * 2260 + 12 * 560 + 18 * 340) / 3600)) < 1e-9
-    assert "traces off [selected]: planning rates" in text and "traces on: planning rates" in text
+    assert "traces on [selected]: planning rates" in text and "traces off: planning rates" in text
     assert "record 937 / 12 = 78.1 s" in text and "hours = sum over k of n_k x (T28 wall_k / T28 units_k) / 3600" in text
 
 
@@ -1208,10 +1209,30 @@ def test_block_rows_and_the_final_readouts(tmp_path, monkeypatch):
         ("not run", "block stopped after round 1 (STOP-RETENTION)")]
     assert pr.finish(error="r2_b2_F: blocked:train") == 1
     comp = json.loads((out / "completion.json").read_text())
-    assert comp["readouts"]["R1"]["label"] == "R1 on 3 of 3 blocks: PASS" and comp["readouts"]["R2"]["label"] == "R2 on 1 of 3 blocks: PASS"
+    assert comp["readouts"]["R1"]["label"] == "R1 on 3 of 3 blocks: PASS" and comp["readouts"]["R2"]["label"].startswith(
+        "R2 on 1 of 3 blocks: PARTIAL, DESCRIPTIVE ONLY") and comp["readouts"]["R2"]["scientific_pass"] is False
     assert comp["readouts"]["R3"]["label"].startswith("R3 on 1 of 3 blocks: x0.3 NO CLEAR INCREMENT")      # 1 block < 2
     assert [x["kind"] for x in comp["fallbacks"]] == ["R2 on fewer blocks", "R3 on fewer blocks", "side launch not run"]
     assert "protocol stopped (r2_b2_F: blocked:train)" in comp["fallbacks"][2]["note"]
     text = (out / "readout.txt").read_text()
     assert "block 2 seed 9202: failed (r2_b2_U done (complete); r2_b2_F error (blocked:train: OOM))" in text
     assert "block 3 seed 9203: not run (block stopped after round 1 (STOP-RETENTION))" in text and "R1 on 3 of 3 blocks: PASS" in text
+
+
+def test_traces_on_dry_plan_counts_and_real_mode_refuses_traces_off(tmp_path, capsys, monkeypatch):
+    """Decision 2026-12-18: --traces on. 54 recordings (36 core incl. 24 r2 + shadow, 18 dedicated traces), 6 refits,
+    18 PPO lanes (15 core + 3 OFF), 76 evaluation cells (64 core + 12 OFF); real mode refuses traces off."""
+    P, _ = dry(tmp_path)
+    text = capsys.readouterr().out
+    assert P["settings"]["traces"] == "on" and P["side"][1]["enabled"] and P["budget"]["selected"] == "traces on"
+    n = P["budget"]["variants"]["traces on"]["counts"]
+    assert n == dict(record=54, refit=6, retrain=6, lane=18, cell=76) and len(P["side"][1]["recordings"]) == 18
+    assert "GPU estimate with the T29 OFF pilot, traces on [selected]:" in text and "(54 recordings, 6 refits, 6 retrains, 18 lanes, 76 cells)" in text
+    assert "NOT RUN (--traces off)" not in text and text.count("    trace ") == 18
+    seen = []
+    monkeypatch.setattr(L.Protocol, "run", lambda self: seen.append(self.P["settings"]["traces"]) or 0)
+    out = tmp_path / "real"
+    assert L.main(lock_args(tmp_path) + ["--traces", "off", "--out", str(out)]) == 2 and not out.exists()
+    assert "--traces 'off' is not the decided 2026-12-18 value 'on'" in capsys.readouterr().out and not seen
+    assert L.main(lock_args(tmp_path) + ["--traces", "on", "--out", str(out)]) == 0 and seen == ["on"]
+    assert json.loads((out / "t32_manifest.json").read_text())["plan"]["settings"]["traces"] == "on"

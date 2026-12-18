@@ -68,7 +68,8 @@ Inherited defaults (not part of the 2026-12-18 decision; marked [inherited defau
   F and OFF of a block-round), --probe/batch/nominal/calibration-seeds 3000 + 100 r + 10 i + k (i = 0..3), --refit-seeds 300 + 10 r + k,
   trace seeds 3050 + 10 i + k (i = 0 shifted, 1 nominal; no flag), --out (dry run: a new temp folder; real:
   logs/p2/t32_repeated_<UTC MMDD_HHMM>).
-NOT decided: --traces off (default) / on.
+--traces on: decided 2026-12-18 (Charbel, after the 09:57 decision); real mode refuses any decided setting at another
+  value, so the launch always records the 18 traces.
 Side launches after round 1 (descriptive; never in the readouts R1-R3, the quorum, the stop rule or round 2; a skip or
 failure is logged as a fallback and never stops the core protocol):
   r1_off     T29 penalty-OFF pilot: OFF_1,k = PPO from H24A (saved Adam + lr) in round 1's verified M_1,k (path + the
@@ -77,7 +78,7 @@ failure is logged as a fallback and never stops the core protocol):
              cells; match: OFF vs U differ only in the penalty and the run identity. Runs after r1 whatever its readout;
              skipped (logged) unless round 1 recorded M_1,k (retrain), passed its e3_after gate and trained U_1,k (the
              pair the match needs).
-  r1_traces  (--traces on) T28's recorder (record_pre_reset_transitions.py, 64 x 5,000, 10 s commands; its protocol:
+  r1_traces  (--traces on, decided) T28's recorder (record_pre_reset_transitions.py, 64 x 5,000, 10 s commands; its protocol:
              pushes off, the inference policy) on U_1,k, OFF_1,k and F_1,k at x0.30 and nominal on fixed new seeds; not
              the evaluator's episodes; counted in the costs, never fitted or used by a decision.
   not offered: the data-matched control (draft 10.4, not costed) and the start-gate re-check of a chained start.
@@ -142,9 +143,9 @@ def default_seeds(key, rounds, blocks):
     return [[base + 100 * r + k for k in range(1, blocks + 1)] for r in range(1, rounds + 1)]
 
 
-DEFAULTS = dict(recipe="M", rounds=2, blocks=3, update_rule="warm", shadow=True, cal_degenerate="reuse-previous", traces="off",
+DEFAULTS = dict(recipe="M", rounds=2, blocks=3, update_rule="warm", shadow=True, cal_degenerate="reuse-previous", traces="on",
                 ppo_iterations=300, eval_seeds=[90, 91], eval_envs=32, eval_steps=10000, friction=0.30, run_base=6201)
-DECIDED = ("recipe", "rounds", "blocks", "update_rule", "shadow", "cal_degenerate")   # Charbel, 2026-12-18 09:57 Rome
+DECIDED = ("recipe", "rounds", "blocks", "update_rule", "shadow", "cal_degenerate", "traces")   # Charbel, 2026-12-18
 DECISION = "decided 2026-12-18"
 CAL_MODES = ("stop", "reuse-previous")
 OFF_PENALTY = 0.0             # envs/base.py: reward += uncertainty_penalty_weight * u * step_dt; 0.0 removes the term
@@ -313,8 +314,6 @@ def mark(cfg, k):
     """How a setting got its value: the 2026-12-18 decision, an inherited default, or set on the command line."""
     if k in DECIDED:
         return f"[{DECISION}]" if cfg[k] == DEFAULTS[k] else f"[set: NOT the {DECISION} value {json.dumps(DEFAULTS[k])}]"
-    if k == "traces":
-        return "[default, NOT decided]" if k in cfg["defaulted"] else "[set, NOT decided]"
     return "[inherited default]" if k in cfg["defaulted"] else "[set]"
 
 
@@ -940,7 +939,7 @@ def trace_cmd(L, x):
 
 
 class T32Traces(T32Round):
-    """--traces on (NOT decided): T28's recorder and recording size on the round-1 policies (settings traces: U_1,k,
+    """--traces on (decided 2026-12-18): T28's recorder and recording size on the round-1 policies (settings traces: U_1,k,
     OFF_1,k, F_1,k, each with its re-derived sha256) at x0.30 and nominal on fixed new seeds. Counted in the costs (its
     record stage), never fitted, calibrated on or read by any readout or decision. Training and evaluation are untouched."""
     STAGES = (("import_check", "cpu"), ("record", "gpu"))
@@ -1476,7 +1475,7 @@ def main(argv=None):
     p.add_argument("--update-rule", default=None, help=f"[warm] {d} (cumulative: not implemented)")
     p.add_argument("--shadow", action=argparse.BooleanOptionalAction, default=None, help=f"[yes] {d}: matched frozen collections")
     p.add_argument("--cal-degenerate", choices=CAL_MODES, default=None, help=f"[reuse-previous] {d}: rounds >= 2, valid zero-fall case only")
-    p.add_argument("--traces", choices=("off", "on"), default=None, help="[off] NOT decided: round-1 policy traces")
+    p.add_argument("--traces", choices=("off", "on"), default=None, help=f"[on] {d}: round-1 policy traces")
     p.add_argument("--ppo-iterations", type=int, default=None, help="[300] inherited default")
     p.add_argument("--eval-seeds", type=lambda x: [int(v) for v in x.split(",")], default=None, help="[90,91] inherited default")
     p.add_argument("--eval-envs", type=int, default=None, help="[32] inherited default")
@@ -1502,6 +1501,11 @@ def main(argv=None):
         elif out is None:
             out = Path("logs/p2") / time.strftime("t32_repeated_%m%d_%H%M", time.gmtime())
         cfg = config(out=str(out), **{k: getattr(a, k) for k in list(DEFAULTS) + list(SEED_KEYS) if k != "out"})
+        off_decision = [f"--{k.replace('_', '-')} {cfg[k]!r} is not the {DECISION} value {DEFAULTS[k]!r}" for k in DECIDED
+                        if cfg[k] != DEFAULTS[k]]
+        if off_decision and not a.dry_run:
+            print("[t32] REFUSED (real mode is locked): " + "; ".join(off_decision))
+            return 2
         P = plan(cfg)
         if a.dry_run:
             if out.exists():

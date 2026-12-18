@@ -24,7 +24,8 @@ Three scientific readouts (decision 2026-12-18; reporting only, they change no s
 frozen rule texts are RULES, the R3 thresholds INCREMENT): R1 round-one replication (U_1 vs F_1 and vs START, T28's arm
 rule), R2 sustained round-two performance (U_2 vs F_2 and vs START, the same rule), R3 incremental effect of the second
 refit (U_2 vs C_2 paired per block). Each lists every planned block of its round with its status (complete, stopped at a
-gate, failed, not run) and every failed or retried attempt with its cost; fewer than 3 blocks is named in the label.
+gate, failed, not run) and every failed or retried attempt with its cost; fewer than 3 blocks is named in the label, and
+R1 / R2 on fewer than all planned blocks are PARTIAL, DESCRIPTIVE ONLY, never PASS. R3 checks movement on both surfaces.
 The T29 penalty-OFF pilot (off_readout): ON - OFF per block, descriptive, never part of R1-R3 or any decision.
 """
 from __future__ import annotations
@@ -55,8 +56,12 @@ def block_launches(r, k):
     return ["r1"] if r == 1 else [f"r{r}_b{k}_U", f"r{r}_b{k}_F"]
 
 
-def cost_totals(costs):
-    """Sums over sub-launches; env steps, exposure, falls and resets are None when any attempt's count is unknown."""
+# a launch's "falls" are falls during its recordings, never evaluation falls (those are in the readouts' cells)
+COST_PARTS = {"core collection": lambda n: n not in ("r1_off", "r1_traces"), "T29 OFF pilot": lambda n: n == "r1_off",
+              "diagnostic traces": lambda n: n == "r1_traces"}
+
+
+def _sum(costs):
     out = {k: sum(c.get(k) or 0 for c in costs.values()) for k in ("recordings", "refits", "lanes", "cells", "wall_s", "gpu_wall_s")}
     for k in ("env_steps", "exposure_s", "falls", "resets"):
         vals = [c.get(k) for c in costs.values()]
@@ -64,6 +69,13 @@ def cost_totals(costs):
     out.update(launches=len(costs), stopped=sorted(n for n, c in costs.items() if c.get("state") != "done"),
                unreadable=sorted(n for n, c in costs.items() if "error" in c))
     return out
+
+
+def cost_totals(costs):
+    """Sums over sub-launches; env steps, exposure, falls and resets are None when any attempt's count is unknown.
+    parts: the same sums for the core collection (every round sub-launch, shadow included), the T29 OFF pilot and the
+    diagnostic traces, kept apart so diagnostic recording falls are never read as collection falls."""
+    return dict(_sum(costs), parts={k: _sum({n: c for n, c in costs.items() if f(n)}) for k, f in COST_PARTS.items()})
 
 
 def missing_cells(policies, rounds, gates, bar):
@@ -138,14 +150,15 @@ def readout(policies, rounds, bar, gates=None, n_blocks=None, costs=None):
 
 def cost_text(c):
     na = lambda x, f="{:.0f}": "unknown" if x is None else f.format(x)
-    return (f"{c['recordings']} recordings ({na(c['env_steps'])} env steps, {na(c['falls'])} falls, {na(c['resets'])} resets), "
+    return (f"{c['recordings']} recordings ({na(c['env_steps'])} env steps, {na(c['falls'])} recording falls, {na(c['resets'])} resets), "
             f"{c['refits']} refits, {c['lanes']} lanes, {c['cells']} cells, {c['wall_s']:.0f} s stage wall ({c['gpu_wall_s']:.0f} s GPU)")
 
 
 def text(v):
     total = v.get("cost_totals")
     cost = (f"COST of every attempted sub-launch ({total['launches']}; stopped: {', '.join(total['stopped']) or 'none'}): "
-            f"{cost_text(total)}\n") if total else ""
+            f"{cost_text(total)}\n" + "".join(f"  {k}: {cost_text(x)}\n" for k, x in total.get("parts", {}).items() if x["launches"])
+            + "  (recording falls only; evaluation falls are the cells' counts above)\n") if total else ""
     if v["outcome"] == "INCOMPLETE":                  # the decision line stays last (the launcher's status note)
         return cost + f"T32 READOUT: INCOMPLETE (no stop decision): {'; '.join(v['reasons'])}\n"
     fmt = lambda x: f"{x['falls']} / {x['speed_ratio']:.3f} / {x['track_per_step']:.4f}"
@@ -182,16 +195,20 @@ _T28_RULE = ("T28's arm rule unchanged (go2_t28_score.arm_verdict on go2_t19_sco
              "(ref + 0.5) <= 0.80, with #19's movement guards (speed_ratio >= 0.80, tracking >= START - 0.030; vs Frozen also "
              "tracking >= F - 0.030; a miss = NOT INTERPRETABLE); nominal retention KEPT in every block = falls <= 1.25 x START "
              "+ 3, speed_ratio >= 0.80, tracking >= START - 0.030; PASS = all three. Only complete blocks enter; the label names "
-             "how many of the planned blocks did (with fewer than 3 the same code runs with min_pairs lowered to that number).")
+             "how many of the planned blocks did. A scientific PASS needs every planned block (3 of 3) complete; with fewer "
+             "the same rule is computed with min_pairs lowered to that number and labelled PARTIAL, DESCRIPTIVE ONLY (never "
+             "PASS). The continuation and stop rules are unchanged.")
 RULES = dict(
     R1="R1 round-one replication: U_1 (the recipe's refit M_1, penalty ON) vs F_1 (frozen H24) and vs START, per block. " + _T28_RULE,
     R2="R2 sustained round-two performance: U_2 vs F_2 (frozen chain: PPO from F_1 in H24) and vs START, per block. " + _T28_RULE,
     R3=("R3 incremental effect of the second refit: U_2 vs C_2 (U_1 continued in M_1 without the second refit; same PPO seed "
         "and restored optimizer), paired per block at x0.30 and at nominal (T28's direct()): falls, (U + 0.5) / (C + 0.5) and "
         "its geometric mean, U fewer / more falls in k of the blocks, speed_ratio and tracking differences U - C. Label per "
-        "friction: SECOND REFIT HELPS = gm <= 0.80 AND U fewer falls in >= 2 blocks; SECOND REFIT HURTS = gm >= 1.25 "
-        "(= 1 / 0.80) AND U more falls in >= 2 blocks; NO CLEAR INCREMENT otherwise; at x0.30 first NOT INTERPRETABLE if U or "
-        "C misses movement (speed_ratio >= 0.80, tracking >= START - 0.030) in any block. Descriptive: no stop, no quorum."),
+        "friction: first NOT INTERPRETABLE if U or C misses that surface's movement guard in any block (x0.30: speed_ratio "
+        ">= 0.80 and tracking >= START(x0.30) - 0.030, #19's shifted guard; nominal: speed_ratio >= 0.80 and tracking >= "
+        "START(nominal) - 0.030, #19's retention guard); then SECOND REFIT HELPS = gm <= 0.80 AND U fewer falls in >= 2 "
+        "blocks; SECOND REFIT HURTS = gm >= 1.25 (= 1 / 0.80) AND U more falls in >= 2 blocks; NO CLEAR INCREMENT otherwise. "
+        "Descriptive: no stop, no quorum."),
     OFF=("T29 descriptive pilot: ON = U_1,k (penalty weight -1.0, i.e. 0.02 x disagreement per step) vs OFF = OFF_1,k "
          "(penalty weight 0.0: no penalty term), same M_1,k, start, optimizer, PPO seed, updates and evaluation cells; paired per "
          "block at x0.30 and at nominal: falls ON - OFF, (ON + 0.5) / (OFF + 0.5) and its geometric mean, speed_ratio and "
@@ -240,8 +257,13 @@ def rule_readout(name, policies, rows, ref, bar, recipe="M", n_planned=3):
         v = t28_rule(policies, [dict(seed=r["seed"], F=r["tags"][ref], U=r["tags"]["U"]) for r in done], bar, recipe)
     except BarInvalid as e:
         return dict(base, label=f"{scope}: NOT COMPUTED ({e})")
-    return dict(base, label=f"{scope}: {'PASS' if v['passes'] else 'FAIL'}" + ("" if v["passes"] else f" ({'; '.join(v['reasons'])})"),
-                verdict=v)
+    full = len(done) == n_planned == len(rows)
+    if full:
+        lab = "PASS" if v["passes"] else f"FAIL ({'; '.join(v['reasons'])})"
+    else:                                   # reviewer 2026-12-18: 1 of 3 blocks gave PASS; partial is descriptive only
+        lab = (f"PARTIAL, DESCRIPTIVE ONLY (a scientific PASS needs all {n_planned} planned blocks); on these blocks the "
+               f"rule's criteria were {'met' if v['passes'] else 'not met'}" + ("" if v["passes"] else f" ({'; '.join(v['reasons'])})"))
+    return dict(base, label=f"{scope}: {lab}", verdict=v, scientific_pass=full and v["passes"], full=full)
 
 
 def increment(policies, rows, bar, n_planned=3):
@@ -253,10 +275,13 @@ def increment(policies, rows, bar, n_planned=3):
     miss = _missing(policies, ["START"] + [r["tags"][a] for r in done for a in ("U", "C")], bar)
     if miss:
         return dict(base, label=f"{scope}: INCOMPLETE (missing {', '.join(miss)})")
-    I, S, (fs, fn) = INCREMENT, bar["shifted"], _frictions(bar)
+    I, (fs, fn) = INCREMENT, _frictions(bar)
     c = I["continuity"]
-    st = policies[f"START@{fs}"]
-    moves = lambda x: x["speed_ratio"] >= S["speed_min"] and x["track_per_step"] >= st["track_per_step"] - S["track_margin_vs_START"]
+    # each surface's own START and #19 guard (reviewer 2026-12-18: nominal speed 0.10 / tracking 0.40 gave HELPS)
+    guard = {fs: (bar["shifted"]["speed_min"], bar["shifted"]["track_margin_vs_START"]),
+             fn: (bar["retention"]["speed_min"], bar["retention"]["track_margin"])}
+    moves = lambda x, f: (x["speed_ratio"] >= guard[f][0] and
+                          x["track_per_step"] >= policies[f"START@{f}"]["track_per_step"] - guard[f][1])
     pick = lambda x: {q: x[q] for q in ("falls", "exposure_s", "speed_ratio", "track_per_step")}
     out = {}
     for f in (fs, fn):
@@ -266,10 +291,10 @@ def increment(policies, rows, bar, n_planned=3):
             bl.append(dict(block=r["block"], seed=r["seed"], U=pick(U), C=pick(C), falls_U_minus_C=U["falls"] - C["falls"],
                            ratio_U_C=(U["falls"] + c) / (C["falls"] + c), speed_U_minus_C=U["speed_ratio"] - C["speed_ratio"],
                            track_U_minus_C=U["track_per_step"] - C["track_per_step"], fewer_U=U["falls"] < C["falls"],
-                           more_U=U["falls"] > C["falls"], moving=dict(U=moves(U), C=moves(C))))
+                           more_U=U["falls"] > C["falls"], moving=dict(U=moves(U, f), C=moves(C, f))))
         g = s19.gm([x["ratio_U_C"] for x in bl])
         fewer, more = sum(x["fewer_U"] for x in bl), sum(x["more_U"] for x in bl)
-        if f == fs and not all(x["moving"]["U"] and x["moving"]["C"] for x in bl):
+        if not all(x["moving"]["U"] and x["moving"]["C"] for x in bl):
             lab = "NOT INTERPRETABLE"
         elif g <= I["helps_gm_max"] and fewer >= I["min_blocks"]:
             lab = "SECOND REFIT HELPS"
