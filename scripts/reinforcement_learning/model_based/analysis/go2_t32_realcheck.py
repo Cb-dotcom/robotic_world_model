@@ -80,9 +80,11 @@ def check_reuse(prev, new, pilot, work, say, bad):
     # the launcher's own stage, in --out: a round-2 chained launch of block 1 with a 0-fall calibration count
     lc = object.__new__(L.T32Chain)
     lc.out = work
+    # round r-1's stop calibration as the protocol records it (synthetic stop weight: realcheck has no round-1 retrain)
+    pc = dict(model=str(prev), model_sha256=L.sha256(prev), chosen_w=1.0, stop_settings="(realcheck: synthetic)")
     lc.manifest = dict(settings=dict(t32=dict(round=2, chain="U"), cal_degenerate="reuse-previous", recipe="S",
-                                     lanes=[dict(block=1, seed=0, F="C0", U="U0")]),
-                       inputs=dict(h24_model=dict(path=str(prev))))
+                                     lanes=[dict(block=1, seed=0, F="C0", U="U0")], prev_calibration=pc),
+                       inputs=dict(h24_model=dict(path=str(prev), sha256=pc["model_sha256"])))
     (work / "record").mkdir(parents=True)
     (work / "retrain").mkdir()
     (work / "record" / "calibration_counts.json").write_text(json.dumps(dict(r1=dict(

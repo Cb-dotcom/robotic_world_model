@@ -41,7 +41,7 @@ def t28_record(tmp_path, passes=None, run="logs/p2/t28_retention_1215_1830", rep
     (folder / "launch_manifest.json").write_text(json.dumps(dict(head="1cc4dd1")))
     (folder / "completion.json").write_text(json.dumps(dict(complete=comp, problems=[] if comp else ["x"])))
     (folder / "report" / "report.json").write_text(json.dumps(dict(policies={})))
-    passes = dict(S=True, M=False) if passes is None else passes
+    passes = dict(S=False, M=True) if passes is None else passes          # T28's verified outcome
     (folder / "verdict" / "verdict.json").write_text(json.dumps(dict(
         outcome="SHIFT_ONLY_RETAINS", report_sha256=report_sha or L.sha256(folder / "report" / "report.json"),
         arms={k: dict(passes=v) for k, v in passes.items()})))
@@ -51,7 +51,7 @@ def t28_record(tmp_path, passes=None, run="logs/p2/t28_retention_1215_1830", rep
     return v, L.sha256(v), root
 
 
-def make_lock(tmp_path, recipe="S", approval="2026-12-20 T32 launch approved", **kw):
+def make_lock(tmp_path, recipe="M", approval="2026-12-20 T32 launch approved", **kw):
     v, sha, root = t28_record(tmp_path, **kw)
     lock = dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe=recipe, approval=approval)
     return dict(lock, t28=L.t28_evidence(v, root, recipe)[1])
@@ -91,22 +91,22 @@ def test_placeholder_approvals_are_refused(tmp_path, capsys, approval):
 OK = "2026-12-20 T32 launch approved"
 
 
-def problems(tmp_path, recipe="S", **kw):
+def problems(tmp_path, recipe="M", **kw):
     v, sha, root = t28_record(tmp_path, **kw)
     return L.lock_problems(dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe=recipe, approval=OK))
 
 
 def test_verified_t28_record_passes_and_is_recorded(tmp_path):
-    assert problems(tmp_path) == [] and problems(tmp_path, recipe="M", passes=dict(S=False, M=True)) == []
+    assert problems(tmp_path) == [] and problems(tmp_path, recipe="S", passes=dict(S=True, M=False)) == []
     v, sha, root = t28_record(tmp_path)
-    assert L.lock_problems(dict(t28_verified=str(v), t28_sha256=sha.upper(), t28_root=str(root), recipe="S", approval=OK)) == []
-    q, rec = L.t28_evidence(v, root, "S")
+    assert L.lock_problems(dict(t28_verified=str(v), t28_sha256=sha.upper(), t28_root=str(root), recipe="M", approval=OK)) == []
+    q, rec = L.t28_evidence(v, root, "M")
     folder = root / "logs/p2/t28_retention_1215_1830"
-    assert q == [] and rec == dict(verify_sha256=sha, run=str(folder), outcome="SHIFT_ONLY_RETAINS", recipe="S", recipe_passes=True,
+    assert q == [] and rec == dict(verify_sha256=sha, run=str(folder), outcome="SHIFT_ONLY_RETAINS", recipe="M", recipe_passes=True,
                                    **{f"{k}_sha256": L.sha256(folder / f) for k, f in L.T28_FILES.items()})
     v2 = tmp_path / "abs.json"                                                      # an absolute run folder needs no root
     v2.write_text(json.dumps(dict(json.loads(v.read_text()), run=str(folder))))
-    assert L.t28_evidence(v2, "/nowhere", "S")[0] == []
+    assert L.t28_evidence(v2, "/nowhere", "M")[0] == []
 
 
 @pytest.mark.parametrize("kw, match", [
@@ -115,14 +115,14 @@ def test_verified_t28_record_passes_and_is_recorded(tmp_path):
     (dict(run="logs/p2/elsewhere"), "no launch_manifest.json"),
     (dict(comp=False), "does not record a complete T28 launch"),
     (dict(report_sha="a" * 64), "is not report.json's"),
-    (dict(passes=dict(S=False, M=True)), "arms.S.passes is False"),                 # the other recipe passed: still refused
-    (dict(passes=dict(M=True)), "without arms.S"),
-    (dict(passes=dict(S="true")), "arms.S.passes is 'true'")])
+    (dict(passes=dict(S=True, M=False)), "arms.M.passes is False"),                 # the other recipe passed: still refused
+    (dict(passes=dict(S=True)), "without arms.M"),
+    (dict(passes=dict(M="true")), "arms.M.passes is 'true'")])
 def test_each_t28_refusal_is_named(tmp_path, kw, match):
     if "run" in kw:                                                                 # verify.json names a folder that is not there
         v, sha, root = t28_record(tmp_path)
         v.write_text(json.dumps(dict(json.loads(v.read_text()), run=kw["run"])))
-        got = L.lock_problems(dict(t28_verified=str(v), t28_sha256=L.sha256(v), t28_root=str(root), recipe="S", approval=OK))
+        got = L.lock_problems(dict(t28_verified=str(v), t28_sha256=L.sha256(v), t28_root=str(root), recipe="M", approval=OK))
     else:
         got = problems(tmp_path, **kw)
     assert any(match in x for x in got), got
@@ -130,7 +130,7 @@ def test_each_t28_refusal_is_named(tmp_path, kw, match):
 
 def test_t28_record_must_match_its_hash_and_parse(tmp_path):
     v, sha, root = t28_record(tmp_path)
-    lock = dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe="S", approval=OK)
+    lock = dict(t28_verified=str(v), t28_sha256=sha, t28_root=str(root), recipe="M", approval=OK)
     assert "!= --t28-sha256" in L.lock_problems(dict(lock, t28_sha256="0" * 64))[0]
     assert "no such file" in L.lock_problems(dict(lock, t28_verified=str(tmp_path / "nope.json")))[0]
     assert "no launch_manifest.json" in L.lock_problems(dict(lock, t28_root=str(tmp_path / "other")))[0]   # wrong --t28-root
@@ -140,10 +140,10 @@ def test_t28_record_must_match_its_hash_and_parse(tmp_path):
 
 def test_recipe_that_failed_is_refused_by_main_even_if_the_other_passed(tmp_path, capsys):
     out = tmp_path / "real"
-    assert L.main(lock_args(tmp_path, passes=dict(S=False, M=True)) + ["--out", str(out)]) == 2      # default recipe S
-    assert "arms.S.passes is False" in capsys.readouterr().out and not out.exists()
-    assert L.main(lock_args(tmp_path, passes=dict(S=True, M=False)) + ["--recipe", "M", "--out", str(out)]) == 2
+    assert L.main(lock_args(tmp_path, passes=dict(S=True, M=False)) + ["--out", str(out)]) == 2      # default recipe M
     assert "arms.M.passes is False" in capsys.readouterr().out and not out.exists()
+    assert L.main(lock_args(tmp_path, passes=dict(S=False, M=True)) + ["--recipe", "S", "--out", str(out)]) == 2
+    assert "arms.S.passes is False" in capsys.readouterr().out and not out.exists()
 
 
 def test_main_records_the_t28_evidence_in_the_lock_and_resume_rechecks_it(tmp_path, monkeypatch):
@@ -153,7 +153,7 @@ def test_main_records_the_t28_evidence_in_the_lock_and_resume_rechecks_it(tmp_pa
     args = lock_args(tmp_path) + ["--out", str(out)]
     assert L.main(args) == 0
     lock = json.loads((out / "t32_manifest.json").read_text())["lock"]
-    assert lock == seen[0] and lock["recipe"] == "S" and lock["t28"]["recipe_passes"] is True
+    assert lock == seen[0] and lock["recipe"] == "M" and lock["t28"]["recipe_passes"] is True
     assert set(lock["t28"]) >= {f"{k}_sha256" for k in ("verify", "launch_manifest", "completion", "verdict", "report")}
     assert L.main(args + ["--resume"]) == 0
     folder = Path(lock["t28"]["run"])
@@ -173,7 +173,7 @@ def test_dry_run_binds_two_rounds_with_matched_controls_and_chains_round_2(tmp_p
     P, out = dry(tmp_path)
     text = capsys.readouterr().out
     assert sorted(p.name for p in out.iterdir()) == ["plan.json", "plan.txt"]
-    assert [r["round"] for r in P["rounds"]] == [1, 2] and P["settings"]["recipe"] == "S"
+    assert [r["round"] for r in P["rounds"]] == [1, 2] and P["settings"]["recipe"] == "M"
     r1, r2 = P["rounds"]
     assert [la["name"] for la in r1["launches"]] == ["r1"]
     assert [la["name"] for la in r2["launches"]] == [f"r2_b{k}_{c}" for k in (1, 2, 3) for c in "UF"]
@@ -207,7 +207,7 @@ def test_dry_run_binds_two_rounds_with_matched_controls_and_chains_round_2(tmp_p
     assert all(c in text for c in P["start_cells"]) and "START" not in json.dumps([b["cells"] for b in r2["blocks"]])
     g = P["budget"]
     assert g["counts"] == dict(record=36, refit=6, lane=15, cell=64, retrain=6) and 19 < g["low_h"] < g["high_h"] < 27
-    assert f"GPU estimate {g['low_h']:.1f}-{g['high_h']:.1f} h" in text and "[default, UNRESOLVED]" in text
+    assert f"core protocol only: {g['low_h']:.1f}-{g['high_h']:.1f} h" in text and "UNRESOLVED" not in text
 
 
 def test_dry_run_settings_are_flags(tmp_path):
@@ -235,7 +235,8 @@ def test_dry_run_without_out_uses_a_fresh_temp_folder(tmp_path, capsys, monkeypa
 def test_run_ids_and_seeds_are_distinct_and_new():
     P = L.plan(L.config(out="x"))
     runs = list(P["runs"].values())
-    assert len(runs) == len(set(runs)) == 15 and not set(runs) & L.RESERVED_RUNS
+    assert len(runs) == len(set(runs)) == 18 and not set(runs) & L.RESERVED_RUNS
+    assert sorted(runs) == list(range(6201, 6216)) + [6301, 6302, 6303]
     ppo = [b["seed"] for r in P["rounds"] for b in r["blocks"]]
     rec = [x["seed"] for r in P["rounds"] for b in r["blocks"] for x in b["recordings"] if x["chain"] == "U"]
     assert len(set(ppo)) == 6 and len(set(rec)) == len(rec) == 24 and not set(rec) & L.RESERVED_SEEDS
@@ -291,11 +292,11 @@ def repo(tmp_path, monkeypatch):
 OPT2 = [4597, 12000, "2.400000e-04"]          # round 2's expected start optimizer, as round 1's log would record it
 
 
-def sub(root, paths, cls, name, r, blocks, chain, lock=None, cal="stop", **inputs):
+def sub(root, paths, cls, name, r, blocks, chain, lock=None, cal="stop", prev=None, **inputs):
     P = L.plan(L.config(out=str(root / "t32"), cal_degenerate=cal))
     held = {str(root / "logs" / "in" / "u1.pt"): L.sha256(root / "logs" / "in" / "u1.pt")} if r > 1 else {}
-    cls.init(root / "t32" / name, lock, dict(paths, **inputs), L.launch_settings(P, r, blocks, chain, held, OPT2 if r > 1 else None),
-             root=root, rsl_root=root.parent / "rsl_rl_rwm")
+    cls.init(root / "t32" / name, lock, dict(paths, **inputs),
+             L.launch_settings(P, r, blocks, chain, held, OPT2 if r > 1 else None, prev), root=root, rsl_root=root.parent / "rsl_rl_rwm")
     return cls(root / "t32" / name, root=root), P
 
 
@@ -306,7 +307,7 @@ def arg(c, flag):
 def test_round_1_is_t28_with_one_recipe(tmp_path, monkeypatch):
     root, paths = repo(tmp_path, monkeypatch)
     lc, P = sub(root, paths, L.T32Round, "r1", 1, [1, 2, 3], "U")
-    assert lc.arms() == ("F9101", "U9101", "F9102", "U9102", "F9103", "U9103") and lc.rounds() == ["1S", "2S", "3S"]
+    assert lc.arms() == ("F9101", "U9101", "F9102", "U9102", "F9103", "U9103") and lc.rounds() == ["1M", "2M", "3M"]
     assert lc.S("runs") == {t: P["runs"][t] for t in lc.arms()} and not lc.manifest["gpu_allowed"]
     c = lc.commands()
     assert "verdict" not in c and any("test_go2_t32_launch.py" in x for x in c["preflight"][0])
@@ -319,7 +320,7 @@ def test_round_1_is_t28_with_one_recipe(tmp_path, monkeypatch):
         assert [i for i, (a, b) in enumerate(zip(f, u)) if a != b] == [f.index("--wm-checkpoint") + 1, f.index("paper_warm") + 1]
         assert arg(f, "--wm-checkpoint") == paths["h24_model"] and arg(u, "--wm-checkpoint").endswith("run/t19u_wm.pt")
     assert len(c["eval"]) == (1 + 6) * 2 * 2 and len(c["match"]) == 3
-    assert len(c["prepare"]) == 3 and all("shift_rest.npz" in " ".join(x) and "nominal_half.npz" not in " ".join(x) for x in c["prepare"])
+    assert len(c["prepare"]) == 3 and all("nominal_half.npz" in " ".join(x) and "shift_rest.npz" not in " ".join(x) for x in c["prepare"])
 
 
 def test_round_2_launches_start_from_round_1s_policy_model_and_optimizer(tmp_path, monkeypatch):
@@ -327,11 +328,11 @@ def test_round_2_launches_start_from_round_1s_policy_model_and_optimizer(tmp_pat
     u1, f1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "f1", "m1"))
     lu, _ = sub(root, paths, L.T32Chain, "r2_b2_U", 2, [2], "U", start_policy=u1, h24_model=m1)
     c = lu.commands()
-    assert lu.arms() == ("C9202", "U9202") and lu.rounds() == ["2S"] and lu.S("start_optimizer") == OPT2
+    assert lu.arms() == ("C9202", "U9202") and lu.rounds() == ["2M"] and lu.S("start_optimizer") == OPT2
     assert {arg(x, "--checkpoint") for x in c["record"]} == {u1} and [arg(x, "--seed") for x in c["record"]] == ["3202", "3212", "3222", "3232"]
     assert [arg(x, "--init") for x in c["refit"]] == [m1] and arg(c["refit"][0], "--seed") == "322"
     cc, uu = c["train"]
-    assert arg(cc, "--wm-checkpoint") == m1 and arg(uu, "--wm-checkpoint") == str(lu.round_model("2S"))
+    assert arg(cc, "--wm-checkpoint") == m1 and arg(uu, "--wm-checkpoint") == str(lu.round_model("2M"))
     assert arg(cc, "--init-policy-checkpoint") == arg(uu, "--init-policy-checkpoint") == u1 and "--init-policy-optimizer" in cc
     assert arg(cc, "--seed") == arg(uu, "--seed") == "9202"
     assert len(c["eval"]) == 2 * 2 * 2 and not any("START" in arg(x, "--out_csv") for x in c["eval"])
@@ -353,7 +354,7 @@ def test_gpu_stages_need_the_lock_and_it_is_rechecked(tmp_path, monkeypatch):
     lc, _ = sub(root, paths, L.T32Round, "cpu", 1, [1, 2, 3], "U")
     assert lc.run(stages=fake) == "needs_approval:record" and calls == ["import_check", "preflight"]
     lock = make_lock(tmp_path)
-    for bad, match, name in ((dict(lock, approval="<row>"), "placeholder", "bad"), (dict(lock, recipe="M"), "recipe M", "bad2"),
+    for bad, match, name in ((dict(lock, approval="<row>"), "placeholder", "bad"), (dict(lock, recipe="S"), "recipe S", "bad2"),
                              ({k: v for k, v in lock.items() if k != "t28"}, "no T28 record", "bad3")):
         with pytest.raises(L.StageError, match=match):
             sub(root, paths, L.T32Round, name, 1, [1, 2, 3], "U", lock=bad)
@@ -428,18 +429,18 @@ def test_chain_inputs_come_from_round_1s_checked_files(tmp_path, monkeypatch):
         (lc.out / "train" / f"{tag}.json").write_text(json.dumps(dict(policy=str(run / "policy_4597.pt"),
                                                                       policy_sha256=L.sha256(run / "policy_4597.pt"))))
         pol[tag] = str(run / "policy_4597.pt")
-    m = lc.round_model("2S")
+    m = lc.round_model("2M")
     m.parent.mkdir(parents=True)
     m.write_bytes(b"M_1,2")
     for n, _ in lc.STAGES:
-        outs = {"retrain/r2S/run/t19u_wm.pt": L.sha256(m)} if n == "retrain" else {}
+        outs = {"retrain/r2M/run/t19u_wm.pt": L.sha256(m)} if n == "retrain" else {}
         lc.status_path(n).write_text(json.dumps(dict(state="done", outputs=outs)))
     (lc.out / "report").mkdir()
     (lc.out / "report" / "report.json").write_text(json.dumps(dict(validated_cells=[0] * 28)))
     pr = L.Protocol(P, None, root=root)
     ch = pr.chain_inputs(2, 2)
     assert ch == dict(U=(pol["U9102"], L.sha256(pol["U9102"])), F=(pol["F9102"], L.sha256(pol["F9102"])), M=(str(m), L.sha256(m)),
-                      opt=dict(U=OPT2, F=OPT2))
+                      opt=dict(U=OPT2, F=OPT2), cal=None)                  # no recorded stop_settings.json: no reuse later
     log = lc.out / "train" / "F9102.log"
     good = log.read_text()
     log.write_text(good.replace("Adam steps [6000]", "Adam steps [5000]"))       # round 1 restored another optimizer
@@ -490,7 +491,7 @@ def test_protocol_runs_round_1_then_chains_every_block(tmp_path, monkeypatch):
     assert code == 0 and comp["complete"] and comp["stopped_early"] is None and comp["final_round"] == 2
     assert [c["name"] for c in calls] == ["r1"] + [f"r2_b{k}_{x}" for k in (1, 2, 3) for x in "UF"]
     assert calls[0]["blocks"] == [1, 2, 3] and calls[0]["paths"] == dict(e16_asset="e")
-    assert calls[0]["opt"] == [4298, 6000, "2.562891e-04"] and {c["cal"] for c in calls} == {"stop"}
+    assert calls[0]["opt"] == [4298, 6000, "2.562891e-04"] and {c["cal"] for c in calls} == {"reuse-previous"}
     assert [c["opt"] for c in calls[1:3]] == [OPT2, [4597, 12000, "9.000000e-05"]]     # each chain's own round-1 log
     for k in (1, 2, 3):
         u, f = calls[2 * k - 1], calls[2 * k]
@@ -713,10 +714,14 @@ def test_round_1_keeps_t28s_calibration_gate(tmp_path, monkeypatch, cal):
     assert lc.stage_retrain() == ([], "T28 retrain")
 
 
-def chained(tmp_path, monkeypatch, cal):
+def chained(tmp_path, monkeypatch, cal, prev="ok"):
+    """A round-2 U launch of block 1; prev: round 1's recorded stop calibration of M_1 ('ok': a chosen stop weight for
+    the h24_model this launch hashes), None or a dict replacing it."""
     root, paths = repo(tmp_path, monkeypatch)
     u1, m1 = (str(root / "logs" / "in" / f"{k}.pt") for k in ("u1", "m1"))
-    lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", cal=cal, start_policy=u1, h24_model=m1)
+    good = dict(model=m1, model_sha256=L.sha256(m1), chosen_w=0.7, stop_settings="r1/retrain/stop_settings.json")
+    lu, _ = sub(root, paths, L.T32Chain, "r2_b1_U", 2, [1], "U", cal=cal, prev=good if prev == "ok" else
+                (dict(good, **prev) if prev else None), start_policy=u1, h24_model=m1)
     return lu, m1
 
 
@@ -738,9 +743,9 @@ def test_stop_mode_halts_the_block(tmp_path, monkeypatch):
 def reuse_files(lu, digest="d" * 64):
     (lu.out / "record").mkdir(exist_ok=True)
     (lu.out / "record" / "calibration_counts.json").write_text(json.dumps(dict(r1=DEGENERATE)))
-    (lu.out / "refit" / "r1S").mkdir(parents=True)
-    (lu.out / "refit" / "r1S" / "wm.pt").write_bytes(b"refit: M_2 dynamics, M_1 stop branch")
-    (lu.out / "refit" / "r1S" / "wm.pt.pilot.json").write_text(json.dumps(dict(aux_sha256=digest)))
+    (lu.out / "refit" / "r1M").mkdir(parents=True)
+    (lu.out / "refit" / "r1M" / "wm.pt").write_bytes(b"refit: M_2 dynamics, M_1 stop branch")
+    (lu.out / "refit" / "r1M" / "wm.pt.pilot.json").write_text(json.dumps(dict(aux_sha256=digest)))
     (lu.out / "retrain").mkdir(exist_ok=True)
 
 
@@ -748,22 +753,84 @@ def test_reuse_previous_continues_and_is_recorded(tmp_path, monkeypatch):
     lu, m1 = chained(tmp_path, monkeypatch, "reuse-previous")
     record_stage(monkeypatch, DEGENERATE)
     outs, note = lu.stage_record()
-    assert note == "recorded; calibration: reused from round 1 (0 complete falls, 40 surviving episodes in cal.npz)"
-    record_stage(monkeypatch, dict(DEGENERATE, falls=3, surviving=0))                 # no survivor: still T28's gate
-    with pytest.raises(L.t18.StageGate, match="CALIBRATION_DEGENERATE"):
-        lu.stage_record()
+    assert note == "recorded; FALLBACK calibration: reused from round 1 (0 complete falls, 40 surviving episodes in cal.npz)"
     reuse_files(lu)
     monkeypatch.setattr(L, "stop_branch_digest", lambda p: "d" * 64)
     monkeypatch.setattr(t28.T28Launch, "stage_retrain", lambda self: pytest.fail("option 1 ran on a degenerate calibration"))
     outs, note = lu.stage_retrain()
-    m2 = lu.round_model("1S")
+    m2 = lu.round_model("1M")
     assert m2.read_bytes() == b"refit: M_2 dynamics, M_1 stop branch" and m2 in outs
     assert "calibration: reused from round 1 (0 complete falls" in note
     rec = json.loads((lu.out / "retrain" / "calibration_reuse.json").read_text())
     assert rec["stop_branch_from"] == m1 and rec["counts"]["falls"] == 0 and rec["model_sha256"] == L.sha256(m2)
-    assert json.loads((lu.out / "retrain" / "stop_settings.json").read_text())["chosen_w"] == {"r1S": None}
+    assert rec["fallback"].startswith("reuse-previous (decided 2026-12-18)") and rec["conditions"]["stop_branch_kept"] is True
+    assert rec["conditions"]["prev_calibration"]["chosen_w"] == 0.7 and rec["conditions"]["surviving"] == 40
+    assert json.loads((lu.out / "retrain" / "stop_settings.json").read_text())["chosen_w"] == {"r1M": None}
     assert L.calibration_note(lu.out).startswith("calibration: reused from round 1 (0 complete falls")
     assert L.calibration_note(tmp_path / "nothing") == "none: no refit"
+
+
+@pytest.mark.parametrize("prev, counts, why", [
+    ("ok", dict(DEGENERATE, surviving=0), "0 complete surviving"),                      # 0 falls and 0 survivors
+    ("ok", dict(DEGENERATE, falls=3, surviving=0), "3 complete falls and 0"),           # no survivor
+    (None, DEGENERATE, "reuse-previous refused: no record of round r-1's stop calibration"),
+    (dict(chosen_w=None), DEGENERATE, "reuse-previous refused: round r-1 chose no stop weight"),   # M_1 itself reused
+    (dict(model_sha256="0" * 64), DEGENERATE, "reuse-previous refused: round r-1's calibrated model 000000000000 is not")])
+def test_reuse_previous_refused_cases_stop_at_the_gate_as_before(tmp_path, monkeypatch, prev, counts, why):
+    lu, _ = chained(tmp_path, monkeypatch, "reuse-previous", prev)
+    record_stage(monkeypatch, counts)
+    with pytest.raises(L.t18.StageGate, match="CALIBRATION_DEGENERATE") as e:
+        lu.stage_record()
+    assert why in str(e.value)
+    if counts["falls"] == 0 and counts["surviving"] > 0:                    # retrain never reuses without the record either
+        reuse_files(lu)
+        with pytest.raises(L.StageError, match="reuse-previous is not allowed"):
+            lu.stage_retrain()
+
+
+def fake_recorder(monkeypatch, bad=None, cls=L.T32Chain):
+    """The recorder replaced by a writer of T28-format metadata and termination arrays (64 envs x 5000 steps, 0 falls:
+    every episode times out at 1000 steps); bad = (kind, field, value) corrupts one recording's metadata, or (kind,
+    'missing', None) writes none."""
+    import numpy as np
+
+    def call(self, stage, tag, cmd, gpu=False, need_mb=8192):
+        out, kind = Path(arg(cmd, "--out")), Path(arg(cmd, "--out")).stem
+        f = float(arg(cmd, "--friction-scale"))
+        log = self.out / stage / f"{tag}.log"
+        log.write_text("[friction] verified in the simulator: ok\n" if f != 1.0 else "nominal\n")
+        if bad and bad[0] == kind and bad[1] == "missing":
+            return 1, log
+        envs, steps = int(arg(cmd, "--num_envs")), int(arg(cmd, "--num_steps"))
+        meta = dict(num_envs=envs, num_steps=steps, step_dt=0.02, checkpoint_sha256=L.sha256(arg(cmd, "--checkpoint")),
+                    seed=int(arg(cmd, "--seed")), friction_shift=dict(factor=f, verified=True) if f != 1.0 else None,
+                    command_resampling_s=[10.0, 10.0])
+        if bad and bad[0] == kind:
+            meta[bad[1]] = bad[2]
+        n = meta["num_steps"]
+        tout = np.zeros((n, envs), bool)
+        tout[999::1000] = True
+        np.savez(out, metadata=np.array(json.dumps(meta)), terminated=tout.copy(), time_out=tout, done=tout.copy())
+        return 0, log
+    monkeypatch.setattr(cls, "call", call)
+
+
+@pytest.mark.parametrize("bad, match", [(None, None), (("calibration", "seed", 1), "seed 1, expected 64 x 5000 seed 3231"),
+                                        (("calibration", "num_steps", 4999), "64 x 4999"),
+                                        (("calibration", "missing", None), "the recorder wrote no")])
+def test_reuse_needs_a_valid_recording_first(tmp_path, monkeypatch, bad, match):
+    """T28's real record stage: an invalid or truncated calibration recording stops the stage with an error before the
+    calibration gate (no reuse); a valid 0-fall recording with survivors is reused and logged."""
+    lu, _ = chained(tmp_path, monkeypatch, "reuse-previous")
+    fake_recorder(monkeypatch, bad)
+    if match is None:
+        outs, note = lu.stage_record()
+        c = json.loads((lu.out / "record" / "calibration_counts.json").read_text())["r1"]
+        assert (c["falls"], c["surviving"]) == (0, 320) and "FALLBACK calibration: reused from round 1 (0 complete falls, 320" in note
+        return
+    monkeypatch.setattr(t19, "calibration_gate", lambda *a: pytest.fail("the gate ran on an invalid recording"))
+    with pytest.raises(L.StageError, match=match):
+        lu.stage_record()
 
 
 def test_reuse_previous_refuses_a_stop_branch_that_is_not_m_r_minus_1s(tmp_path, monkeypatch):
@@ -772,7 +839,7 @@ def test_reuse_previous_refuses_a_stop_branch_that_is_not_m_r_minus_1s(tmp_path,
     monkeypatch.setattr(L, "stop_branch_digest", lambda p: "d" * 64)
     with pytest.raises(L.StageError, match="stop branch is not M_r-1's"):
         lu.stage_retrain()
-    assert not lu.round_model("1S").exists()
+    assert not lu.round_model("1M").exists()
 
 
 def test_reuse_previous_with_a_normal_calibration_recalibrates(tmp_path, monkeypatch):
@@ -816,3 +883,335 @@ def test_swapped_restores_module_globals():
             assert t28.ARMS == ("F",)
             raise RuntimeError
     assert t28.ARMS == before
+
+
+# ---------------------------------------------------------------- decided settings, the T29 OFF pilot, traces, budgets
+def test_dry_run_marks_decided_and_inherited_settings(tmp_path, capsys):
+    P, _ = dry(tmp_path)
+    text = capsys.readouterr().out
+    for k, v in (("recipe", '"M"'), ("rounds", "2"), ("blocks", "3"), ("update_rule", '"warm"'), ("shadow", "true"),
+                 ("cal_degenerate", '"reuse-previous"')):
+        assert f"  {k} = {v} [decided 2026-12-18]" in text
+    for k, v in (("ppo_iterations", "300"), ("eval_seeds", "[90, 91]"), ("eval_envs", "32"), ("eval_steps", "10000"),
+                 ("friction", "0.3"), ("run_base", "6201"), ("trace_seeds", "[[3051, 3052, 3053], [3061, 3062, 3063]]")):
+        assert f"  {k} = {v} [inherited default]" in text
+    assert '  traces = "off" [default, NOT decided]' in text and "restored in every lane [decided 2026-12-18; not a flag]" in text
+    assert "UNRESOLVED" not in text and "UNRESOLVED" not in L.__doc__
+    _, _ = dry(tmp_path / "s", "--recipe", "S", "--traces", "on")
+    text = capsys.readouterr().out
+    assert '  recipe = "S" [set: NOT the decided 2026-12-18 value "M"]' in text and '  traces = "on" [set, NOT decided]' in text
+
+
+def test_off_pilot_lanes_differ_from_u_1_only_in_the_penalty_and_run(tmp_path):
+    P, _ = dry(tmp_path)
+    off, b1 = P["side"][0], P["rounds"][0]["blocks"]
+    assert (off["name"], off["cls"], off["stages"]) == ("r1_off", "T32Off", ["import_check", "preflight", "train", "match", "eval", "report"])
+    for x, b in zip(off["lanes"], b1):
+        u = next(y for y in b["lanes"] if y["arm"] == "U")
+        assert (x["tag"], x["run"], x["pair"]) == (f"OFF{b['seed']}", 6300 + b["block"], u["tag"])
+        assert {k: x[k] for k in ("ppo_seed", "start", "optimizer", "model", "updates")} == {k: u[k] for k in ("ppo_seed", "start", "optimizer", "model", "updates")}
+        assert (x["penalty_weight"], x["penalty_weight_U"]) == (0.0, -1.0)
+        assert [c.replace("r1_off/eval", "E").replace(x["tag"], "T") for c in x["cells"]] == \
+            [c.replace("r1/eval", "E").replace(u["tag"], "T") for c in b["cells"][u["tag"]]]      # same seeds and frictions
+    assert set(P["runs"][x["tag"]] for x in off["lanes"]).isdisjoint(set(P["runs"][t] for t in P["runs"] if not t.startswith("OFF")))
+    tr = P["side"][1]
+    assert not tr["enabled"] and len(tr["recordings"]) == 18 and {x["seed"] for x in tr["recordings"]} == {3051, 3052, 3053, 3061, 3062, 3063}
+    assert {(x["tag"][:1], x["friction"]) for x in tr["recordings"]} == {(a, f) for a in "UOF" for f in (0.3, 1.0)}
+    seeds = {x["seed"] for r in P["rounds"] for b in r["blocks"] for x in b["recordings"]} | set(P["settings"]["eval_seeds"])
+    assert not {x["seed"] for x in tr["recordings"]} & (seeds | L.RESERVED_SEEDS | L.EVAL_USED)
+
+
+def test_off_penalty_zero_removes_the_penalty_term():
+    """The value that turns the 0.02 x u per-step penalty off, read from the code that applies it."""
+    base, e1 = (MB / "envs" / "base.py").read_text(), (MB / "e1_train.py").read_text()
+    assert base.count("self.uncertainty_penalty_weight * penalty * self._step_dt") == 2          # reward and its episode sum
+    assert "rewards += self.uncertainty_penalty_weight * penalty * self._step_dt" in base
+    assert "cfg.environment_config.uncertainty_penalty_weight = float(known.penalty_weight)" in e1 and "0.0 = lambda 0" in e1
+    assert "step_dt: float = 0.02" in (MB / "configs" / "base_cfg.py").read_text()
+    assert "step_dt" not in (MB / "configs" / "go2_flat_cfg.py").read_text()                   # Go2 keeps 0.02
+    assert L.OFF_PENALTY == 0.0 and t28.SETTINGS["penalty_weight"] == -1.0                       # ON: -1.0 x u x 0.02
+
+
+def test_budget_includes_the_off_pilot_and_traces_at_both_rates(tmp_path, capsys):
+    P, _ = dry(tmp_path)
+    text = capsys.readouterr().out
+    g = P["budget"]
+    off, on = g["variants"]["traces off"], g["variants"]["traces on"]
+    assert g["parts"]["off_pilot"] == dict(record=0, refit=0, retrain=0, lane=3, cell=12) and g["parts"]["traces"]["record"] == 18
+    assert off["counts"] == dict(record=36, refit=6, retrain=6, lane=18, cell=76) and on["counts"]["record"] == 54
+    per = dict(record=937 / 12, refit=5199 / 6, retrain=432 / 6, lane=2577 / 9, cell=4452 / 40)
+    assert abs(off["t28_measured_h"] - sum(off["counts"][k] * per[k] for k in per) / 3600) < 1e-9
+    assert abs(on["t28_measured_h"] - off["t28_measured_h"] - 18 * per["record"] / 3600) < 1e-9
+    assert abs(off["planned_low_h"] - (g["low_h"] + (3 * 1400 + 12 * 410) / 3600)) < 1e-9
+    assert abs(on["planned_high_h"] - (g["high_h"] + (3 * 2260 + 12 * 560 + 18 * 340) / 3600)) < 1e-9
+    assert "traces off [selected]: planning rates" in text and "traces on: planning rates" in text
+    assert "record 937 / 12 = 78.1 s" in text and "hours = sum over k of n_k x (T28 wall_k / T28 units_k) / 3600" in text
+
+
+def r1_trained(tmp_path, monkeypatch):
+    """Round 1 finished up to training: every lane trained (log, record, run_args.json), M_1,k recorded by retrain,
+    e3_after passed; returns the r1 launch, the plan, the paths and the run_args of U_1,1."""
+    root, paths = repo(tmp_path, monkeypatch)
+    lc, P = sub(root, paths, L.T32Round, "r1", 1, [1, 2, 3], "U")
+    outs = {}
+    for k in (1, 2, 3):
+        m = lc.round_model(f"{k}M")
+        m.parent.mkdir(parents=True)
+        m.write_bytes(f"M_1,{k}".encode())
+        outs[f"retrain/r{k}M/run/t19u_wm.pt"] = L.sha256(m)
+    (lc.out / "train").mkdir()
+    ra = {}
+    for tag in lc.arms():
+        run = root / "logs" / "offline" / "go2_flat" / f"2026-12-21_{P['runs'][tag]}"
+        run.mkdir(parents=True)
+        (run / "policy_4597.pt").write_bytes(tag.encode())
+        ra[tag] = run_args(tag, P, lc)
+        (run / "run_args.json").write_text(json.dumps(ra[tag]))
+        (lc.out / "train" / f"{tag}.log").write_text(train_log() + f"Training completed. Policy saved to logs/offline/go2_flat/{run.name}.\n")
+        (lc.out / "train" / f"{tag}.json").write_text(json.dumps(dict(policy=str(run / "policy_4597.pt"), run_dir=str(run),
+                                                                      world_model=lc.models()[tag], policy_sha256=L.sha256(run / "policy_4597.pt"))))
+    for n in ("retrain", "e3_after", "train"):
+        lc.status_path(n).write_text(json.dumps(dict(state="done", outputs=outs if n == "retrain" else {})))
+    return lc, P, root, paths, ra
+
+
+def run_args(tag, P, lc, penalty=-1.0):
+    seed = int(tag.lstrip("UFCOFF"))
+    return dict(created_utc="2026-12-21T10:00", run_num=P["runs"][tag], seed=seed, task="go2_flat", mode="paper_warm",
+                git=dict(commit=lc.manifest["head"], dirty=False),
+                args=dict(run_num=P["runs"][tag], startup_resets_sha256=L.sha256(lc.bank(1)[1]), startup_reset_share=lc._q()),
+                initial_policy_checkpoint=dict(sha256=lc.manifest["inputs"]["start_policy"]["sha256"]),
+                world_model_checkpoint=dict(sha256=L.sha256(lc.models()[tag])),
+                resolved_config=dict(policy_training_config=dict(max_iterations=300), environment_config=dict(uncertainty_penalty_weight=penalty)),
+                runtime=dict(rsl_rl=dict(git=dict(commit=lc.manifest["rsl_rl_rwm"]["head"], dirty=False))))
+
+
+def off_launch(tmp_path, monkeypatch):
+    lc, P, root, paths, ra = r1_trained(tmp_path, monkeypatch)
+    pr = L.Protocol(P, None, root=root, paths=paths, rsl_root=root.parent / "rsl_rl_rwm")
+    s = pr.off_settings()
+    L.T32Off.init(root / "t32" / "r1_off", None, paths, s, root=root, rsl_root=root.parent / "rsl_rl_rwm")
+    return lc, L.T32Off(root / "t32" / "r1_off", root=root), P, root, ra
+
+
+def test_off_launch_trains_u_1s_lane_with_the_penalty_off(tmp_path, monkeypatch):
+    lc, lo, P, root, _ = off_launch(tmp_path, monkeypatch)
+    assert lo.arms() == ("OFF9101", "OFF9102", "OFF9103") and lo.rounds() == [] and lo.S("penalty_weight") == 0.0
+    assert lo.S("runs") == {"OFF9101": 6301, "OFF9102": 6302, "OFF9103": 6303}
+    cu = {arg(c, "paper_warm"): c for c in lc.commands()["train"]}
+    for c, (k, b) in zip(lo.commands()["train"], enumerate(P["rounds"][0]["blocks"])):
+        u = cu[str(P["runs"][b["tags"]["U"]])]
+        diff = [(u[i], c[i]) for i in range(len(c)) if u[i] != c[i]]
+        assert len(c) == len(u) and diff == [("-1.0", "0.0"), (str(P["runs"][b["tags"]["U"]]), str(6301 + k))]
+    ev, eu = lo.commands()["eval"], [c for c in lc.commands()["eval"] if "/U9" in arg(c, "--out_csv")]
+    strip = lambda c: [x for i, x in enumerate(c) if c[i - 1] not in ("--checkpoint", "--out_csv")]
+    assert len(ev) == len(eu) == 12 and [strip(c) for c in ev] == [strip(c) for c in eu]
+    m = Path(lo.S("off")["models"]["OFF9102"][0])
+    m.write_bytes(b"changed")
+    with pytest.raises(L.StageError, match="OFF9102: M_1 .* is not round 1's recorded model"):
+        lo.guard()
+
+
+def test_off_match_passes_only_when_the_penalty_and_run_identity_differ(tmp_path, monkeypatch):
+    lc, lo, P, root, ra = off_launch(tmp_path, monkeypatch)
+    (lo.out / "train").mkdir()
+    (lo.out / "match").mkdir()
+    for b in lo.blocks():
+        u = ra[f"U{b['seed']}"]
+        off = dict(json.loads(json.dumps(u)), created_utc="2026-12-22T01:00", run_num=lo.S("runs")[b["F"]])
+        off["args"]["run_num"] = off["run_num"]
+        off["resolved_config"]["environment_config"]["uncertainty_penalty_weight"] = 0.0
+        run = root / "logs" / "offline" / "go2_flat" / f"2026-12-22_{off['run_num']}"
+        run.mkdir(parents=True)
+        (run / "run_args.json").write_text(json.dumps(off))
+        (lo.out / "train" / f"{b['F']}.json").write_text(json.dumps(dict(run_dir=str(run))))
+    outs, note = lo.stage_match()
+    assert note == "3 pairs (U_1 vs OFF_1) differ only in the penalty weight and the run identity"
+    assert "MATCH: True" in (lo.out / "match" / "pair_OFF9101.log").read_text() and lo.pipeline_checks() == dict(run_args_match=True)
+    e = json.loads((lo.out / "match" / "expect_OFF9101.json").read_text())
+    assert (e["penalty_on"], e["penalty_off"], e["seed"], e["wm_sha256"]) == (-1.0, 0.0, 9101, L.sha256(lc.round_model("1M")))
+    base = json.loads((Path(json.loads((lo.out / "train" / "OFF9102.json").read_text())["run_dir"]) / "run_args.json").read_text())
+    u2 = ra["U9102"]
+    expect = dict(e, seed=9102, wm_sha256=L.sha256(lc.round_model("2M")))
+    assert L.off_match_problems(u2, base, expect) == []
+    for edit, match in ((lambda x: x["world_model_checkpoint"].update(sha256="other"), "OFF: wm_sha256"),
+                        (lambda x: x["resolved_config"]["environment_config"].update(uncertainty_penalty_weight=-1.0), "OFF: penalty_weight = -1.0"),
+                        (lambda x: x["resolved_config"]["policy_training_config"].update(max_iterations=299), "OFF: max_iterations"),
+                        (lambda x: x["resolved_config"].update(policy_algorithm_config=dict(lr=1)), "differ beyond the penalty and the run identity"),
+                        (lambda x: x.update(seed=9103), "OFF: seed"), (lambda x: x["git"].update(dirty=True), "OFF: commit")):
+        bad = json.loads(json.dumps(base))
+        edit(bad)
+        assert any(match in p for p in L.off_match_problems(u2, bad, expect)), match
+    assert any("do not differ" in p for p in L.off_match_problems(u2, base, dict(expect, penalty_off=-1.0)))
+    (Path(lo.S("off")["pairs"]["OFF9103"]["run_args"])).write_text("{}")       # U_1's record edited after the setup
+    with pytest.raises(L.StageError, match="U9101 vs OFF9101|U9103 vs OFF9103"):
+        lo.stage_match()
+
+
+def test_off_settings_need_round_1s_recorded_model_gate_and_u_lane(tmp_path, monkeypatch):
+    lc, P, root, paths, _ = r1_trained(tmp_path, monkeypatch)
+    pr = L.Protocol(P, None, root=root, paths=paths)
+    s = pr.off_settings()
+    assert s["off"]["models"]["OFF9101"] == [str(lc.round_model("1M")), L.sha256(lc.round_model("1M"))]
+    assert s["penalty_weight"] == 0.0 and s["t32"] == dict(round=1, chain="OFF") and s["off"]["penalty_on"] == -1.0
+    lc.round_model("2M").write_bytes(b"changed")
+    with pytest.raises(L.StageError, match="retrain stage is done with changed outputs"):
+        pr.off_settings()
+    lc.status_path("retrain").write_text(json.dumps(dict(state="done", outputs={})))     # M_1,k not a recorded output
+    with pytest.raises(L.StageError, match="is not the retrain stage's recorded output"):
+        pr.off_settings()
+    lc.status_path("e3_after").write_text(json.dumps(dict(state="gate_failed", outputs={})))
+    with pytest.raises(L.StageError, match="round 1's e3_after stage is gate_failed"):
+        pr.off_settings()
+
+
+def side_protocol(tmp_path, monkeypatch, off_state=("done", "complete"), off_settings=lambda self: {}, r1=("done", "complete"),
+                  traces="off"):
+    P = L.plan(L.config(out=str(tmp_path / "t32"), traces=traces))
+    (tmp_path / "t32" / "status").mkdir(parents=True)
+    calls = []
+
+    def fake_sub(self, name, cls, settings, paths, expect=None):
+        calls.append((name, cls.__name__))
+        st = dict(r1=r1, r1_off=off_state).get(name, ("done", "complete"))
+        if isinstance(st, Exception):
+            raise st
+        self.write_status(name, state=st[0], note=st[1])
+        return st
+    monkeypatch.setattr(L.Protocol, "sub", fake_sub)
+    monkeypatch.setattr(L.Protocol, "off_settings", off_settings)
+    monkeypatch.setattr(L.Protocol, "off_readout", lambda self: dict(label="T29 off (faked)"))
+    monkeypatch.setattr(L.Protocol, "chain_inputs", lambda self, r, k: dict(U=("u", "su"), F=("f", "sf"), M=("m", "sm"),
+                                                                            opt=dict(U=OPT2, F=OPT2), cal=None))
+    monkeypatch.setattr(L.Protocol, "score", lambda self, r, g: dict(outcome="SCORED", reasons=[], quorum=2, continuing=[1, 2, 3],
+                                                                     next_round=True))
+    code = L.Protocol(P, dict(t28_sha256="x")).run()
+    return code, calls, json.loads((tmp_path / "t32" / "completion.json").read_text())
+
+
+def boom(self):
+    raise L.StageError("round 1's retrain stage is error")
+
+
+@pytest.mark.parametrize("off_state, off_settings, kind", [
+    (("done", "complete"), lambda self: {}, None), (("error", "blocked:train"), lambda self: {}, "side launch error"),
+    (RuntimeError("CUDA lost"), lambda self: {}, "side launch error"), (("done", "complete"), boom, "side launch skipped")])
+def test_the_off_pilot_runs_after_round_1_and_never_stops_the_core(tmp_path, monkeypatch, off_state, off_settings, kind):
+    code, calls, comp = side_protocol(tmp_path, monkeypatch, off_state, off_settings)
+    names = [c[0] for c in calls]
+    assert code == 0 and comp["complete"] and names[0] == "r1" and names[-6:] == [f"r2_b{k}_{x}" for k in (1, 2, 3) for x in "UF"]
+    assert (("r1_off", "T32Off") in calls) == (off_settings is not boom) and names.index("r1_off" if "r1_off" in names else "r1") <= 1
+    fb = [x for x in comp["fallbacks"] if x["launch"] == "r1_off"]
+    assert [x["kind"] for x in fb] == ([kind] if kind else [])
+    if off_settings is boom:
+        assert comp["side"]["r1_off"] == "skipped" and "no verified M_1,k with a trained U_1,k" in fb[0]["note"]
+    if isinstance(off_state, Exception):
+        assert "RuntimeError: CUDA lost" in fb[0]["note"] and comp["side"]["r1_off"] == "error"
+
+
+def test_the_off_pilot_runs_even_when_round_1_stops_at_a_gate(tmp_path, monkeypatch):
+    code, calls, comp = side_protocol(tmp_path, monkeypatch, r1=("gate_failed", "gate_failed:e3_after: Q1"))
+    assert code == 3 and [c[0] for c in calls] == ["r1", "r1_off"] and comp["side"] == dict(r1_off="done", r1_traces="not run")
+    monkeypatch.setattr(L.Protocol, "trace_pilot", lambda self: self.sub("r1_traces", L.T32Traces, {}, {}))
+    code, calls, comp = side_protocol(tmp_path / "t", monkeypatch, traces="on")
+    assert [c[0] for c in calls][:3] == ["r1", "r1_off", "r1_traces"] and comp["side"]["r1_traces"] == "done"
+
+
+def test_traces_record_round_1_policies_with_t28s_recorder(tmp_path, monkeypatch):
+    lc, P, root, paths, _ = r1_trained(tmp_path, monkeypatch)
+    P = L.plan(L.config(out=str(root / "t32"), traces="on"))
+    pr = L.Protocol(P, None, root=root, paths=paths, rsl_root=root.parent / "rsl_rl_rwm")
+    got = []
+    monkeypatch.setattr(L.Protocol, "sub", lambda self, name, cls, s, paths, expect=None: got.append((name, cls, s)) or ("done", "ok"))
+    assert pr.trace_pilot() == ("done", "ok")
+    name, cls, s = got[0]
+    assert (name, cls) == ("r1_traces", L.T32Traces) and len(s["traces"]) == 12                  # OFF not trained: U and F only
+    assert pr.events[0]["kind"] == "traces: policies not trained, not traced" and "OFF9101" in pr.events[0]["note"]
+    cls.init(root / "t32" / name, None, paths, s, root=root, rsl_root=root.parent / "rsl_rl_rwm")
+    lt = cls(root / "t32" / name, root=root)
+    assert [n for n, _ in lt.STAGES] == ["import_check", "record"] and lt.arms() == ()
+    rec = lc.commands()["record"][3]                                                            # T28's calibration record command
+    for c, x in zip(lt.commands()["record"], s["traces"]):
+        assert [a for i, a in enumerate(c) if c[i - 1] not in ("--checkpoint", "--seed", "--friction-scale", "--out")] == \
+            [a for i, a in enumerate(rec) if rec[i - 1] not in ("--checkpoint", "--seed", "--friction-scale", "--out")]
+        assert (arg(c, "--checkpoint"), arg(c, "--seed"), float(arg(c, "--friction-scale"))) == (x["policy"], str(x["seed"]), x["friction"])
+    fake_recorder(monkeypatch, cls=L.T32Traces)
+    outs, note = lt.stage_record()
+    log = json.loads((lt.out / "record" / "collection_log.json").read_text())
+    assert note == "12 traces of 6 round-1 policies (descriptive only)" and log["total_env_steps"] == 12 * 320000
+    assert set(log["per_kind"]) == {"trace x0.3", "trace x1"} and L.launch_cost(lt.out)["recordings"] == 12
+    assert not set(pr.held_out_now()) & {x["out"] for x in s["traces"]}                         # never held out or fitted
+    Path(s["traces"][0]["policy"]).write_bytes(b"other")
+    with pytest.raises(L.StageError, match="is not the policy round 1 trained"):
+        lt.stage_record()
+
+
+def test_every_fallback_is_in_the_status_file_completion_and_readout(tmp_path, monkeypatch):
+    P = L.plan(L.config(out=str(tmp_path / "t32")))
+    out = tmp_path / "t32"
+    (out / "status").mkdir(parents=True)
+
+    class Reused:
+        STAGES = ()
+
+        def __init__(self, folder, root="."):
+            self.out, self.manifest = Path(folder), dict(inputs={})
+
+        @classmethod
+        def init(cls, folder, *a, **k):
+            (folder / "retrain").mkdir(parents=True)
+            (folder / "status").mkdir()
+            (folder / "launch_manifest.json").write_text("{}")
+            (folder / "retrain" / "calibration_reuse.json").write_text(json.dumps(dict(calibration=L.reuse_text(2, DEGENERATE))))
+            (folder / "status" / "record.attempt1.json").write_text(json.dumps(dict(state="error", note="recorder crashed", wall_s=3.0)))
+
+        def run(self, retry=None):
+            return "gate_failed:e3_after"
+
+        def status(self, n):
+            return dict(note="Q1 failed")
+    pr = L.Protocol(P, None)
+    assert pr.sub("r2_b2_U", Reused, {}, {}) == ("gate_failed", "gate_failed:e3_after: Q1 failed")
+    st = pr.status("r2_b2_U")
+    assert [x["kind"] for x in st["fallbacks"]] == ["calibration reuse-previous", "stage retried"]
+    assert st["calibration"].startswith("calibration: reused from round 1")
+    pr.write_status("r1_off", state="skipped", note="round 1's retrain stage is error")
+    pr.event("side launch skipped", "r1_off", "round 1's retrain stage is error")
+    assert pr.finish(stop="x") == 3
+    comp = json.loads((out / "completion.json").read_text())
+    kinds = [x["kind"] for x in comp["fallbacks"]]
+    assert kinds == ["side launch skipped", "calibration reuse-previous", "stage retried"]
+    text = (out / "readout.txt").read_text()
+    assert "FALLBACKS (3):" in text and "calibration reuse-previous [r2_b2_U]: calibration: reused from round 1 (0 complete falls" in text
+
+
+def test_block_rows_and_the_final_readouts(tmp_path, monkeypatch):
+    import test_go2_t32_score as hs
+    P = L.plan(L.config(out=str(tmp_path / "t32")))
+    out = tmp_path / "t32"
+    (out / "status").mkdir(parents=True)
+    pol = hs.policies()
+    for name, tags in (("r1", ["START"] + [f"{a}91{k:02d}" for k in (1, 2, 3) for a in "UF"]),
+                       ("r2_b1_U", ["U9201", "C9201"]), ("r2_b1_F", ["F9201"])):
+        (out / name / "report").mkdir(parents=True)
+        (out / name / "report" / "report.json").write_text(json.dumps(dict(policies={f"{t}@{f}": pol[f"{t}@{f}"] for t in tags for f in ("0.3", "1")})))
+        (out / name / "status").mkdir()
+    (out / "r1" / "bar.json").write_text(json.dumps(t28.score.BAR))
+    pr = L.Protocol(P, None)
+    for name, state, note in (("r1", "done", "complete"), ("r2_b1_U", "done", "complete"), ("r2_b1_F", "done", "complete"),
+                              ("r2_b2_U", "done", "complete"), ("r2_b2_F", "error", "blocked:train: OOM")):
+        pr.write_status(name, state=state, note=note)
+    pr.ran, pr.reports, pr.decided = {1: [1, 2, 3], 2: [1, 2]}, {"r1", "r2_b1_U", "r2_b1_F"}, {1: {3: ["STOP-RETENTION"]}}
+    rows = pr.block_rows(2, pr.costs())
+    assert [(r["status"], r["detail"]) for r in rows] == [
+        ("complete", ""), ("failed", "r2_b2_U done (complete); r2_b2_F error (blocked:train: OOM)"),
+        ("not run", "block stopped after round 1 (STOP-RETENTION)")]
+    assert pr.finish(error="r2_b2_F: blocked:train") == 1
+    comp = json.loads((out / "completion.json").read_text())
+    assert comp["readouts"]["R1"]["label"] == "R1 on 3 of 3 blocks: PASS" and comp["readouts"]["R2"]["label"] == "R2 on 1 of 3 blocks: PASS"
+    assert comp["readouts"]["R3"]["label"].startswith("R3 on 1 of 3 blocks: x0.3 NO CLEAR INCREMENT")      # 1 block < 2
+    assert [x["kind"] for x in comp["fallbacks"]] == ["R2 on fewer blocks", "R3 on fewer blocks", "side launch not run"]
+    assert "protocol stopped (r2_b2_F: blocked:train)" in comp["fallbacks"][2]["note"]
+    text = (out / "readout.txt").read_text()
+    assert "block 2 seed 9202: failed (r2_b2_U done (complete); r2_b2_F error (blocked:train: OOM))" in text
+    assert "block 3 seed 9203: not run (block stopped after round 1 (STOP-RETENTION))" in text and "R1 on 3 of 3 blocks: PASS" in text

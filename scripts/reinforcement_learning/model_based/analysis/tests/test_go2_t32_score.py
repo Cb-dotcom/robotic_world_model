@@ -134,3 +134,90 @@ def test_a_gate_stopped_block_keeps_its_cost_and_totals_count_every_attempt():
     del p["C9202@1"]
     v = sc.readout(p, [R1, R2], BAR, gates={"r2b3": "NO_STOP_WEIGHT"}, costs=costs)
     assert v["outcome"] == "INCOMPLETE" and v["costs"] == costs and sc.text(v).splitlines()[-1].startswith("T32 READOUT: INCOMPLETE")
+
+
+# ---------------------------------------------------------------- R1, R2, R3 and the T29 OFF pilot (reporting only)
+def rows(rd, status=None, cost=None):
+    """Block status rows as the launcher builds them (every planned block, status complete unless given)."""
+    status = status or {}
+    return [dict(block=b["block"], seed=b["seed"], tags={a: b[a] for a in "UCF"}, status=status.get(b["block"], ("complete", ""))[0],
+                 detail=status.get(b["block"], ("complete", ""))[1], cost=(cost or {}).get(b["block"], {})) for b in rd["blocks"]]
+
+
+def test_r1_and_r2_use_t28s_rule_on_every_complete_block():
+    v = sc.readouts(policies(), {1: rows(R1), 2: rows(R2)}, BAR)
+    assert v["R1"]["label"] == "R1 on 3 of 3 blocks: PASS" and v["R2"]["label"] == "R2 on 3 of 3 blocks: PASS"
+    r = v["R1"]["verdict"]
+    assert r["vs_frozen"]["result"] == r["vs_start"]["result"] == "IMPROVED" and r["retention"]["result"] == "KEPT"
+    assert [p["F"] for p in v["R2"]["verdict"]["t19"]["pairs"]] == ["F9201", "F9202", "F9203"]     # R2: the frozen chain
+    assert [p["F"] for p in r["t19"]["pairs"]] == ["F9101", "F9102", "F9103"]
+    # T28's rule exactly: one block with U not fewer than F at x0.30 fails vs Frozen; nominal 7 > 1.25 x 3 + 3 loses retention
+    v = sc.readouts(policies(edit={"U9102@0.3": dict(falls=20), "U9203@1": dict(falls=7)}), {1: rows(R1), 2: rows(R2)}, BAR)
+    assert v["R1"]["label"].startswith("R1 on 3 of 3 blocks: FAIL (Mixed vs Frozen at x0.30 ")
+    assert v["R2"]["label"] == "R2 on 3 of 3 blocks: FAIL (Mixed nominal retention LOST in 1 pairs)"
+
+
+def test_fewer_blocks_are_named_and_every_block_is_listed():
+    cost = {3: {"r2_b3_U": dict(COST, stages={"record.attempt1": dict(state="error", wall_s=500.0),
+                                                "record": dict(state="gate_failed", wall_s=1400.0)})}}
+    st = {3: ("stopped", "r2_b3_U STOP-GATE (gate_failed:record: CALIBRATION_DEGENERATE)")}
+    v = sc.readouts(policies(), {1: rows(R1), 2: rows(R2, st, cost)}, BAR)
+    assert v["R2"]["label"] == "R2 on 2 of 3 blocks: PASS" and v["R3"]["label"].startswith("R3 on 2 of 3 blocks:")
+    assert [b["status"] for b in v["R2"]["blocks"]] == ["complete", "complete", "stopped"]
+    t = sc.readout_text(v["R2"])
+    assert "block 3 seed 9203: stopped (r2_b3_U STOP-GATE (gate_failed:record: CALIBRATION_DEGENERATE))" in t
+    assert "spent by r2_b3_U (gate_failed): 4 recordings" in t and "failed / retried attempts: record.attempt1 error (500 s), record gate_failed (1400 s)" in t
+    none = sc.readouts(policies(), {1: rows(R1), 2: rows(R2, {k: ("not run", "stop rule after round 1") for k in (1, 2, 3)})}, BAR)
+    assert none["R2"]["label"] == "R2 on 0 of 3 blocks: NOT COMPUTED (no complete block)"
+    assert "block 1 seed 9201: not run (stop rule after round 1)" in sc.readout_text(none["R3"])
+    p = policies()
+    del p["U9201@1"]
+    assert sc.readouts(p, {1: rows(R1), 2: rows(R2)}, BAR)["R2"]["label"] == "R2 on 3 of 3 blocks: INCOMPLETE (missing U9201@1)"
+
+
+@pytest.mark.parametrize("edit, want", [
+    ({}, ("SECOND REFIT HELPS", "NO CLEAR INCREMENT")),                                   # x0.30 2 vs 20 in every block
+    ({f"U920{k}@0.3": dict(falls=20) for k in (1, 2)}, ("NO CLEAR INCREMENT", "NO CLEAR INCREMENT")),   # fewer in 1 block only
+    ({f"U920{k}@1": dict(falls=9) for k in (1, 2, 3)}, ("SECOND REFIT HELPS", "SECOND REFIT HURTS")),   # gm 9.5/4.5 >= 1.25
+    ({"U9201@1": dict(falls=9), "U9202@1": dict(falls=9)}, ("SECOND REFIT HELPS", "SECOND REFIT HURTS")),  # gm 1.65, more in 2
+    ({"C9203@0.3": dict(speed_ratio=0.79)}, ("NOT INTERPRETABLE", "NO CLEAR INCREMENT"))])         # C stops walking at x0.30
+def test_r3_labels_and_thresholds(edit, want):
+    v = sc.readouts(policies(edit=edit), {1: rows(R1), 2: rows(R2)}, BAR)["R3"]
+    assert (v["frictions"]["0.3"]["label"], v["frictions"]["1"]["label"]) == want
+    assert v["label"] == f"R3 on 3 of 3 blocks: x0.3 {want[0]}; nominal {want[1]}"
+    assert v["thresholds"] == dict(continuity=0.5, helps_gm_max=0.80, hurts_gm_min=1.25, min_blocks=2, planned_blocks=3)
+    assert '"helps_gm_max": 0.8' in sc.readout_text(v)
+
+
+def test_r3_hurts_needs_two_blocks_with_more_falls():
+    p = policies(edit={"U9201@1": dict(falls=30)})                                   # gm (30.5/4.5)^(1/3) = 1.89, more in 1
+    assert sc.increment(p, rows(R2), BAR)["frictions"]["1"]["label"] == "NO CLEAR INCREMENT"
+    p = policies(edit={"U9201@1": dict(falls=30), "U9202@1": dict(falls=5)})
+    assert sc.increment(p, rows(R2), BAR)["frictions"]["1"]["label"] == "SECOND REFIT HURTS"
+
+
+def test_rule_texts_match_the_frozen_bars():
+    b, I = sc.s19.BAR, sc.INCREMENT
+    assert (b["shifted"]["gm_falls_ratio_max"], b["retention"]["fall_factor"], b["retention"]["fall_slack"], b["continuity"]) == (0.80, 1.25, 3.0, 0.5)
+    assert (b["shifted"]["speed_min"], b["shifted"]["track_margin_vs_START"], b["retention"]["track_margin"]) == (0.80, 0.030, 0.030)
+    for k in ("R1", "R2"):
+        assert all(x in sc.RULES[k] for x in ("<= 0.80", "1.25 x START + 3", "(U + 0.5) / (ref + 0.5)", "every block", "START - 0.030"))
+    assert I["hurts_gm_min"] == 1 / I["helps_gm_max"] and "gm <= 0.80 AND U fewer falls in >= 2 blocks" in sc.RULES["R3"]
+    assert "gm >= 1.25 (= 1 / 0.80) AND U more falls in >= 2 blocks" in sc.RULES["R3"] and "No pass / fail" in sc.RULES["OFF"]
+
+
+def test_off_pilot_is_descriptive_on_off_minus_on():
+    p = policies()
+    for b in R1["blocks"]:
+        p[f"OFF{b['seed']}@0.3"], p[f"OFF{b['seed']}@1"] = P(5, 0.90, 0.94), P(3, 0.93, 0.95)
+    r = [dict(block=b["block"], seed=b["seed"], ON=b["U"], OFF=f"OFF{b['seed']}", status="complete", detail="", cost={}) for b in R1["blocks"]]
+    v = sc.off_readout(p, r, BAR)
+    assert v["label"] == sc.OFF_LABEL == "T29 descriptive pilot (3 blocks; sensitivity: 2-fold effect detected ≤ 0.12)"
+    d = v["frictions"]["0.3"]
+    assert [x["falls_ON_minus_OFF"] for x in d["blocks"]] == [-3, -3, -3] and d["falls_ON"] == 6 and d["falls_OFF"] == 15
+    assert abs(d["blocks"][0]["speed_ON_minus_OFF"] + 0.02) < 1e-12 and v["frictions"]["1"]["blocks"][0]["falls_ON_minus_OFF"] == 1
+    assert "pass" not in json.dumps({k: v[k] for k in ("label", "frictions")}).lower()
+    r[2] = dict(r[2], status="failed", detail="r1_off error")
+    assert sc.off_readout(p, r, BAR)["label"].startswith("T29 descriptive pilot (2 of 3 blocks; the 3-block sensitivity")
+    p["OFF9101@1"] = P(3, 0.93, 0.95, 6400.0)
+    assert sc.off_readout(p, r, BAR)["label"].endswith("NOT COMPARABLE (unequal exposure)")

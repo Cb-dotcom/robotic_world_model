@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T32 (#28) repeated online adaptation: collect -> world-model update -> PPO -> evaluate, R rounds (default 2), each
-updated lane with a matched one-round control. DRAFT 17 Dec 2026, written on CPU, never run. Design source: the vault's
-"10 Research Direction/repeated-online-protocol-draft.ai.md" (not frozen; gate in its section 1: T28 verified first).
+updated lane with a matched one-round control. DRAFT 17 Dec 2026, settings decided 18 Dec (SETTINGS); never run. Design
+source: the vault's "10 Research Direction/repeated-online-protocol-draft.ai.md" (gate in its section 1: T28 verified first).
 
 Chains per block k, both from unchanged H24A (START) with its saved Adam state and learning rate:
   U chain  U_0 = H24A. Round r: U_{r-1} collects (x0.30 probe, x0.30 fitting batch, nominal batch, x0.30 calibration,
@@ -39,29 +39,47 @@ Modes (no GPU code is imported or called at import time or in a dry run):
              Refuses an existing --out (unless --resume of the same plan and lock). Writes t32_manifest.json,
              status/<step>.json per protocol step, the sub-launches' own status files, score/r<r>.json and completion.json
              (both with the cost of every attempted sub-launch: recordings, env steps, falls, resets, refits, lanes, stage
-             wall seconds; sub-launches stopped by a gate or an error included). Exit 0 complete, 3 complete but stopped
+             wall seconds; sub-launches stopped by a gate or an error included), the readouts R1-R3 (score/r<r>.json,
+             r<r>_readouts.txt, completion.json, readout.txt), the T29 OFF readout (score/off.json) and every fallback
+             (completion.json "fallbacks", readout.txt). Exit 0 complete, 3 complete but stopped
              early (gate or stop rule), 1 not complete (resume), 2 refused.
 
-UNRESOLVED (draft section 10 and the gate; each a flag with the default below, to be fixed in a dated decision):
-  --recipe S            Shift-only; T28's verified score decides (only one of arms.S/M passes: that one; both: S)
-  --rounds 2            R = 2 (R = 3 priced in the draft)
-  --blocks 3            from the re-run t29_sensitivity.py with T28's counts
-  --update-rule warm    option (a), warm start from M_{r-1} on round-r data only; option (b) cumulative refit from H24
-                        on all U-chain data is NOT implemented (refused)
-  --shadow / --no-shadow  F-chain shadow collection (default yes)
-  --cal-degenerate stop   rounds >= 2, a U-chain x0.30 calibration with 0 complete falls (CALIBRATION_DEGENERATE):
-                        'stop' (the draft's rule: STOP-GATE for the block) or 'reuse-previous' (M_r = the round-r refit:
-                        its dynamics heads, and the stop branch the refit kept frozen from M_{r-1}'s recalibrated model,
-                        checked by digest; recorded as "calibration: reused from round r-1" with the fall count in the
-                        status and score files). A calibration with no survivor always stops. Round 1: T28's gate.
-  --ppo-seeds           9101.. (round 1), 9201.. (round 2): 9000 + 100 r + k, shared by U, C and F of a block-round
-  --eval-seeds 90,91    one pair = 1x exposure (two pairs = 2x); fresh, outside 42-51, 60-63, 70-71, 80-81
-  --eval-envs 32 --eval-steps 10000   evaluation exposure per seed (12,800 s per policy and friction at 1x)
-  --ppo-iterations 300  PPO updates per lane and round
-  --friction 0.30       shifted friction (nominal 1.0 always)
-  --probe/batch/nominal/calibration-seeds  3000 + 100 r + 10 i + k (i = 0..3); --refit-seeds 300 + 10 r + k
-  --run-base 6201       run IDs in order round, block, lane (U, C, F)
-  --out                 dry run: a new temp folder; real: logs/p2/t32_repeated_<UTC MMDD_HHMM>
+SETTINGS. Decided 2026-12-18 09:57 Rome (Charbel); defaults, marked [decided 2026-12-18] in the dry run:
+  --recipe M            Mixed (T28 verified: arms.M.passes true, arms.S.passes false)
+  --rounds 2 --blocks 3 (fresh blocks)    --update-rule warm (option (a): warm start from M_{r-1} on round-r data only;
+                        option (b), cumulative refit from H24, is NOT implemented and refused)
+  --shadow              matched frozen collections (F-chain shadow recordings on the U chain's seeds)
+  --cal-degenerate reuse-previous   rounds >= 2 only, and only in the valid zero-fall case: round >= 2; the U chain's x0.30
+                        calibration recording passed every recording check of T28's record stage (policy, friction read-back,
+                        envs, steps, seed, distinct files: the gate runs only after them); exactly 0 complete falls with >= 1
+                        surviving episode (CALIBRATION_DEGENERATE as T19 / T28 define it); round r-1's own stop calibration
+                        exists (its retrain recorded a stop weight for the block, and the model is the one this launch hashed as
+                        h24_model); and, at retrain, the refit's stop branch and its fit record's aux_sha256 equal M_{r-1}'s
+                        (stop_branch_kept). Then M_r = the round-r refit with M_{r-1}'s stop branch. Any other gate failure
+                        (0 survivors, round 1, no previous calibration) stops as before (STOP-GATE); an invalid recording stops
+                        the record stage with an error before the gate; a digest mismatch stops retrain with an error.
+                        Every reuse is logged: record and retrain notes, retrain/calibration_reuse.json, the sub-launch's
+                        protocol status file, score/r<r>.json and completion.json ("fallbacks"), and readout.txt.
+  Every lane restores the saved Adam state and learning rate of the policy it starts from (not a flag).
+Inherited defaults (not part of the 2026-12-18 decision; marked [inherited default]): --ppo-iterations 300,
+  --eval-seeds 90,91 (one pair = 1x exposure; fresh, outside 42-51, 60-63, 70-71, 80-81), --eval-envs 32 --eval-steps 10000
+  (12,800 s per policy and friction at 1x), --friction 0.30 (nominal 1.0 always), --run-base 6201 (run IDs in order round,
+  block, lane U, C, F; T29 OFF lanes run_base + 100 + k - 1: 6301-6303), --ppo-seeds 9000 + 100 r + k (shared by U, C,
+  F and OFF of a block-round), --probe/batch/nominal/calibration-seeds 3000 + 100 r + 10 i + k (i = 0..3), --refit-seeds 300 + 10 r + k,
+  trace seeds 3050 + 10 i + k (i = 0 shifted, 1 nominal; no flag), --out (dry run: a new temp folder; real:
+  logs/p2/t32_repeated_<UTC MMDD_HHMM>).
+NOT decided: --traces off (default) / on.
+Side launches after round 1 (descriptive; never in the readouts R1-R3, the quorum, the stop rule or round 2; a skip or
+failure is logged as a fallback and never stops the core protocol):
+  r1_off     T29 penalty-OFF pilot: OFF_1,k = PPO from H24A (saved Adam + lr) in round 1's verified M_1,k (path + the
+             retrain stage's recorded sha256) with penalty weight 0.0 (envs/base.py: reward += weight x u x step_dt, so
+             0.0 removes the term; U_1,k has -1.0 = 0.02 x u per step), U_1,k's PPO seed and updates, the same evaluation
+             cells; match: OFF vs U differ only in the penalty and the run identity. Runs after r1 whatever its readout;
+             skipped (logged) unless round 1 recorded M_1,k (retrain), passed its e3_after gate and trained U_1,k (the
+             pair the match needs).
+  r1_traces  (--traces on) T28's recorder (record_pre_reset_transitions.py, 64 x 5,000, 10 s commands; its protocol:
+             pushes off, the inference policy) on U_1,k, OFF_1,k and F_1,k at x0.30 and nominal on fixed new seeds; not
+             the evaluator's episodes; counted in the costs, never fitted or used by a decision.
   not offered: the data-matched control (draft 10.4, not costed) and the start-gate re-check of a chained start.
 Choices where the draft is open or silent (see the T32 hand-off):
   - Shift-only still records the nominal batch: go2_t28_split (reused unchanged) needs it; +1 recording per collection.
@@ -117,16 +135,22 @@ SEED_KEYS = ("ppo_seeds",) + tuple(REC_KINDS.values()) + ("refit_seeds",)
 
 
 def default_seeds(key, rounds, blocks):
-    """The proposed seed of every block-round (UNRESOLVED; see the docstring)."""
+    """The inherited default seed of every block-round (see the docstring)."""
     base = dict(ppo_seeds=9000, refit_seeds=None, **{k: 3000 + 10 * i for i, k in enumerate(REC_KINDS.values())})[key]
     if key == "refit_seeds":
         return [[300 + 10 * r + k for k in range(1, blocks + 1)] for r in range(1, rounds + 1)]
     return [[base + 100 * r + k for k in range(1, blocks + 1)] for r in range(1, rounds + 1)]
 
 
-DEFAULTS = dict(recipe="S", rounds=2, blocks=3, update_rule="warm", shadow=True, cal_degenerate="stop", ppo_iterations=300,
-                eval_seeds=[90, 91], eval_envs=32, eval_steps=10000, friction=0.30, run_base=6201)
+DEFAULTS = dict(recipe="M", rounds=2, blocks=3, update_rule="warm", shadow=True, cal_degenerate="reuse-previous", traces="off",
+                ppo_iterations=300, eval_seeds=[90, 91], eval_envs=32, eval_steps=10000, friction=0.30, run_base=6201)
+DECIDED = ("recipe", "rounds", "blocks", "update_rule", "shadow", "cal_degenerate")   # Charbel, 2026-12-18 09:57 Rome
+DECISION = "decided 2026-12-18"
 CAL_MODES = ("stop", "reuse-previous")
+OFF_PENALTY = 0.0             # envs/base.py: reward += uncertainty_penalty_weight * u * step_dt; 0.0 removes the term
+OFF_RUN_OFFSET = 100          # T29 OFF lanes: run_base + 100 + k - 1 (main runs use at most 3 x 9 x 3 = 81 IDs)
+# T28's measured wall times on the (then lightly loaded) workstation GPU: stage seconds / units (T28 launch 1215_1733)
+T28_MEASURED = dict(record=(937, 12), refit=(5199, 6), retrain=(432, 6), lane=(2577, 9), cell=(4452, 40))
 
 
 def config(**given):
@@ -136,6 +160,9 @@ def config(**given):
     cfg = dict(DEFAULTS, **cfg)
     for k in SEED_KEYS:
         cfg.setdefault(k, default_seeds(k, cfg["rounds"], cfg["blocks"]))
+    if "trace_seeds" not in cfg:
+        cfg["trace_seeds"] = [[3050 + 10 * i + k for k in range(1, cfg["blocks"] + 1)] for i in (0, 1)]
+        defaulted.append("trace_seeds")
     cfg["defaulted"] = sorted(defaulted)
     return cfg
 
@@ -156,6 +183,8 @@ def check_config(cfg):
                          "refit from H24 (option (b)) needs a pooled-data prepare that T28's stages do not have")
     if cfg["cal_degenerate"] not in CAL_MODES:
         raise StageError(f"--cal-degenerate must be one of {CAL_MODES}, not {cfg['cal_degenerate']!r}")
+    if cfg["traces"] not in ("off", "on"):
+        raise StageError(f"--traces must be off or on, not {cfg['traces']!r}")
     if R not in (2, 3) or not 1 <= B <= 9:
         raise StageError(f"rounds must be 2 or 3 (draft R) and blocks 1-9: rounds {R}, blocks {B}")
     if not 0 < cfg["friction"] < 1 or cfg["ppo_iterations"] < 3 or cfg["eval_envs"] < 1 or cfg["eval_steps"] < 1:
@@ -176,6 +205,10 @@ def check_config(cfg):
     ev = cfg["eval_seeds"]
     if len(ev) < 2 or len(ev) % 2 or len(set(ev)) != len(ev) or set(ev) & (RESERVED_SEEDS | EVAL_USED | set(rec)):
         raise StageError(f"evaluation seeds: pairs of distinct new seeds (42-51, 60-63, 70, 71, 80, 81 are used): {ev}")
+    tr = [x for row in cfg["trace_seeds"] for x in row]
+    if len(cfg["trace_seeds"]) != 2 or any(len(x) != B for x in cfg["trace_seeds"]) or len(set(tr)) != len(tr) or \
+            set(tr) & (RESERVED_SEEDS | EVAL_USED | set(rec) | set(ev)):
+        raise StageError(f"trace seeds: 2 frictions x {B} blocks of distinct new seeds: {cfg['trace_seeds']}")
 
 
 def plan(cfg):
@@ -227,33 +260,69 @@ def plan(cfg):
              for k in range(1, B + 1) for c, cls in (("U", T32Chain), ("F", T32Shadow))]
         rounds.append(dict(round=r, blocks=blocks, launches=launches, start_optimizer=dict(iteration=it, adam_steps=steps),
                            score=str(out / "score" / f"r{r}.json")))
+    off, traces, b1 = [], [], rounds[0]["blocks"]
+    for b in b1:                                        # T29 OFF_1,k: U_1,k with the penalty off (and its own run ID)
+        u = next(x for x in b["lanes"] if x["arm"] == "U")
+        tag = f"OFF{b['seed']}"
+        runs[tag] = cfg["run_base"] + OFF_RUN_OFFSET + b["block"] - 1
+        off.append(dict(block=b["block"], tag=tag, run=runs[tag], ppo_seed=b["seed"], pair=u["tag"], start=u["start"],
+                        optimizer=u["optimizer"], model=u["model"], updates=n, penalty_weight=OFF_PENALTY,
+                        penalty_weight_U=t28.SETTINGS["penalty_weight"], record=str(out / "r1_off" / "train" / f"{tag}.json"),
+                        cells=cell(out / "r1_off", tag)))
+        traces += [dict(block=b["block"], tag=t, friction=f, seed=cfg["trace_seeds"][i][b["block"] - 1],
+                        out=str(out / "r1_traces" / "record" / f"r{b['block']}" / f"{t}_f{round(f * 100):03d}.npz"))
+                   for i, f in enumerate(fr) for t in (b["tags"]["U"], tag, b["tags"]["F"])]
+    side = [dict(name="r1_off", folder=str(out / "r1_off"), cls="T32Off", stages=[s for s, _ in T32Off.STAGES], lanes=off),
+            dict(name="r1_traces", folder=str(out / "r1_traces"), cls="T32Traces", stages=[s for s, _ in T32Traces.STAGES],
+                 enabled=cfg["traces"] == "on", recordings=traces)]
     ids = list(runs.values())
-    if set(ids) & RESERVED_RUNS:
-        raise StageError(f"run IDs {sorted(ids)} reuse {sorted(set(ids) & RESERVED_RUNS)}")
-    P = dict(protocol="T32 repeated online adaptation (#28), draft 17 Dec 2026", out=str(out), settings=cfg, runs=runs,
-             start_cells=cell(out / "r1", "START"), rounds=rounds, quorum=score.quorum(B))
+    if set(ids) & RESERVED_RUNS or len(set(ids)) != len(ids):
+        raise StageError(f"run IDs {sorted(ids)} reuse {sorted(set(ids) & RESERVED_RUNS)} or repeat")
+    P = dict(protocol="T32 repeated online adaptation (#28), draft 17 Dec 2026, settings decided 18 Dec", out=str(out),
+             settings=cfg, runs=runs, start_cells=cell(out / "r1", "START"), rounds=rounds, side=side, quorum=score.quorum(B))
     P["budget"] = budget(P)
     return P
 
 
 def budget(P):
-    """GPU seconds at the measured ter-ws-3 rates (go2_t23_launch.RATE), every block running every round."""
-    cfg = P["settings"]
-    n = dict(record=sum(len(b["recordings"]) for r in P["rounds"] for b in r["blocks"]),
-             refit=sum(len(r["blocks"]) for r in P["rounds"]), lane=sum(len(b["lanes"]) for r in P["rounds"] for b in r["blocks"]),
-             cell=len(P["start_cells"]) + sum(len(c) for r in P["rounds"] for b in r["blocks"] for c in b["cells"].values()))
-    n["retrain"] = n["refit"]
-    rate = t23.RATE
-    lo, hi = (sum(n[k] * (rate[k] if isinstance(rate[k], int) else rate[k][i]) for k in n) for i in (0, 1))
-    return dict(counts=n, low_h=lo / 3600, high_h=hi / 3600, exposure_multiple=len(cfg["eval_seeds"]) / 2 * cfg["eval_envs"] *
-                cfg["eval_steps"] / (32 * 10000), note="queue time, shared-GPU slowdown and CPU stages not included")
+    """GPU hours, every block running every round: the core protocol, + the T29 OFF lanes (always planned), + the traces
+    (--traces on), each at the planning rates (go2_t23_launch.RATE, low-high) and at T28's measured rates (T28_MEASURED:
+    seconds per unit = T28's stage wall / its units)."""
+    cfg, side = P["settings"], {s["name"]: s for s in P["side"]}
+    zero = dict(record=0, refit=0, retrain=0, lane=0, cell=0)
+    core = dict(record=sum(len(b["recordings"]) for r in P["rounds"] for b in r["blocks"]),
+                refit=sum(len(r["blocks"]) for r in P["rounds"]), lane=sum(len(b["lanes"]) for r in P["rounds"] for b in r["blocks"]),
+                cell=len(P["start_cells"]) + sum(len(c) for r in P["rounds"] for b in r["blocks"] for c in b["cells"].values()))
+    core["retrain"] = core["refit"]
+    off = dict(zero, lane=len(side["r1_off"]["lanes"]), cell=sum(len(x["cells"]) for x in side["r1_off"]["lanes"]))
+    traces = dict(zero, record=len(side["r1_traces"]["recordings"]))
+    rate, per = t23.RATE, {k: s / u for k, (s, u) in T28_MEASURED.items()}
+    hours = lambda n: dict(planned_low_h=sum(n[k] * (rate[k] if isinstance(rate[k], int) else rate[k][0]) for k in n) / 3600,
+                           planned_high_h=sum(n[k] * (rate[k] if isinstance(rate[k], int) else rate[k][1]) for k in n) / 3600,
+                           t28_measured_h=sum(n[k] * per[k] for k in n) / 3600)
+    add = lambda *xs: {k: sum(x[k] for x in xs) for k in zero}
+    lo, hi = (sum(core[k] * (rate[k] if isinstance(rate[k], int) else rate[k][i]) for k in core) for i in (0, 1))
+    variants = {v: dict(counts=n, **hours(n)) for v, n in (("traces off", add(core, off)), ("traces on", add(core, off, traces)))}
+    return dict(counts=core, low_h=lo / 3600, high_h=hi / 3600, parts=dict(core=core, off_pilot=off, traces=traces),
+                variants=variants, selected=f"traces {cfg['traces']}", t28_per_unit_s=per,
+                exposure_multiple=len(cfg["eval_seeds"]) / 2 * cfg["eval_envs"] * cfg["eval_steps"] / (32 * 10000),
+                note="GPU stages only; queue time, shared-GPU slowdown (about 4x when shared) and CPU stages not included")
+
+
+def mark(cfg, k):
+    """How a setting got its value: the 2026-12-18 decision, an inherited default, or set on the command line."""
+    if k in DECIDED:
+        return f"[{DECISION}]" if cfg[k] == DEFAULTS[k] else f"[set: NOT the {DECISION} value {json.dumps(DEFAULTS[k])}]"
+    if k == "traces":
+        return "[default, NOT decided]" if k in cfg["defaulted"] else "[set, NOT decided]"
+    return "[inherited default]" if k in cfg["defaulted"] else "[set]"
 
 
 def plan_text(P):
     cfg = P["settings"]
-    mark = lambda k: "[default, UNRESOLVED]" if k in cfg["defaulted"] else "[set]"
     L = [f"T32 plan ({P['protocol']}); out {P['out']}", "settings:"]
-    L += [f"  {k} = {json.dumps(cfg[k])} {mark(k)}" for k in list(DEFAULTS) + list(SEED_KEYS)]
+    L += [f"  {k} = {json.dumps(cfg[k])} {mark(cfg, k)}" for k in list(DEFAULTS) + list(SEED_KEYS) + ["trace_seeds"]]
+    L.append(f"  optimizer = Adam state + learning rate restored in every lane [{DECISION}; not a flag]")
     L.append(f"START (unchanged H24A, round 1 only): cells {', '.join(P['start_cells'])}")
     for rd in P["rounds"]:
         so = rd["start_optimizer"]
@@ -261,7 +330,7 @@ def plan_text(P):
             f", learning rate {t28.START_OPTIMIZER[2]} (T28's registered H24A optimizer)" if rd["round"] == 1 else
             "; expected iteration, Adam steps and learning rate read before launch from round "
             f"{rd['round'] - 1}'s training logs (no fallback to the checkpoint); CALIBRATION_DEGENERATE: "
-            f"{cfg['cal_degenerate']}"))
+            f"{cfg['cal_degenerate']} (valid zero-fall case only, logged)"))
         for la in rd["launches"]:
             L.append(f"  sub-launch {la['name']} ({la['cls']}) {la['folder']}: stages {' -> '.join(la['stages'])}")
         for b in rd["blocks"]:
@@ -276,9 +345,35 @@ def plan_text(P):
                          f"{x['optimizer']}; model {x['model']} -> {x['record']}")
                 L.append(f"      eval seeds {','.join(map(str, cfg['eval_seeds']))}: {', '.join(b['cells'][x['tag']])}")
         L.append(f"  readout + stop rule -> {rd['score']} (next round needs {P['quorum']} of {cfg['blocks']} blocks)")
+        if rd["round"] == 1:
+            for s in P["side"]:
+                on = s.get("enabled", True)
+                L.append(f"  side launch {s['name']} ({s['cls']}) {s['folder']}: stages {' -> '.join(s['stages'])}; "
+                         + ("after r1 whatever its readout; descriptive, never in R1-R3, quorum, stop rule or round 2"
+                            if on else "NOT RUN (--traces off)"))
+            for x in P["side"][0]["lanes"]:
+                L.append(f"    lane {x['tag']} run {x['run']} seed {x['ppo_seed']}, {x['updates']} updates: start {x['start']}; "
+                         f"{x['optimizer']}; model {x['model']} (U_1's M_1, by path + r1's recorded sha256); penalty weight "
+                         f"{x['penalty_weight']:g} (pair {x['pair']}: {x['penalty_weight_U']:g}) -> {x['record']}")
+                L.append(f"      eval seeds {','.join(map(str, cfg['eval_seeds']))}: {', '.join(x['cells'])}")
+            L += [f"    trace {x['tag']} x{x['friction']:g} seed {x['seed']} (64 x 5000, T28's recorder) -> {x['out']}"
+                  for x in P["side"][1]["recordings"]]
+    L.append("readouts (reporting only, every planned block listed): R1 round-one replication (U_1 vs F_1, START); R2 "
+             "sustained round two (U_2 vs F_2, START); R3 second refit (U_2 vs C_2); T29 OFF pilot (U_1 - OFF_1) -> "
+             "score/r<r>.json, score/off.json, completion.json, readout.txt")
     g = P["budget"]
-    L.append(f"GPU estimate {g['low_h']:.1f}-{g['high_h']:.1f} h at {g['exposure_multiple']:g}x exposure ({g['counts']['record']} "
-             f"recordings, {g['counts']['refit']} refits, {g['counts']['lane']} lanes, {g['counts']['cell']} cells; {g['note']})")
+    L.append(f"GPU estimate, core protocol only: {g['low_h']:.1f}-{g['high_h']:.1f} h at {g['exposure_multiple']:g}x exposure "
+             f"({g['counts']['record']} recordings, {g['counts']['refit']} refits, {g['counts']['lane']} lanes, {g['counts']['cell']} "
+             f"cells; planning rates go2_t23_launch.RATE)")
+    for v, x in g["variants"].items():
+        n = x["counts"]
+        L.append(f"GPU estimate with the T29 OFF pilot, {v}{' [selected]' if v == g['selected'] else ''}: planning rates "
+                 f"{x['planned_low_h']:.1f}-{x['planned_high_h']:.1f} h; at T28's measured rates {x['t28_measured_h']:.1f} h "
+                 f"({n['record']} recordings, {n['refit']} refits, {n['retrain']} retrains, {n['lane']} lanes, {n['cell']} cells)")
+    L.append("  T28's measured rates (stage wall s / units): " + ", ".join(
+        f"{k} {s} / {u} = {g['t28_per_unit_s'][k]:.1f} s" for k, (s, u) in T28_MEASURED.items()) +
+        "; formula: hours = sum over k of n_k x (T28 wall_k / T28 units_k) / 3600; planning rates: "
+        + ", ".join(f"{k} {v}" for k, v in t23.RATE.items()) + f" s per unit; {g['note']}")
     return "\n".join(L)
 
 
@@ -634,19 +729,37 @@ class T32Round(t28.T28Launch):
     def reuse_mode(self):
         return self.S("t32")["round"] >= 2 and self.S("cal_degenerate") == "reuse-previous"
 
+    def prev_calibration_problems(self):
+        """[] when round r-1's own stop calibration of M_{r-1} is recorded (settings prev_calibration, fixed by the protocol
+        from round r-1's retrain outputs): a chosen stop weight, for the model this launch hashed as h24_model."""
+        pc = self.manifest["settings"].get("prev_calibration")
+        if not pc:
+            return ["no record of round r-1's stop calibration"]
+        p = [] if isinstance(pc.get("chosen_w"), (int, float)) else [f"round r-1 chose no stop weight ({pc.get('chosen_w')!r}: "
+                                                                     "its calibration was itself reused or never ran)"]
+        if pc.get("model_sha256") != self.manifest["inputs"]["h24_model"]["sha256"]:
+            p.append(f"round r-1's calibrated model {str(pc.get('model_sha256'))[:12]} is not this launch's h24_model")
+        return p
+
     def stage_record(self):
         if not self.reuse_mode():
             return super().stage_record()                 # round 1 and 'stop': T28's gate unchanged
-        gate, seen = t19.calibration_gate, []
+        gate, seen, prev = t19.calibration_gate, [], self.prev_calibration_problems()
 
-        def keep_going(counts, r):                        # 0 falls with survivors: reuse; anything else: T28's gate
-            if counts["falls"] == 0 and counts["surviving"] > 0:
+        def keep_going(counts, r):
+            # T28's stage_record calls the gate only after every recording passed its checks (policy, friction read-back,
+            # envs, steps, seed, distinct files): a truncated or invalid recording has already stopped the stage
+            if counts["falls"] == 0 and counts["surviving"] > 0 and not prev:
                 seen.append(counts)
-            else:
+                return
+            try:
                 gate(counts, r)
+            except t18.StageGate as e:
+                raise t18.StageGate(str(e) + (f"; reuse-previous refused: {'; '.join(prev)}" if counts["falls"] == 0 and
+                                                  counts["surviving"] > 0 else "")) from e
         with swapped(t19, calibration_gate=keep_going):
             outs, note = super().stage_record()
-        return outs, note + "".join(f"; {reuse_text(self.S('t32')['round'], c)}" for c in seen)
+        return outs, note + "".join(f"; FALLBACK {reuse_text(self.S('t32')['round'], c)}" for c in seen)
 
     def stage_retrain(self):
         counts = json.loads((self.out / "record" / "calibration_counts.json").read_text()) if self.reuse_mode() else {}
@@ -656,6 +769,9 @@ class T32Round(t28.T28Launch):
         if len(self.rounds()) != 1:
             raise StageError("calibration reuse is for one-block chained launches only")
         r, c = reuse[0], counts[f"r{t28.blk(reuse[0])}"]
+        prev = self.prev_calibration_problems()
+        if prev or c["surviving"] < 1:
+            raise StageError(f"r{r}: 0-fall calibration but reuse-previous is not allowed: {'; '.join(prev) or 'no survivor'}")
         wm, pj = self.out / "refit" / f"r{r}" / "wm.pt", self.out / "refit" / f"r{r}" / "wm.pt.pilot.json"
         kept, want = stop_branch_kept(self.inp("h24_model"), wm, json.loads(pj.read_text()).get("aux_sha256"))
         if not kept:
@@ -665,7 +781,11 @@ class T32Round(t28.T28Launch):
         shutil.copyfile(wm, dst)
         text = reuse_text(self.S("t32")["round"], c)
         rec = dict(calibration=text, counts=c, dynamics_from=str(wm), dynamics_sha256=sha256(wm),
-                   stop_branch_from=self.inp("h24_model"), stop_branch_digest=want, model=str(dst), model_sha256=sha256(dst))
+                   stop_branch_from=self.inp("h24_model"), stop_branch_digest=want, model=str(dst), model_sha256=sha256(dst),
+                   fallback=f"reuse-previous ({DECISION}): valid zero-fall case", conditions=dict(
+                       round=self.S("t32")["round"], recordings_checked="T28 record stage (policy, friction, envs, steps, seed)",
+                       complete_falls=c["falls"], surviving=c["surviving"], prev_calibration=self.S("prev_calibration"),
+                       stop_branch_kept=kept))
         j = self.out / "retrain" / "calibration_reuse.json"
         j.write_text(json.dumps(rec, indent=1))
         p = self.out / "retrain" / "stop_settings.json"
@@ -689,6 +809,7 @@ class T32Shadow(T32Round):
     STAGES = tuple(x for x in t28.STAGES if x[0] in ("import_check", "preflight", "record", "train", "eval", "report"))
     FREE = ("start_policy",)
     WITH_START, REFIT = False, False
+    LABEL = "T32 F chain (frozen H24) round with shadow collection"
 
     def stage_record(self):
         if not self.S("shadow"):
@@ -708,7 +829,7 @@ class T32Shadow(T32Round):
             if sha256(e["file"]) != e["sha256"]:
                 raise StageError(f"recording changed since the record stage: {e['file']}")
         trains = {a: json.loads((self.out / "train" / f"{a}.json").read_text()) for a in self.arms()}
-        rep = dict(label="T32 F chain (frozen H24) round with shadow collection", policies=pooled, validated_cells=cells,
+        rep = dict(label=self.LABEL, policies=pooled, validated_cells=cells,
                    blocks=[{k: b[k] for k in ("seed", "F", "round")} for b in self.blocks()], collection=coll,
                    train={a: dict(policy_sha256=t["policy_sha256"], optimizer=t.get("optimizer"), wall_s=t["wall_s"],
                                   realized_startup_share=t["realized_startup_share"]) for a, t in trains.items()},
@@ -717,6 +838,145 @@ class T32Shadow(T32Round):
         p.write_text(json.dumps(rep, indent=1, default=float))
         p.with_suffix(".txt").write_text(t19.report_text(rep) + "\n")
         return [p, p.with_suffix(".txt")], f"pipeline {rep['verdicts']['pipeline']}"
+
+
+OFF_ALLOWED = ("created_utc", "run_num", "args.run_num", "resolved_config.environment_config.uncertainty_penalty_weight")
+
+
+def off_match_problems(u, off, expect):
+    """OFF_1,k vs U_1,k from their run_args.json: both from the same clean HEAD and rsl_rl_rwm revision, the same request
+    (seed, task, mode, start policy, startup bank and share, updates) and the same world model M_1,k; penalty weight U =
+    expect penalty_on, OFF = expect penalty_off; every other key equal except the run identity (OFF_ALLOWED)."""
+    import go2_d8_match as m8
+    p = []
+    for name, r, pen in (("U", u, expect["penalty_on"]), ("OFF", off, expect["penalty_off"])):
+        g, a, rc = r.get("git") or {}, r.get("args") or {}, r.get("resolved_config") or {}
+        if g.get("commit") != expect["head"] or g.get("dirty") is not False:
+            p.append(f"{name}: commit {g.get('commit')} (dirty {g.get('dirty')}) != launch HEAD {expect['head']}")
+        got = dict(seed=r.get("seed"), task=r.get("task"), mode=r.get("mode"),
+                   init_policy_sha256=(r.get("initial_policy_checkpoint") or {}).get("sha256"),
+                   startup_resets_sha256=a.get("startup_resets_sha256"), startup_reset_share=a.get("startup_reset_share"),
+                   max_iterations=(rc.get("policy_training_config") or {}).get("max_iterations"),
+                   wm_sha256=(r.get("world_model_checkpoint") or {}).get("sha256"),
+                   penalty_weight=(rc.get("environment_config") or {}).get("uncertainty_penalty_weight"))
+        for k, v in got.items():
+            want = pen if k == "penalty_weight" else expect[k]
+            same = (v is not None and abs(float(v) - float(want)) <= 1e-12) if isinstance(want, float) else v == want
+            if not same:
+                p.append(f"{name}: {k} = {v!r}, expected {want!r}")
+        rg = ((r.get("runtime") or {}).get("rsl_rl") or {}).get("git") or {}
+        if rg.get("commit") != expect["rsl_rl_commit"] or rg.get("dirty") is not False:
+            p.append(f"{name}: rsl_rl_rwm {rg.get('commit')} (dirty {rg.get('dirty')}) != {expect['rsl_rl_commit']}")
+    if float(expect["penalty_on"]) == float(expect["penalty_off"]):
+        p.append(f"the penalty weights do not differ ({expect['penalty_on']})")
+    a, b = m8.flatten(u), m8.flatten(off)
+    diff = sorted(k for k in set(a) | set(b) if not any(k == x or k.startswith(x) for x in OFF_ALLOWED)
+                  and a.get(k, "<absent>") != b.get(k, "<absent>"))
+    if diff:
+        p.append(f"lanes differ beyond the penalty and the run identity: {diff[:8]}{' ...' if len(diff) > 8 else ''}")
+    return p
+
+
+class T32Off(T32Shadow):
+    """T29 penalty-OFF pilot beside round 1 (descriptive): OFF_1,k = PPO from H24A with its saved Adam state and learning
+    rate (T28's round-1 checks) in round 1's M_1,k (settings off.models: path + r1's recorded sha256) with penalty weight
+    0.0, U_1,k's PPO seed and updates, the same evaluation cells; the match stage checks OFF vs U differ only in the
+    penalty and the run identity. Never part of T32's readouts or decisions."""
+    STAGES = tuple(x for x in t28.STAGES if x[0] in ("import_check", "preflight", "train", "match", "eval", "report"))
+    FREE = ()
+    LABEL = "T29 penalty-OFF pilot lanes beside T32 round 1 (descriptive)"
+
+    def models(self):
+        return {t: m[0] for t, m in self.S("off")["models"].items()}
+
+    def guard(self):
+        super().guard()
+        for t, (path, digest) in self.S("off")["models"].items():
+            if sha256(path) != digest:
+                raise StageError(f"{t}: M_1 {path} is not round 1's recorded model ({digest[:12]})")
+
+    def stage_match(self):
+        o, outs = self.S("off"), []
+        r1 = Path(o["r1"]) / "launch_manifest.json"
+        if sha256(r1) != o["r1_manifest_sha256"]:
+            raise StageError(f"{r1} changed since the OFF launch was set up")
+        m1 = json.loads(r1.read_text())
+        common = [f"settings.{k} {m1['settings'][k]!r} != {self.S(k)!r}" for k in
+                  ("eval_seeds", "eval_frictions", "eval_envs", "eval_steps", "ppo_iterations", "ppo_seeds", "start_bank")
+                  if m1["settings"][k] != self.S(k)]
+        common += [f"{k} differs from round 1's" for k, same in (
+            ("HEAD", m1["head"] == self.manifest["head"]), ("rsl_rl_rwm", m1["rsl_rl_rwm"]["head"] == self.manifest["rsl_rl_rwm"]["head"]),
+            ("start policy", m1["inputs"]["start_policy"]["sha256"] == self.manifest["inputs"]["start_policy"]["sha256"])) if not same]
+        for b in self.blocks():
+            t, pr = b["F"], o["pairs"][b["F"]]
+            q = list(common)
+            if sha256(pr["run_args"]) != pr["run_args_sha256"]:
+                q.append(f"{pr['U']}'s run_args.json changed")
+            off_ra = Path(json.loads((self.out / "train" / f"{t}.json").read_text())["run_dir"]) / "run_args.json"
+            expect = dict(head=self.manifest["head"], seed=b["seed"], task="go2_flat", mode="paper_warm",
+                          init_policy_sha256=self.manifest["inputs"]["start_policy"]["sha256"],
+                          startup_resets_sha256=sha256(self.bank(1)[1]), startup_reset_share=self._q(),
+                          max_iterations=self.S("ppo_iterations"), wm_sha256=o["models"][t][1], penalty_on=o["penalty_on"],
+                          penalty_off=self.S("penalty_weight"), rsl_rl_commit=self.manifest["rsl_rl_rwm"]["head"])
+            q += off_match_problems(json.loads(Path(pr["run_args"]).read_text()), json.loads(off_ra.read_text()), expect)
+            ej, log = self.out / "match" / f"expect_{t}.json", self.out / "match" / f"pair_{t}.log"
+            ej.write_text(json.dumps(expect, indent=1))
+            log.write_text("".join(f"[t32-off-match] {x}\n" for x in q) + f"MATCH: {not q}\n")
+            if q:
+                raise StageError(f"{pr['U']} vs {t}: the lanes differ beyond the penalty ({log})")
+            outs += [ej, log]
+        return outs, f"{len(outs) // 2} pairs (U_1 vs OFF_1) differ only in the penalty weight and the run identity"
+
+    def pipeline_checks(self):
+        return dict(run_args_match=all(t18._file_ok(self.out / "match" / f"pair_{b['F']}.log", lambda x: "MATCH: True" in x)
+                                       for b in self.blocks()))
+
+
+def trace_cmd(L, x):
+    """T28's record command (go2_t28_launch.commands 'record') for one trace: policy x['policy'] at x['friction']."""
+    return [str(c) for c in [L.py(), f"{t28.RSL_REL}/record_pre_reset_transitions.py", "--task", t28.TASK, "--checkpoint",
+                             x["policy"], "--num_envs", L.S("envs_record"), "--num_steps", L.S("batch_steps"), "--seed",
+                             x["seed"], "--cmd_resample_s", "10", "--friction-scale", x["friction"], "--headless", "--out", x["out"]]]
+
+
+class T32Traces(T32Round):
+    """--traces on (NOT decided): T28's recorder and recording size on the round-1 policies (settings traces: U_1,k,
+    OFF_1,k, F_1,k, each with its re-derived sha256) at x0.30 and nominal on fixed new seeds. Counted in the costs (its
+    record stage), never fitted, calibrated on or read by any readout or decision. Training and evaluation are untouched."""
+    STAGES = (("import_check", "cpu"), ("record", "gpu"))
+    FREE = ()
+    WITH_START, REFIT = False, False
+
+    def commands(self):
+        c = super().commands()
+        c["record"] = [trace_cmd(self, x) for x in self.S("traces")]
+        return c
+
+    def pipeline_checks(self):
+        return {}
+
+    def stage_record(self):
+        outs, entries, envs, steps = [], [], self.S("envs_record"), self.S("batch_steps")
+        for x in self.S("traces"):
+            if sha256(x["policy"]) != x["policy_sha256"]:
+                raise StageError(f"{x['tag']}: {x['policy']} is not the policy round 1 trained ({x['policy_sha256'][:12]})")
+            npz = Path(x["out"])
+            npz.parent.mkdir(parents=True, exist_ok=True)
+            code, log = self.call("record", f"r{x['block']}_{npz.stem}", trace_cmd(self, x), gpu=True, need_mb=8192)
+            if not npz.is_file():
+                raise StageError(f"the recorder wrote no {npz} (exit {code}; {log})")
+            if (x["friction"] != 1.0) != ("[friction] verified in the simulator" in log.read_text(errors="replace")):
+                raise StageError(f"{npz}: friction read-back in {log} does not match x{x['friction']}")
+            e = t19.collection_entry(npz, f"trace x{x['friction']:g}", x["block"])
+            p = t28.recording_problems(e, x["policy_sha256"], x["friction"], envs, steps, x["seed"])
+            if p:
+                raise StageError(f"{npz}: {'; '.join(p)}")
+            os.chmod(npz, 0o444)
+            entries.append(dict(e, tag=x["tag"]))
+            outs += [npz, log]
+        p = self.out / "record" / "collection_log.json"
+        p.write_text(json.dumps(t19.collection_log(entries), indent=1))
+        return outs + [p], f"{len(entries)} traces of {len({e['tag'] for e in entries})} round-1 policies (descriptive only)"
 
 
 def launch_cost(folder):
@@ -765,7 +1025,7 @@ def round_completion(L):
                  if (L.status(n) or {}).get("state") == "done" and not L.outputs_ok(L.status(n))]
     want = (L.WITH_START + len(L.arms())) * len(L.S("eval_frictions")) * len(L.S("eval_seeds"))
     try:
-        got = len(json.loads((L.out / "report" / "report.json").read_text())["validated_cells"])
+        got = len(json.loads((L.out / "report" / "report.json").read_text())["validated_cells"]) if "report" in dict(L.STAGES) else want
         if got != want:
             problems.append(f"report validated {got} cells, not {want}")
     except (OSError, ValueError, KeyError) as e:
@@ -774,9 +1034,10 @@ def round_completion(L):
     return problems
 
 
-def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None):
+def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None, prev_calibration=None):
     """A sub-launch's settings: T28's fixed parts + this round's seeds, lanes and runs from the plan; start_opt
-    [iteration, Adam steps, lr] (rounds >= 2: from round r-1's training log; round 1: T28's registered H24A)."""
+    [iteration, Adam steps, lr] (rounds >= 2: from round r-1's training log; round 1: T28's registered H24A);
+    prev_calibration (rounds >= 2, U chain): round r-1's recorded stop calibration of M_{r-1} (reuse-previous's check)."""
     if r == 1:
         start_opt = [t28.START_OPTIMIZER[0], min(t28.START_OPTIMIZER[1]), t28.START_OPTIMIZER[2]]
     elif start_opt is None:
@@ -792,7 +1053,7 @@ def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None):
                 ppo_seeds=cfg["ppo_seeds"][r - 1], **{k: cfg[k][r - 1] for k in SEED_KEYS[1:]}, eval_seeds=cfg["eval_seeds"],
                 eval_frictions=[cfg["friction"], 1.0], friction=cfg["friction"], eval_envs=cfg["eval_envs"],
                 eval_steps=cfg["eval_steps"], ppo_iterations=cfg["ppo_iterations"], shadow=cfg["shadow"],
-                start_optimizer=list(start_opt), cal_degenerate=cfg["cal_degenerate"],
+                start_optimizer=list(start_opt), cal_degenerate=cfg["cal_degenerate"], prev_calibration=prev_calibration,
                 prior_held_out=prior_held_out, bar=bar)
 
 
@@ -800,7 +1061,7 @@ def launch_settings(P, r, blocks, chain, prior_held_out, start_opt=None):
 class Protocol:
     def __init__(self, P, lock, root=".", paths=None, rsl_root=None, retry=None):
         self.P, self.lock, self.root, self.paths, self.rsl_root, self.retry = P, lock, Path(root), paths or {}, rsl_root, retry
-        self.out, self.ran, self.reports = Path(P["out"]), {}, set()
+        self.out, self.ran, self.reports, self.events, self.decided, self.halt = Path(P["out"]), {}, set(), [], {}, None
 
     def status(self, step):
         p = self.out / "status" / f"{step}.json"
@@ -810,6 +1071,35 @@ class Protocol:
         (self.out / "status" / f"{step}.json").write_text(json.dumps(dict(step=step, utc=now(), **rec), indent=1))
         with (self.out / "queue.log").open("a") as f:
             f.write(f"{now()} [t32 {step}] {rec.get('state')}: {rec.get('note') or ''}\n")
+
+    def launches(self):
+        """Every planned sub-launch: the rounds' and the side launches (r1_off, r1_traces), with its round."""
+        return [dict(la, round=rd["round"]) for rd in self.P["rounds"] for la in rd["launches"]] + \
+            [dict(s, round=1, side=True) for s in self.P["side"]]
+
+    # ------------------------------------------------------------ fallbacks: every non-default path, logged
+    def event(self, kind, launch, note):
+        self.events.append(dict(kind=kind, launch=launch, note=note, utc=now()))
+
+    def fallbacks(self, launch=None):
+        """The protocol's own events (side launches skipped or failed, readouts on fewer blocks, resume, retry) and, read
+        from every sub-launch folder, each calibration reuse, each retried stage and each lane kept from an earlier attempt."""
+        out = list(self.events)
+        for la in self.launches():
+            f = Path(la["folder"])
+            try:
+                j = f / "retrain" / "calibration_reuse.json"
+                if j.is_file():
+                    out.append(dict(kind="calibration reuse-previous", launch=la["name"], note=json.loads(j.read_text())["calibration"]))
+                for s in sorted((f / "status").glob("*.attempt*.json")):
+                    x = json.loads(s.read_text())
+                    out.append(dict(kind="stage retried", launch=la["name"], note=f"{s.stem}: {x.get('state')}: {(x.get('note') or '')[:200]}"))
+                tr = (json.loads((f / "status" / "train.json").read_text()) if (f / "status" / "train.json").is_file() else {}).get("note") or ""
+                if "kept from an earlier attempt" in tr:
+                    out.append(dict(kind="lane kept from an earlier attempt", launch=la["name"], note=tr))
+            except (OSError, ValueError, KeyError) as e:
+                out.append(dict(kind="fallback record not readable", launch=la["name"], note=repr(e)))
+        return [x for x in out if launch is None or x["launch"] == launch]
 
     def held_out_now(self):
         """Every probe and calibration recorded so far by any sub-launch (U chain and shadow), with its sha256."""
@@ -837,12 +1127,21 @@ class Protocol:
             state, note = "gate_failed", f"{res}: {(L.status(res.split(':', 1)[1]) or {}).get('note')}"
         else:
             state, note = "error", res + (f": {(L.status(res.split(':', 1)[1].split(' ')[0]) or {}).get('note')}" if ":" in res else "")
-        self.write_status(name, state=state, folder=str(folder), note=note, calibration=calibration_note(folder))
+        self.write_status(name, state=state, folder=str(folder), note=note, calibration=calibration_note(folder),
+                          fallbacks=self.fallbacks(name))
         return state, note
 
+    def recorded_model(self, L, b):
+        """M_{r,k} of a complete U launch: the retrain stage's recorded output, re-hashed; (path, sha256)."""
+        m = Path(b["refit"]["recalibrated"])
+        rec = (L.status("retrain") or {}).get("outputs", {}).get(os.path.relpath(m.resolve(), L.out.resolve()))
+        if rec is None or rec != sha256(m):
+            raise StageError(f"{m} is not the retrain stage's recorded output")
+        return str(m), rec
+
     def chain_inputs(self, r, k):
-        """U_{r-1,k}, F_{r-1,k} (re-derived from their training logs and re-hashed) and M_{r-1,k} (the retrain stage's
-        recorded output), from complete earlier sub-launches."""
+        """U_{r-1,k}, F_{r-1,k} (re-derived from their training logs and re-hashed), M_{r-1,k} (the retrain stage's
+        recorded output) and its recorded stop calibration, from complete earlier sub-launches."""
         b = self.P["rounds"][r - 2]["blocks"][k - 1]
         cu, cf = (T32Round, T32Round) if r == 2 else (T32Chain, T32Shadow)
         LU, LF = cu(Path(b["launch"]["U"]), root=self.root), cf(Path(b["launch"]["F"]), root=self.root)
@@ -850,32 +1149,103 @@ class Protocol:
             if round_completion(L):
                 raise StageError(f"{L.out} is not complete: {round_completion(L)}")
         pol = lambda L, tag: (json.loads((L.out / "train" / f"{tag}.json").read_text())["policy"], t18.trained_policy(L, tag))
-        m = Path(b["refit"]["recalibrated"])
-        rec = (LU.status("retrain") or {}).get("outputs", {}).get(os.path.relpath(m.resolve(), LU.out.resolve()))
-        if rec is None or rec != sha256(m):
-            raise StageError(f"M_{r - 1},{k} {m} is not the retrain stage's recorded output")
+        try:
+            m = self.recorded_model(LU, b)
+        except StageError as e:
+            raise StageError(f"M_{r - 1},{k}: {e}") from e
         so = self.P["rounds"][r - 1]["start_optimizer"]
         opt = {c: recorded_optimizer(L.out / "train" / f"{b['tags'][c]}.log") for c, L in (("U", LU), ("F", LF))}
         for c, o in opt.items():
             if o[:2] != [so["iteration"], so["adam_steps"]]:
                 raise StageError(f"{b['tags'][c]}: round {r - 1}'s log ends at iteration {o[0]} with {o[1]} Adam steps; the plan "
                                  f"expects {so['iteration']} / {so['adam_steps']}")
-        return dict(U=pol(LU, b["tags"]["U"]), F=pol(LF, b["tags"]["F"]), M=(str(m), rec), opt=opt)
+        ss = LU.out / "retrain" / "stop_settings.json"
+        rec = (LU.status("retrain") or {}).get("outputs", {}).get(os.path.relpath(ss.resolve(), LU.out.resolve()))
+        cal = None
+        if rec is not None and ss.is_file() and rec == sha256(ss):
+            w = json.loads(ss.read_text())["chosen_w"].get(f"r{k}{self.P['settings']['recipe']}")
+            cal = dict(model=m[0], model_sha256=m[1], chosen_w=w, stop_settings=str(ss), stop_settings_sha256=rec)
+        return dict(U=pol(LU, b["tags"]["U"]), F=pol(LF, b["tags"]["F"]), M=m, opt=opt, cal=cal)
 
     def costs(self):
         """Every sub-launch attempted so far, in any state (gate-stopped and errored ones included), with its cost."""
         out = {}
-        for rd in self.P["rounds"]:
-            for la in rd["launches"]:
-                if not Path(la["folder"]).is_dir():
-                    continue
-                st = self.status(la["name"]) or {}
-                try:
-                    c = launch_cost(la["folder"])
-                except Exception as e:                  # the cost record must not stop the protocol's own record
-                    c = dict(error=f"cost not readable: {e!r}")
-                out[la["name"]] = dict(round=rd["round"], state=st.get("state", "not run by the protocol"), note=st.get("note"), **c)
+        for la in self.launches():
+            if not Path(la["folder"]).is_dir():
+                continue
+            st = self.status(la["name"]) or {}
+            try:
+                c = launch_cost(la["folder"])
+            except Exception as e:                  # the cost record must not stop the protocol's own record
+                c = dict(error=f"cost not readable: {e!r}")
+            out[la["name"]] = dict(round=la["round"], state=st.get("state", "not run by the protocol"), note=st.get("note"),
+                                   **(dict(side=True) if la.get("side") else {}), **c)
         return out
+
+    # ------------------------------------------------------------ R1-R3 and the OFF pilot (reporting only)
+    def block_rows(self, r, costs):
+        """Every planned block of round r: complete, stopped (STOP-GATE with its gate), failed (its error), or not run
+        (why), with what each of its sub-launches spent (every attempt)."""
+        rows, prev = [], self.decided.get(r - 1) or {}
+        for b in self.P["rounds"][r - 1]["blocks"]:
+            k, names = b["block"], score.block_launches(r, b["block"])
+            st = {n: self.status(n) for n in names}
+            cost = {n: costs[n] for n in names if n in costs}
+            if all(s is None for s in st.values()):
+                stops = prev.get(k)
+                status, detail = "not run", (f"block stopped after round {r - 1} ({', '.join(stops)})" if stops else
+                                             self.halt or "not reached")
+            elif all((s or {}).get("state") == "done" for s in st.values()):
+                status, detail = "complete", ""
+            elif any((s or {}).get("state") == "gate_failed" for s in st.values()):
+                status, detail = "stopped", "; ".join(f"{n} STOP-GATE ({s['note']})" for n, s in st.items() if s and s["state"] == "gate_failed")
+            else:
+                status, detail = "failed", "; ".join(f"{n} {(s or {}).get('state', 'not run')}" + (f" ({s.get('note')})" if s and s.get("note") else "")
+                                                     for n, s in st.items())
+            rows.append(dict(block=k, seed=b["seed"], tags=b["tags"], status=status, detail=detail, cost=cost))
+        return rows
+
+    def policies(self, names):
+        pol = {}
+        for name in sorted(names):
+            pol.update(json.loads((self.out / name / "report" / "report.json").read_text())["policies"])
+        return pol
+
+    def readouts(self):
+        """R1, R2, R3 (go2_t32_score.readouts) from the validated reports of the complete core sub-launches; a readout on
+        fewer than the planned blocks is also logged as a fallback."""
+        if not (self.out / "r1" / "bar.json").is_file():
+            return dict(note="no readout: round 1 was never initialized")
+        costs = self.costs()
+        status = {rd["round"]: self.block_rows(rd["round"], costs) for rd in self.P["rounds"][:2]}
+        bar = json.loads((self.out / "r1" / "bar.json").read_text())["t19"]
+        v = score.readouts(self.policies(self.reports), status, bar, self.P["settings"]["recipe"], self.P["settings"]["blocks"])
+        return v
+
+    def off_rows(self, costs):
+        st = self.status("r1_off") or {}
+        status = dict(done="complete", gate_failed="stopped").get(st.get("state"), "not run" if not st else st.get("state"))
+        return [dict(block=x["block"], seed=x["ppo_seed"], ON=x["pair"], OFF=x["tag"], status=status,
+                     detail="" if status == "complete" else st.get("note") or "", cost={n: costs[n] for n in ("r1_off",) if n in costs})
+                for x in self.P["side"][0]["lanes"]]
+
+    def off_readout(self):
+        if not (self.out / "r1" / "bar.json").is_file():
+            return dict(label="T29 descriptive pilot: NOT COMPUTED (round 1 never initialized)")
+        bar = json.loads((self.out / "r1" / "bar.json").read_text())["t19"]
+        names = {n for n in ("r1", "r1_off") if (self.status(n) or {}).get("state") == "done"}
+        v = score.off_readout(self.policies(names), self.off_rows(self.costs()), bar)
+        (self.out / "score").mkdir(exist_ok=True)
+        (self.out / "score" / "off.json").write_text(json.dumps(v, indent=1, default=float))
+        (self.out / "score" / "off.txt").write_text(score.readout_text(v))
+        return v
+
+    def readout_text(self, rd, off, fb):
+        L = ["T32 READOUTS (reporting only; the stop rule and quorum are in score/r<r>.txt)"]
+        L += [score.readout_text(x) for x in (rd.get(k) for k in ("R1", "R2", "R3")) if x] or [rd.get("note", "") + "\n"]
+        L.append(score.readout_text(off) if "rule" in off else off["label"] + "\n")
+        L.append(f"FALLBACKS ({len(fb)}):" + "".join(f"\n  {x['kind']} [{x['launch']}]: {x['note']}" for x in fb) + ("\n  none" if not fb else ""))
+        return "\n".join(L) + "\n"
 
     def score(self, r, gates):
         rounds = [dict(round=rd["round"], blocks=[dict(block=b["block"], seed=b["seed"], **b["tags"]) for b in rd["blocks"]
@@ -891,11 +1261,98 @@ class Protocol:
         p.parent.mkdir(exist_ok=True)
         cal = {f"r{rd['round']}b{b['block']}": calibration_note(b["launch"]["U"]) for rd in self.P["rounds"][:r]
                for b in rd["blocks"] if b["block"] in self.ran[rd["round"]]}
-        p.write_text(json.dumps(dict(v, collection=coll, gates=gates, calibration=cal), indent=1, default=float))
+        if v["outcome"] == "SCORED" and v.get("rounds"):
+            self.decided[r] = {x["block"]: x["stops"] for x in v["rounds"][-1]["blocks"] if x["stops"]}
+        try:
+            rd = self.readouts()
+        except Exception as e:                       # noqa: BLE001  (reporting must not change the stop decision)
+            rd = dict(note=f"readouts not computed: {type(e).__name__}: {e}")
+        fb = self.fallbacks()
+        p.write_text(json.dumps(dict(v, collection=coll, gates=gates, calibration=cal, readouts=rd, fallbacks=fb), indent=1, default=float))
         p.with_suffix(".txt").write_text(score.text(v))
+        p.with_name(f"r{r}_readouts.txt").write_text("".join(score.readout_text(x) for x in (rd.get(k) for k in ("R1", "R2", "R3")) if x))
         self.write_status(f"score_r{r}", state="done" if v["outcome"] == "SCORED" else "error", note=score.text(v).splitlines()[-1])
         return v
 
+    # ------------------------------------------------------------ side launches after round 1
+    def side(self):
+        """After round 1, whatever its outcome: the T29 OFF pilot (r1_off) and, with --traces on, the traces (r1_traces).
+        Descriptive: never in R1-R3, the quorum, the stop rule or round 2; a skip or failure is logged as a fallback and
+        never stops the core protocol."""
+        todo = [("r1_off", self.off_pilot)] + ([("r1_traces", self.trace_pilot)] if self.P["settings"]["traces"] == "on" else [])
+        for name, fn in todo:
+            try:
+                state, note = fn()
+            except Exception as e:                   # noqa: BLE001  (a side launch never stops the core protocol)
+                state, note = "error", f"{type(e).__name__}: {e}"
+                self.write_status(name, state=state, note=note, fallbacks=[])
+            if state != "done":
+                self.event(f"side launch {state}", name, note)
+
+    def round1(self):
+        if not (self.out / "r1" / "launch_manifest.json").is_file():
+            raise StageError("round 1 was never initialized")
+        return T32Round(self.out / "r1", root=self.root)
+
+    def off_settings(self):
+        """OFF_1,k's settings: round 1's verified M_1,k (path + the retrain stage's recorded sha256), its e3_after gate
+        passed, U_1,k trained (its run_args.json for the match); StageError names what is missing."""
+        L1, lanes = self.round1(), self.P["side"][0]["lanes"]
+        for st in ("retrain", "e3_after", "train"):
+            s = L1.status(st) or {}
+            if s.get("state") != "done" or not L1.outputs_ok(s):
+                raise StageError(f"round 1's {st} stage is {s.get('state', 'not run')}" + ("" if s.get("state") != "done" else
+                                                                                         " with changed outputs"))
+        models, pairs = {}, {}
+        for x in lanes:
+            path, digest = self.recorded_model(L1, self.P["rounds"][0]["blocks"][x["block"] - 1])
+            u = json.loads((L1.out / "train" / f"{x['pair']}.json").read_text())
+            if Path(u["world_model"]).resolve() != Path(path).resolve():
+                raise StageError(f"{x['pair']} trained in {u['world_model']}, not M_1,{x['block']} {path}")
+            ra = Path(u["run_dir"]) / "run_args.json"
+            models[x["tag"]] = [u["world_model"], digest]
+            pairs[x["tag"]] = dict(U=x["pair"], run_args=str(ra), run_args_sha256=sha256(ra), U_policy_sha256=t18.trained_policy(L1, x["pair"]))
+        s = launch_settings(self.P, 1, [x["block"] for x in lanes], "F", {})
+        s.update(t32=dict(round=1, chain="OFF"), lanes=[dict(block=x["block"], seed=x["ppo_seed"], F=x["tag"], U=None) for x in lanes],
+                 runs={x["tag"]: x["run"] for x in lanes}, penalty_weight=OFF_PENALTY,
+                 off=dict(models=models, pairs=pairs, r1=str(L1.out), r1_manifest_sha256=sha256(L1.out / "launch_manifest.json"),
+                          penalty_on=L1.S("penalty_weight")))
+        return s
+
+    def off_pilot(self):
+        try:
+            s = self.off_settings()
+        except (StageError, OSError, ValueError, KeyError) as e:
+            note = f"round 1 has no verified M_1,k with a trained U_1,k to pair: {e}"
+            self.write_status("r1_off", state="skipped", note=note, fallbacks=[])
+            return "skipped", note
+        state, note = self.sub("r1_off", T32Off, s, self.paths)
+        self.off_readout()
+        return state, note
+
+    def trace_pilot(self):
+        """--traces on: U_1,k and F_1,k (round 1 trained) and OFF_1,k (r1_off trained), each re-derived and re-hashed."""
+        pol, L1 = {}, self.round1()
+        if (L1.status("train") or {}).get("state") == "done":
+            pol.update({a: (json.loads((L1.out / "train" / f"{a}.json").read_text())["policy"], t18.trained_policy(L1, a)) for a in L1.arms()})
+        if (self.out / "r1_off" / "launch_manifest.json").is_file():
+            LO = T32Off(self.out / "r1_off", root=self.root)
+            if (LO.status("train") or {}).get("state") == "done":
+                pol.update({a: (json.loads((LO.out / "train" / f"{a}.json").read_text())["policy"], t18.trained_policy(LO, a)) for a in LO.arms()})
+        planned = self.P["side"][1]["recordings"]
+        recs = [dict(x, policy=pol[x["tag"]][0], policy_sha256=pol[x["tag"]][1]) for x in planned if x["tag"] in pol]
+        missing = sorted({x["tag"] for x in planned} - set(pol))
+        if missing:
+            self.event("traces: policies not trained, not traced", "r1_traces", ", ".join(missing))
+        if not recs:
+            note = "no round-1 policy to trace"
+            self.write_status("r1_traces", state="skipped", note=note, fallbacks=[])
+            return "skipped", note
+        s = launch_settings(self.P, 1, [], "F", {})
+        s.update(t32=dict(round=1, chain="traces"), lanes=[], runs={}, traces=recs)
+        return self.sub("r1_traces", T32Traces, s, self.paths)
+
+    # ------------------------------------------------------------ the core protocol
     def run(self):
         gates, alive, self.ran, self.reports, stop = {}, [b["block"] for b in self.P["rounds"][0]["blocks"]], {}, set(), None
         for rd in self.P["rounds"]:
@@ -903,6 +1360,7 @@ class Protocol:
             self.ran[r] = list(alive)
             if r == 1:
                 state, note = self.sub("r1", T32Round, launch_settings(self.P, 1, alive, "U", {}), self.paths)
+                self.side()
                 if state == "gate_failed":
                     stop = f"STOP-GATE in round 1 (every block): {note}"
                     break
@@ -917,7 +1375,7 @@ class Protocol:
                         return self.finish(error=f"round {r} block {k}: {e}")
                     held = self.held_out_now()
                     nu, nf = f"r{r}_b{k}_U", f"r{r}_b{k}_F"
-                    state, note = self.sub(nu, T32Chain, launch_settings(self.P, r, [k], "U", held, ch["opt"]["U"]),
+                    state, note = self.sub(nu, T32Chain, launch_settings(self.P, r, [k], "U", held, ch["opt"]["U"], ch.get("cal")),
                                            dict(self.paths, start_policy=ch["U"][0], h24_model=ch["M"][0]),
                                            expect=dict(start_policy=ch["U"][1], h24_model=ch["M"][1]))
                     if state == "gate_failed":
@@ -941,12 +1399,30 @@ class Protocol:
 
     def finish(self, error=None, stop=None):
         done = error is None
+        self.halt = self.halt or (f"protocol stopped ({error})" if error else stop)
         costs = self.costs()
+        try:
+            rd = self.readouts()
+        except Exception as e:                       # noqa: BLE001  (completion.json is written whatever happens)
+            rd = dict(note=f"readouts not computed: {type(e).__name__}: {e}")
+        for k in ("R1", "R2", "R3"):
+            if k in rd and rd[k]["n_blocks"] < self.P["settings"]["blocks"]:
+                self.event(f"{k} on fewer blocks", "protocol", rd[k]["label"])
+        if self.status("r1_off") is None:
+            self.event("side launch not run", "r1_off", f"the protocol stopped before round 1 finished ({self.halt})")
+        try:
+            off = self.off_readout()
+        except Exception as e:                       # noqa: BLE001
+            off = dict(label=f"T29 descriptive pilot: NOT COMPUTED ({type(e).__name__}: {e})")
+        fb = self.fallbacks()
         rec = dict(complete=done, stopped_early=stop, problems=[error] if error else [], scored=sorted(self.ran),
-                   final_round=max(self.ran) if done else None, utc=now(), cost_totals=score.cost_totals(costs),
-                   stopped={k: c for k, c in costs.items() if c["state"] != "done"}, costs=costs)
-        (self.out / "completion.json").write_text(json.dumps(rec, indent=1))
-        print(f"[t32] {'COMPLETE' if done else 'NOT COMPLETE: ' + error}" + (f" (stopped early: {stop})" if stop else ""))
+                   final_round=max(self.ran, default=None) if done else None, utc=now(), cost_totals=score.cost_totals(costs),
+                   stopped={k: c for k, c in costs.items() if c["state"] != "done"}, costs=costs, fallbacks=fb, readouts=rd,
+                   off_pilot=off, side={s["name"]: (self.status(s["name"]) or {}).get("state", "not run") for s in self.P["side"]})
+        (self.out / "completion.json").write_text(json.dumps(rec, indent=1, default=float))
+        text = self.readout_text(rd, off, fb)
+        (self.out / "readout.txt").write_text(text)
+        print(text + f"[t32] {'COMPLETE' if done else 'NOT COMPLETE: ' + error}" + (f" (stopped early: {stop})" if stop else ""))
         return 1 if error else (3 if stop else 0)
 
 
@@ -958,16 +1434,20 @@ def start_real(P, lock, root=".", paths=None, rsl_root=None, resume=False, retry
             raise StageError(f"--resume: {out} has no t32_manifest.json")
         man = json.loads(mp.read_text())
         if json.dumps(man["plan"], sort_keys=True) != json.dumps(P, sort_keys=True) or \
-                any(man["lock"].get(k) != lock.get(k) for k in ("t28_sha256", "t28_root", "recipe", "t28")):
-            raise StageError("--resume: the settings or the T28 record (verify.json, T28's manifest, completion, verdict, "
-                             "report, recipe pass flag) differ from the launch's")
+                any(man["lock"].get(k) != lock.get(k) for k in ("t28_sha256", "t28_root", "recipe", "t28")) or \
+                man.get("paths", {}) != (paths or {}) or man.get("rsl_root") != rsl_root:
+            raise StageError("--resume: the settings, the input paths, rsl_rl_rwm or the T28 record (verify.json, T28's "
+                             "manifest, completion, verdict, report, recipe pass flag) differ from the launch's")
     else:
         if out.exists():
             raise StageError(f"{out} exists: T32 always starts in a fresh folder (or --resume the same plan)")
         (out / "status").mkdir(parents=True)
-        mp.write_text(json.dumps(dict(protocol=P["protocol"], created_utc=now(), lock=lock, plan=P), indent=1))
+        mp.write_text(json.dumps(dict(protocol=P["protocol"], created_utc=now(), lock=lock, plan=P, paths=paths or {},
+                                      rsl_root=rsl_root), indent=1))
         (out / "plan.txt").write_text(plan_text(P) + "\n")
     pr = Protocol(P, lock, root, paths, rsl_root, retry)
+    if resume:
+        pr.event("resume", "protocol", f"--resume of {out}" + (f" with --retry {retry}" if retry else ""))
     try:
         return pr.run()
     except StageError as e:                             # completion.json still records what every attempt spent
@@ -987,18 +1467,22 @@ def main(argv=None):
     p.add_argument("--approval", default=None, help="the approval record text (real mode)")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--retry", default=None, help="retry this stage of the first sub-launch that stopped on it")
-    p.add_argument("--recipe", choices=("S", "M"), default=None, help="[S] UNRESOLVED: T28's score decides")
-    p.add_argument("--rounds", type=int, default=None, help="[2]")
-    p.add_argument("--blocks", type=int, default=None, help="[3]")
-    p.add_argument("--update-rule", default=None, help="[warm] (cumulative: not implemented)")
-    p.add_argument("--shadow", action=argparse.BooleanOptionalAction, default=None, help="[yes]")
-    p.add_argument("--cal-degenerate", choices=CAL_MODES, default=None, help="[stop] UNRESOLVED: rounds >= 2 only")
-    p.add_argument("--ppo-iterations", type=int, default=None, help="[300]")
-    p.add_argument("--eval-seeds", type=lambda x: [int(v) for v in x.split(",")], default=None, help="[90,91]")
-    p.add_argument("--eval-envs", type=int, default=None, help="[32]")
-    p.add_argument("--eval-steps", type=int, default=None, help="[10000]")
-    p.add_argument("--friction", type=float, default=None, help="[0.30] shifted friction")
-    p.add_argument("--run-base", type=int, default=None, help="[6201]")
+    p.add_argument("--start-policy", default=None, help="H24A's policy file (real mode; default T18's registered path)")
+    p.add_argument("--rsl-root", default=None, help="the rsl_rl_rwm checkout training imports (default <root>/../rsl_rl_rwm)")
+    d = f"{DECISION}"
+    p.add_argument("--recipe", choices=("S", "M"), default=None, help=f"[M] {d} (T28: arms.M.passes)")
+    p.add_argument("--rounds", type=int, default=None, help=f"[2] {d}")
+    p.add_argument("--blocks", type=int, default=None, help=f"[3] {d} (fresh)")
+    p.add_argument("--update-rule", default=None, help=f"[warm] {d} (cumulative: not implemented)")
+    p.add_argument("--shadow", action=argparse.BooleanOptionalAction, default=None, help=f"[yes] {d}: matched frozen collections")
+    p.add_argument("--cal-degenerate", choices=CAL_MODES, default=None, help=f"[reuse-previous] {d}: rounds >= 2, valid zero-fall case only")
+    p.add_argument("--traces", choices=("off", "on"), default=None, help="[off] NOT decided: round-1 policy traces")
+    p.add_argument("--ppo-iterations", type=int, default=None, help="[300] inherited default")
+    p.add_argument("--eval-seeds", type=lambda x: [int(v) for v in x.split(",")], default=None, help="[90,91] inherited default")
+    p.add_argument("--eval-envs", type=int, default=None, help="[32] inherited default")
+    p.add_argument("--eval-steps", type=int, default=None, help="[10000] inherited default")
+    p.add_argument("--friction", type=float, default=None, help="[0.30] inherited default: shifted friction")
+    p.add_argument("--run-base", type=int, default=None, help="[6201] inherited default")
     for k in SEED_KEYS:
         p.add_argument(f"--{k.replace('_', '-')}", type=rounds_list, default=None, help="rounds separated by ';' (see docstring)")
     a = p.parse_args(argv)
@@ -1028,7 +1512,8 @@ def main(argv=None):
             (out / "plan.txt").write_text(text + "\n")
             print("[t32] DRY RUN: nothing runs; no GPU code is imported or called\n" + text + f"\n[t32] plan written to {out}")
             return 0
-        return start_real(P, lock, resume=a.resume, retry=a.retry)
+        paths = dict(start_policy=a.start_policy) if a.start_policy else {}
+        return start_real(P, lock, paths=paths, rsl_root=a.rsl_root, resume=a.resume, retry=a.retry)
     except StageError as e:
         print(f"[t32] ERROR: {e}")
         return 2
