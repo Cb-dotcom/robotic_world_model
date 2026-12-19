@@ -4,9 +4,10 @@ nominal retention without a x0.30 cost? DRAFT 19 Dec 2026 (design: Charbel, deci
 Protocol and frozen rule: CoGaR/t29_confirm/PROTOCOL.md; scorer analysis/go2_t29_score.py (rule_sha256()).
 
 Six paired blocks, one existing first-round Mixed world model each (T28's three Mixed refits r1M-r3M and T32 round 1's
-r1M-r3M, recalibrated): in block k, ON_k (uncertainty_penalty_weight -1.0: envs/base.py adds weight x u x step_dt to the
-imagined reward, u = ensemble std summed over state dims, rsl_rl_rwm 6b4eaf6ed352 sets the weight) and OFF_k (0.0: the
-term is zero) both PPO from unchanged H24A (c9602925006d) with its saved Adam state and learning rate (T28's registered
+r1M-r3M, recalibrated): in block k, ON_k (uncertainty_penalty_weight -1.0: e1_train.py --penalty-weight sets
+environment_config.uncertainty_penalty_weight, train.py passes it to the env, envs/base.py:262-265 adds weight x u x
+step_dt (0.02 s, configs/base_cfg.py) to the imagined reward, u = std over ensemble heads summed over state dims,
+rsl_rl_rwm 6b4eaf6ed352 system_dynamics.py:126) and OFF_k (0.0: the term is zero) both PPO from unchanged H24A (c9602925006d) with its saved Adam state and learning rate (T28's registered
 H24A optimizer: iteration 4298, 6000 Adam steps, lr 2.562891e-04, checked as T28 does), the block's model file, fresh PPO
 seed s_k shared by ON_k and OFF_k, 300 updates, T16's reset bank and startup share, s2 reward contract. Every policy and
 START (unchanged H24A) is evaluated on fresh seeds 92 + 93 at x0.30 and nominal, 10 s commands, 32 envs x 10,000 steps,
