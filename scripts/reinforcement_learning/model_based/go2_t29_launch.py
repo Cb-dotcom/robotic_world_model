@@ -288,8 +288,8 @@ def first_rollout_problems(on_rows, off_rows, rtol=ROLLOUT_RTOL):
 
 def realized_penalty(rows, weight, updates, step_dt=STEP_DT):
     """(problems, record): the penalty each lane actually paid, from its per-update log."""
-    u = [float(r[U_KEY]) for r in rows if U_KEY in r]
-    pen = [float(r[PEN_KEY]) for r in rows if PEN_KEY in r]
+    num = lambda key: [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+    u, pen = num(U_KEY), num(PEN_KEY)                  # a non-scalar value is not counted: the update count check names it
     p = [] if len(u) == updates else [f"{len(u)} logged {U_KEY} values for {updates} updates"]
     if not u or min(u) <= 0:
         p.append("disagreement u is not positive")

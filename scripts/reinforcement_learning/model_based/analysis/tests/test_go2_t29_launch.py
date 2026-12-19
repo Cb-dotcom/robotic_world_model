@@ -391,6 +391,7 @@ def test_rollout_tolerance_and_history_parsing(tmp_path, monkeypatch):
     assert L.first_rollout_problems(rows(), rows(first={"Imagination/epistemic_uncertainty": 0.2 * 1.002}))[0]
     ok_first = rows(first={"Imagination/uncertainty": 0.0})                # no imagined episode ended before update 1
     assert L.realized_penalty(ok_first, -1.0, 300)[0] == []
+    assert "299 logged" in L.realized_penalty(rows(first={"Imagination/epistemic_uncertainty": {"_type": "histogram"}}), -1.0, 300)[0][0]
     assert L.first_rollout_problems([], rows())[0] == ["no logged update"]
     lc, P, root, _ = launch(tmp_path, monkeypatch)
     (lc.out / "train").mkdir()
