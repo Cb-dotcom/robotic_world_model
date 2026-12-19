@@ -14,6 +14,18 @@ import go2_cmd_exposure as ce  # noqa: E402
 from test_cmd_transitions import CASE, roll  # noqa: E402
 
 
+@pytest.mark.parametrize("phase,lower,upper", [("start", 35, 255), ("change", 20, 165)])
+def test_review_windows_use_open_left_closed_right_at_50_hz(phase, lower, upper):
+    for step in range(1, 501):
+        acc = ce.new()
+        ce.add(acc, phase, step * 0.02, True, 0.02)
+        assert acc["window"]["falls"] == int(lower < step <= upper)
+        assert acc["within_100_steps"][phase] == int(step <= 100)
+        assert sum(acc["exposure"][phase]) == pytest.approx(step * .02)
+        bins = [0, 25, 50, 100, 165, 255, 500, 1000]
+        assert acc["falls"][phase] == [int(a < step <= b) for a, b in zip(bins, bins[1:])]
+
+
 def write_cell(folder, s, resampling=(10.0, 10.0)):
     folder.mkdir(parents=True)
     with open(folder / "episodes.csv", "w", newline="") as f:

@@ -49,13 +49,20 @@ def new():
 
 def add(acc, phase, L, fall, dt):
     """One phase segment of length L s; fall at its end."""
+    # L is an integer number of simulation steps. Keep exposure continuous
+    # and classify events by step so exact (a, b] edges survive e.g. 35 * .02.
+    step = round(L / dt)
+
+    def in_interval(a, b):
+        return math.floor(a / dt + 1e-9) < step <= math.floor(b / dt + 1e-9)
+
     for j, (a, b) in enumerate(zip(BINS_S[:-1], BINS_S[1:])):
         acc["exposure"][phase][j] += clip(L, a, b)
-        acc["falls"][phase][j] += bool(fall and a < L <= b)
+        acc["falls"][phase][j] += bool(fall and in_interval(a, b))
     w0, w1 = WINDOWS[phase]
     acc["window"]["exposure_s"] += clip(L, w0, w1)
-    acc["window"]["falls"] += bool(fall and w0 < L <= w1)
-    acc["within_100_steps"][phase] += bool(fall and L <= 100 * dt + 1e-9)
+    acc["window"]["falls"] += bool(fall and in_interval(w0, w1))
+    acc["within_100_steps"][phase] += bool(fall and step <= 100)
 
 
 def cell(folder, acc, problems):
