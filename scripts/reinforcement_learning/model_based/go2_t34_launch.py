@@ -68,7 +68,7 @@ KEEP = ("friction", "envs_record", "refit_forecast", "refit_eligible_forecast", 
         "startup_share_tolerance")
 SETTINGS = {k: t28.SETTINGS[k] for k in KEEP}
 SETTINGS.update(blocks=[{k: b[k] for k in ("block", "source", "refit_seed")} for b in C_BLOCKS],
-                ppo_seeds=[9400 + b["block"] for b in C_BLOCKS], eval_seeds=[94, 95], run_base=6401)
+                ppo_seeds=[9400 + b["block"] for b in C_BLOCKS], eval_seeds=[94, 95], run_base=6501)          # 6501-6518; 6401-6412 are T29's
 ARCHIVED_REFIT_SEEDS = {b["block"]: b["refit_seed"] for b in C_BLOCKS}
 # everything T32 registered on top of T28's reserved sets (its decided defaults: 2 rounds x 3 blocks, traces, OFF lanes)
 _T32 = t32.config()
@@ -76,7 +76,11 @@ _flat = lambda k: {x for row in _T32[k] for x in row}
 RESERVED_PPO_SEEDS = t32.RESERVED_PPO_SEEDS | _flat("ppo_seeds")
 RESERVED_SEEDS = t32.RESERVED_SEEDS | {x for k in t32.REC_KINDS.values() for x in _flat(k)} | _flat("trace_seeds")
 EVAL_USED = t32.EVAL_USED | set(_T32["eval_seeds"])
-RESERVED_RUNS = t32.RESERVED_RUNS | set(range(6201, 6216)) | set(range(6301, 6304))
+# T29 (#25, t29-confirm 0a3f861, not merged here): PPO seeds 2901-2906, runs 6401-6412, eval seeds 92 + 93
+T29 = dict(ppo=set(range(2901, 2907)), runs=set(range(6401, 6413)), eval={92, 93})
+RESERVED_PPO_SEEDS |= T29["ppo"]
+EVAL_USED |= T29["eval"]
+RESERVED_RUNS = t32.RESERVED_RUNS | set(range(6201, 6216)) | set(range(6301, 6304)) | T29["runs"]
 FIT_KEYS = ("eligible_forecast", "startup_forecast", "num_mini_batches", "mini_batch_size", "max_grad_norm", "script_sha256",
             "event_weight", "init_sha256", "norm_sha256", "forecast", "iterations", "lr", "seed")    # T28's + the seed
 # measured stage rates (s per unit): T28 on a lightly loaded GPU (low) and T32 on the shared GPU (high), coordinator 19 Dec

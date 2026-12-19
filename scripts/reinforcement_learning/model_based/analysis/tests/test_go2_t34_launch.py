@@ -38,7 +38,7 @@ def test_dry_run_plan_counts_and_budget(tmp_path, capsys):
     P = L.plan(None, tmp_path / "p")
     assert len(P["blocks"]) == N and [b["seed"] for b in P["blocks"]] == list(range(9401, 9407))
     lanes = [x for b in P["blocks"] for x in b["lanes"]]
-    assert len(lanes) == 18 and sorted(x["run"] for x in lanes) == list(range(6401, 6419))
+    assert len(lanes) == 18 and sorted(x["run"] for x in lanes) == list(range(6501, 6519))
     assert [x["arm"] for x in P["blocks"][0]["lanes"]] == ["A", "B", "C"] and {x["ppo_seed"] for x in P["blocks"][2]["lanes"]} == {9403}
     assert [b["refit"]["seed"] for b in P["blocks"]] == [55, 56, 57, 311, 312, 313]
     assert P["cells"] == 76 == len(P["start_cells"]) + sum(len(x["cells"]) for x in lanes)
@@ -67,7 +67,8 @@ def test_dry_run_plan_counts_and_budget(tmp_path, capsys):
     (dict(ppo_seeds=[9401] * 6), "PPO seeds"), (dict(ppo_seeds=[9401, 9402]), "PPO seeds"),
     (dict(eval_seeds=[90, 91]), "evaluation seeds"), (dict(eval_seeds=[80, 95]), "evaluation seeds"),
     (dict(eval_seeds=[94]), "evaluation seeds"), (dict(eval_seeds=[3051, 95]), "evaluation seeds"),   # a T32 trace seed
-    (dict(run_base=6201), "reuse"), (dict(run_base=5801), "reuse"), (dict(ppo_iterations=200), "300 PPO"),
+    (dict(run_base=6201), "reuse"), (dict(run_base=6401), "reuse"), (dict(run_base=6410), "reuse"),
+    (dict(eval_seeds=[92, 93]), "evaluation seeds"), (dict(ppo_seeds=[2901, 9402, 9403, 9404, 9405, 9406]), "PPO seeds"), (dict(run_base=5801), "reuse"), (dict(ppo_iterations=200), "300 PPO"),
     (dict(eval_frictions=[0.3]), "friction")])
 def test_guards(tmp_path, bad, match):
     with pytest.raises(L.StageError, match=match):
