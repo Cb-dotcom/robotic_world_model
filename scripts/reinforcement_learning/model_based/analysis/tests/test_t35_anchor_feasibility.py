@@ -59,3 +59,11 @@ def test_refuses_existing_output_and_bad_pins(tmp_path):
     rc = t.main(["--t23", str(tmp_path / "logs/p2/a"), "--t28", str(tmp_path / "logs/p2/b"), "--start", str(f),
                  "--h24", str(f), "--norm", str(f), "--out", str(tmp_path)])
     assert rc == 2
+
+
+def test_worktree_of_keeps_the_worktree_when_logs_p2_is_a_symlink(tmp_path):
+    main, wt = tmp_path / "main", tmp_path / "wt" / "t23"
+    (main / "logs" / "p2" / "study").mkdir(parents=True)
+    (wt / "logs").mkdir(parents=True)
+    (wt / "logs" / "p2").symlink_to(main / "logs" / "p2")
+    assert t.worktree_of(wt / "logs" / "p2" / "study") == wt

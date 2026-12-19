@@ -162,7 +162,7 @@ def decide(names, D, lab, sel_share):
 # ----------------------------------------------------------------------------- inputs (torch from here on)
 
 def worktree_of(out):
-    s = str(Path(out).resolve())
+    s = str(Path(out).absolute())                        # not resolve(): <worktree>/logs/p2 is a symlink to the main clone
     need("/logs/" in s, f"{out}: expected a study folder under <worktree>/logs/...")
     return Path(s.split("/logs/")[0])
 
