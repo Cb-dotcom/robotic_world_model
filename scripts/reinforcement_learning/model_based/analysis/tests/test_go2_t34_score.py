@@ -1,6 +1,7 @@
-"""T34 verdict: B and C under T28's arm rule unchanged (checked against go2_t28_score.arm_verdict), the fresh-data contrast
-C vs B as #19's comparison with B in the reference slot, the readout labels in their fixed order, INCOMPLETE on a missing
-cell, and the bar guard."""
+"""T34 verdict (rule v2): the statistical verdict from the three paired #19 comparisons (C vs A, B vs A, C vs B) in
+their fixed order, practical success vs START reported apart and never changing the verdict, T28's arm rule unchanged in
+the practical part (checked against go2_t28_score.arm_verdict), C vs B with B in the reference slot, INCOMPLETE on a
+missing cell, the bar guard and the pinned rule sha256."""
 import copy
 import json
 import sys
@@ -32,14 +33,17 @@ def v(**kw):
 
 
 @pytest.mark.parametrize("kw, outcome, why", [
-    (dict(), "FRESH DATA ADDS VALUE", "C vs B at x0.30 IMPROVED"),                         # B = frozen-like, C at the floor
-    (dict(b=(1, 1, 1), c=(1, 1, 1)), "OLD DATA SUFFICES", "C vs B at x0.30 NOT IMPROVED"),  # equal counts never win
-    (dict(b=(0, 0, 0), c=(1, 1, 0)), "OLD DATA SUFFICES", "C vs B at x0.30 NOT IMPROVED"),
-    (dict(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2)), "RETENTION ONLY", "Old-data refit nominal retention LOST in 1"),
-    (dict(b=(2, 1, 1), c=(1, 1, 0)), "UNRESOLVED", "C vs B at x0.30 UNCLEAR"),               # a tie in one block
-    (dict(nom_c=(2, 12, 1)), "C NOT REPLICATED", "Mixed refit nominal retention LOST in 1"),
-    (dict(c=(8, 12, 9)), "C NOT REPLICATED", "Mixed refit vs Frozen at x0.30 NOT IMPROVED"),
-    (dict(edit={"B9402@0.3": dict(speed_ratio=0.5)}), "UNRESOLVED", "C vs B at x0.30 NOT INTERPRETABLE"),
+    (dict(), "FRESH DATA ADDS VALUE", "contrast Mixed refit vs Old-data refit at x0.30 IMPROVED"),
+    (dict(b=(1, 1, 1), c=(1, 1, 1)), "OLD DATA SUFFICES", "contrast Mixed refit vs Old-data refit at x0.30 NOT IMPROVED"),
+    (dict(b=(0, 0, 0), c=(1, 1, 0)), "OLD DATA SUFFICES", "old Old-data refit vs Frozen at x0.30 IMPROVED"),
+    (dict(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2)), "OLD DATA SUFFICES", "contrast"),   # retention is practical only
+    (dict(b=(2, 1, 1), c=(1, 1, 0)), "UNRESOLVED", "contrast Mixed refit vs Old-data refit at x0.30 UNCLEAR"),
+    (dict(b=(8, 0, 0), c=(1, 1, 1)), "UNRESOLVED", "old Old-data refit vs Frozen at x0.30 UNCLEAR"),   # contrast NOT IMPROVED
+    (dict(nom_c=(2, 12, 1)), "FRESH DATA ADDS VALUE", "control Mixed refit vs Frozen at x0.30 IMPROVED"),
+    (dict(start030=0), "FRESH DATA ADDS VALUE", "contrast"),                                  # C does not beat START
+    (dict(c=(8, 12, 9)), "C NOT REPLICATED", "control Mixed refit vs Frozen at x0.30 NOT IMPROVED"),
+    (dict(edit={"C9402@0.3": dict(speed_ratio=0.5)}), "C NOT REPLICATED", "control Mixed refit vs Frozen at x0.30 NOT INTERPRETABLE"),
+    (dict(edit={"B9402@0.3": dict(speed_ratio=0.5)}), "UNRESOLVED", "contrast Mixed refit vs Old-data refit at x0.30 NOT INTERPRETABLE"),
     (dict(b=(1, 1, 1), c=(1, 1, 1), edit={"B9401@0.3": dict(track_per_step=0.85)}), "UNRESOLVED", "NOT INTERPRETABLE")])
 def test_readout(kw, outcome, why):
     r = v(**kw)
@@ -47,9 +51,38 @@ def test_readout(kw, outcome, why):
     assert any(why in x for x in r["reasons"]), r["reasons"]
 
 
+def test_practical_is_separate_from_the_verdict():
+    """START-relative parts are reported, never decide: C below START's bar or losing retention keeps the outcome."""
+    base = v()
+    for kw in (dict(start030=0), dict(nom_c=(2, 12, 1)), dict(nom_b=(9, 12, 9))):
+        r = v(**kw)
+        assert r["outcome"] == base["outcome"] == "FRESH DATA ADDS VALUE"
+        assert {k: x["shifted"] for k, x in r["statistical"].items()} == {k: x["shifted"] for k, x in base["statistical"].items()}
+    p = v(start030=0)["practical"]
+    assert p["C"]["x030_vs_START"]["result"] == "NOT IMPROVED" and not p["C"]["t28_arm_rule"]["passes"]
+    assert v(nom_c=(2, 12, 1))["practical"]["C"]["lost_blocks"] == [9402]
+    r = v(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2))
+    assert r["practical"]["B_retention_only"] and not r["practical"]["B"]["t28_arm_rule"]["passes"]
+    assert not v()["practical"]["B_retention_only"]
+    assert v()["practical"]["A"]["x030_vs_START"]["result"] == "IMPROVED"          # A 8/13/7 vs START 21
+    t = sc.text(r, policies(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2)))
+    assert t.index("T34 OUTCOME: OLD DATA SUFFICES") < t.index("PRACTICAL vs START") and "B RETENTION ONLY: True" in t
+
+
+def test_rule_sha_is_pinned_and_covers_text_and_bar(monkeypatch, capsys):
+    h = sc.rule_sha256()
+    assert sc.main(["--rule-sha"]) == 0 and capsys.readouterr().out == f"T34 RULE sha256 {h}\n"
+    assert v()["rule_sha256"] == h
+    monkeypatch.setattr(sc, "RULE", sc.RULE + " ")
+    assert sc.rule_sha256() != h
+    monkeypatch.undo()
+    monkeypatch.setitem(sc.BAR["t19"]["shifted"], "gm_falls_ratio_max", 0.81)
+    assert sc.rule_sha256() != h
+
+
 def test_arm_rule_is_t28s_unchanged():
     """The same counts under go2_t28_score.arm_verdict (A in F's slot, the arm in S's) give the same parts."""
-    for kw in (dict(), dict(nom_b=(2, 12, 2)), dict(b=(30, 1, 1)), dict(start030=3), dict(edit={"B9401@0.3": dict(speed_ratio=0.5)})):
+    for kw in (dict(), dict(nom_b=(2, 12, 2)), dict(b=(30, 1, 1)), dict(start030=0), dict(edit={"B9401@0.3": dict(speed_ratio=0.5)})):
         p = policies(**kw)
         ours = sc.arm_verdict(p, BLOCKS, "B", sc.BAR)
         theirs = s28.arm_verdict(p, [dict(seed=b["seed"], F=b["A"], S=b["B"]) for b in BLOCKS], "S", s28.BAR)
@@ -74,6 +107,7 @@ def test_incomplete_and_guards():
     with pytest.raises(sc.BarInvalid, match="exposure"):
         sc.verdict(policies(edit={"C9401@0.3": dict(exposure_s=6400.0)}), BLOCKS, sc.BAR)
     for bad in (dict(sc.BAR, contrast=dict(sc.BAR["contrast"], reference="A")), dict(sc.BAR, readout=sc.BAR["readout"][::-1]),
+                dict(sc.BAR, comparisons=dict(sc.BAR["comparisons"], control=["C", "B"])),
                 dict(sc.BAR, t19=dict(sc.BAR["t19"], min_pairs=2))):
         with pytest.raises(sc.BarInvalid):
             sc.check_bar(bad)
