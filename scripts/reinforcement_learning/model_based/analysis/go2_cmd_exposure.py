@@ -44,7 +44,8 @@ def clip(L, a, b):
 def new():
     return dict(falls={p: [0] * (len(BINS_S) - 1) for p in ("start", "change")}, exposure={p: [0.0] * (len(BINS_S) - 1) for p in ("start", "change")},
                 window=dict(falls=0, exposure_s=0.0), episodes=0, falls_total=0, ambiguous=dict(episodes=0, falls=0, exposure_s=0.0),
-                within_100_steps=dict(summary_key=0, start=0, change=0), exposure_s=0.0)
+                within_100_steps=dict(summary_key=0, start=0, change=0), exposure_s=0.0,
+                transitions_observed=0, reconstructed_timeouts=0, start_fall_steps=[], change_fall_steps=[])
 
 
 def add(acc, phase, L, fall, dt):
@@ -74,7 +75,6 @@ def cell(folder, acc, problems):
     with open(folder / "episodes.csv", newline="") as f:
         rows = list(csv.DictReader(f))
     tmp, bad = new(), 0
-    tmp.setdefault("reconstructed_timeouts", 0)
     for r in rows:
         L, ss, fall = int(r["length"]), int(r["steps_since_cmd_change"]), r["fall"] == "True" and r["censored"] == "False"
         jump = float(r["last_cmd_jump"]) if r["last_cmd_jump"] not in ("", "nan", "NaN") else math.nan
@@ -94,8 +94,13 @@ def cell(folder, acc, problems):
                 continue
             add(tmp, "start", c * dt, False, dt)
             add(tmp, "change", ss * dt, fall, dt)
+            tmp["transitions_observed"] += 1
+            if fall:
+                tmp["change_fall_steps"].append(ss)
         elif L <= NO_CHANGE_MAX:
             add(tmp, "start", L * dt, fall, dt)
+            if fall:
+                tmp["start_fall_steps"].append(L)
         else:
             add(tmp, "start", 500 * dt, False, dt)
             tmp["ambiguous"]["episodes"] += 1
@@ -117,9 +122,8 @@ def merge(acc, x):
     for k in ("window", "ambiguous", "within_100_steps"):
         for kk in acc[k]:
             acc[k][kk] += x[k][kk]
-    for k in ("episodes", "falls_total", "exposure_s"):
+    for k in ("episodes", "falls_total", "exposure_s", "transitions_observed", "reconstructed_timeouts", "start_fall_steps", "change_fall_steps"):
         acc[k] += x[k]
-    acc["reconstructed_timeouts"] = acc.get("reconstructed_timeouts", 0) + x.get("reconstructed_timeouts", 0)
 
 
 def finish(acc):
