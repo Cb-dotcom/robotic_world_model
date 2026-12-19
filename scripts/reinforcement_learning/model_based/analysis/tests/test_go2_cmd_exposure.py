@@ -49,3 +49,26 @@ def test_another_schedule_is_reported_not_used(tmp_path):
     r = json.loads((tmp_path / "o" / "exposure.json").read_text())
     assert r["groups"] == {} and "not the 20 s / 10 s protocol" in r["problems"][0]
     assert ce.main(["--launch", str(tmp_path / "L"), "--out", str(tmp_path / "o")]) == 2
+
+
+def test_the_real_schedule_499_and_999_is_rebuilt_not_refused(tmp_path):
+    """The census pattern of the real T28 / T32 cells: timeouts recording the step-999 change, falls after 499."""
+    d = tmp_path / "L" / "eval" / "f100" / "U1_cmd10_s90"
+    d.mkdir(parents=True)
+    rows = [dict(length=1000, fall="False", censored="False", steps_since_cmd_change=1, last_cmd_jump=0.4),   # 499 + 999
+            dict(length=1000, fall="False", censored="False", steps_since_cmd_change=500, last_cmd_jump=0.3), # 500 + 1000 (done)
+            dict(length=700, fall="True", censored="False", steps_since_cmd_change=201, last_cmd_jump=0.5),
+            dict(length=300, fall="True", censored="False", steps_since_cmd_change=300, last_cmd_jump="nan")]
+    with open(d / "episodes.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    (d / "episodes_summary.json").write_text(json.dumps(dict(step_dt=0.02, episode_length_s=20.0, command_resampling_time_range_s=[10.0, 10.0],
+                                                             summary=dict(falls=2, falls_within_100_steps_of_cmd_change=0))))
+    assert ce.main(["--launch", str(tmp_path / "L"), "--out", str(tmp_path / "o")]) == 0
+    r = json.loads((tmp_path / "o" / "exposure.json").read_text())
+    g = r["groups"]["L:U1@f100"]
+    assert r["problems"] == [] and g["reconstructed_timeouts"] == 1
+    assert sum(g["exposure"]["change"]) == pytest.approx((501 + 500 + 201) * 0.02)
+    assert sum(g["exposure"]["start"]) == pytest.approx((499 + 500 + 499 + 300) * 0.02)
+    assert sum(g["falls"]["change"]) == 1 and sum(g["falls"]["start"]) == 1

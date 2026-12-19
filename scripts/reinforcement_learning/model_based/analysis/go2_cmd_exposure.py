@@ -6,8 +6,9 @@ What the archived cells hold (eval_episode_stats.py + episode_stats.py): one CSV
 fall / censored, steps_since_cmd_change (steps from the LAST xy-command change, or from the episode start if none) and
 last_cmd_jump (|xy jump| of that change, NaN if none); no per-step record, no yaw / heading command, no command vector.
 Why that is enough under the T28 / T32 protocol, and checked per cell: episodes are 20 s and commands resample every
-10 s (summary episode_length_s, command_resampling_time_range_s), so an episode has at most ONE mid-episode resample,
-at episode step 499-501; the 'last' change is then the only one. Per episode:
+10 s (summary episode_length_s, command_resampling_time_range_s). The real cells (census, 19 Dec) resample at steps
+499 and 999, or 500 and 1000: one mid-episode change with exposure after it, plus one at the end. When the end one is
+recorded (999) it hides the mid one, which is rebuilt at c - 500 for timeouts (LATE_STEPS). Per episode:
   change recorded (jump finite)  start phase [0, c) and change phase [0, L - c), c = L - steps_since in 490..510
                                  (outside: the cell breaks the assumption and is reported, not used)
   no change, L <= 501            start phase [0, L)
@@ -30,6 +31,10 @@ import sys
 BINS_S = (0.0, 0.5, 1.0, 2.0, 3.3, 5.1, 10.0, 20.0)
 WINDOWS = dict(start=(0.7, 5.1), change=(0.4, 3.3))          # review-2026-12-18 README, N1 (unverified claim)
 CHANGE_STEPS, NO_CHANGE_MAX = (490, 510), 501
+# Census of the real T28 / T32 cells (t36_cmd_census.py, 19 Dec): the timer resamples at episode steps 499 and 999 (most
+# episodes) or 500 and 1000 (the done step, not recorded). A timeout whose LAST recorded change is at 990-1000 therefore
+# hides its mid-episode change at c - 500; the late change leaves at most one step before the timeout and is not counted.
+LATE_STEPS, EPISODE_STEPS = (990, 1000), 1000
 
 
 def clip(L, a, b):
@@ -62,6 +67,7 @@ def cell(folder, acc, problems):
     with open(folder / "episodes.csv", newline="") as f:
         rows = list(csv.DictReader(f))
     tmp, bad = new(), 0
+    tmp.setdefault("reconstructed_timeouts", 0)
     for r in rows:
         L, ss, fall = int(r["length"]), int(r["steps_since_cmd_change"]), r["fall"] == "True" and r["censored"] == "False"
         jump = float(r["last_cmd_jump"]) if r["last_cmd_jump"] not in ("", "nan", "NaN") else math.nan
@@ -70,6 +76,12 @@ def cell(folder, acc, problems):
         tmp["falls_total"] += fall
         if not math.isnan(jump):
             c = L - ss
+            timeout = r["fall"] == "False" and r["censored"] == "False"
+            if timeout and L == EPISODE_STEPS and LATE_STEPS[0] <= c <= LATE_STEPS[1] and CHANGE_STEPS[0] <= c - 500 <= CHANGE_STEPS[1]:
+                add(tmp, "start", (c - 500) * dt, False, dt)
+                add(tmp, "change", (L - c + 500) * dt, False, dt)
+                tmp["reconstructed_timeouts"] += 1
+                continue
             if not CHANGE_STEPS[0] <= c <= CHANGE_STEPS[1]:
                 bad += 1
                 continue
@@ -100,6 +112,7 @@ def merge(acc, x):
             acc[k][kk] += x[k][kk]
     for k in ("episodes", "falls_total", "exposure_s"):
         acc[k] += x[k]
+    acc["reconstructed_timeouts"] = acc.get("reconstructed_timeouts", 0) + x.get("reconstructed_timeouts", 0)
 
 
 def finish(acc):
@@ -140,7 +153,8 @@ def main(argv=None):
     L = [f"CMD EXPOSURE ({len(groups)} tag-friction groups; bins {BINS_S} s; windows {WINDOWS})"]
     for k, v in list(res["pooled"].items()) + list(res["groups"].items()):
         L.append(f"{k}: {v['falls_total']} falls / {v['exposure_s']:.0f} s; after start {sum(v['falls']['start'])}, after change "
-                 f"{sum(v['falls']['change'])}, ambiguous {v['ambiguous']['falls']} ({v['ambiguous']['episodes']} episodes); in the review "
+                 f"{sum(v['falls']['change'])}, ambiguous {v['ambiguous']['falls']} ({v['ambiguous']['episodes']} episodes), timeouts with the 499 change rebuilt "
+                 f"{v.get('reconstructed_timeouts', 0)}; in the review "
                  f"windows {v['window']['falls']} falls = {v['window_share']['falls'] if v['window_share']['falls'] is not None else float('nan'):.2f} "
                  f"of falls vs {v['window_share']['exposure'] or float('nan'):.2f} of exposure; summary key <=100 steps "
                  f"{v['within_100_steps']['summary_key']} = start {v['within_100_steps']['start']} + change {v['within_100_steps']['change']}")
