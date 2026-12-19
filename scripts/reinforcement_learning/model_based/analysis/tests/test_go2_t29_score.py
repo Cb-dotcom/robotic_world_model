@@ -86,6 +86,18 @@ def test_x030_trade_off_and_guards():
     assert S.verdict(p, PAIRS)["outcome"] == "CONFIRMED"
 
 
+@pytest.mark.parametrize("key,bad,edge", [("speed_ratio", 0.79, 0.80), ("track_per_step", 0.889, 0.92 - 0.030)])
+@pytest.mark.parametrize("on_x,expected_at_edge", [(None, "CONFIRMED"), ([5, 6, 7, 5, 6, 8], "TRADE-OFF")])
+def test_off_only_shift_guard_precedes_cross_surface_verdict(key, bad, edge, on_x, expected_at_edge):
+    p = pol([0, 2, 4, 1, 2, 3], [5, 12, 17, 9, 10, 14], on_x=on_x)
+    p["OFF2903@0.3"][key] = bad
+    v = S.verdict(p, PAIRS)
+    assert v["primary"]["on_better"] and v["guards_ON"]["0.3"] and not v["guards"]["0.3"]
+    assert v["outcome"] == "ON BETTER AT NOMINAL, X0.30 NOT INTERPRETABLE"
+    p["OFF2903@0.3"][key] = edge
+    assert S.verdict(p, PAIRS)["outcome"] == expected_at_edge
+
+
 def test_partial_blocks_are_descriptive_and_exposure_must_match():
     p = pol([0, 2, 4, 1, 2, 3], [5, 12, 17, 9, 10, 14])
     del p["OFF2906@0.3"]

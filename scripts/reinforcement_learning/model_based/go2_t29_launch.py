@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -291,6 +292,13 @@ def realized_penalty(rows, weight, updates, step_dt=STEP_DT):
     num = lambda key: [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
     u, pen = num(U_KEY), num(PEN_KEY)                  # a non-scalar value is not counted: the update count check names it
     p = [] if len(u) == updates else [f"{len(u)} logged {U_KEY} values for {updates} updates"]
+    if len(pen) != updates:
+        p.append(f"{len(pen)} logged {PEN_KEY} values for {updates} updates")
+    # Ignore unrelated history entries. Each training update logs both scalars together.
+    if sum(U_KEY in row or PEN_KEY in row for row in rows) != updates:
+        p.append("expected one paired disagreement and penalty record per update")
+    if not all(math.isfinite(x) for x in u + pen):
+        p.append("non-finite disagreement or penalty")
     if not u or min(u) <= 0:
         p.append("disagreement u is not positive")
     if not pen:

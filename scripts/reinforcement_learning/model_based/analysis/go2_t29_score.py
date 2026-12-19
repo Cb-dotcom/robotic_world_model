@@ -152,8 +152,8 @@ def verdict(policies, pairs, n_planned=FROZEN["planned_blocks"]):
         outcome, why = "NOT COMPARABLE", f"unequal exposure {expo}"
     elif not guards[FN]:
         outcome, why = "NOT INTERPRETABLE", "a nominal movement guard missed"
-    elif prim["on_better"] and not guards_on[FS]:
-        outcome, why = "ON BETTER AT NOMINAL, X0.30 NOT INTERPRETABLE", "ON missed an x0.30 movement guard"
+    elif prim["on_better"] and not guards[FS]:
+        outcome, why = "ON BETTER AT NOMINAL, X0.30 NOT INTERPRETABLE", "at least one arm missed an x0.30 movement guard"
     elif prim["on_better"] and sec["off_better"]:
         outcome, why = "TRADE-OFF", "ON fewer nominal falls, OFF fewer x0.30 falls"
     elif prim["on_better"]:

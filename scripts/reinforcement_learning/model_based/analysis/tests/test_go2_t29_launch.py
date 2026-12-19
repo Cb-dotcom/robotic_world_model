@@ -383,6 +383,25 @@ def test_match_failures_are_named(tmp_path, monkeypatch, case, match):
     assert "MATCH: True" in (lc.out / "match" / "pair_OFF2901.log").read_text()
 
 
+@pytest.mark.parametrize("weight", [-1.0, 0.0])
+def test_penalty_requires_all_updates_and_paired_history(weight):
+    h = rows(pen=0.004 * weight)
+    assert not L.realized_penalty(h + [{"other": 1}], weight, 300)[0]
+    for row in h[1:]:
+        del row[L.PEN_KEY]
+    assert any("1 logged " + L.PEN_KEY in p for p in L.realized_penalty(h, weight, 300)[0])
+    h = rows(pen=0.004 * weight)
+    h.append({L.PEN_KEY: h[35].pop(L.PEN_KEY)})
+    assert any("paired" in p for p in L.realized_penalty(h, weight, 300)[0])
+
+
+@pytest.mark.parametrize("key,bad", [(L.U_KEY, float("inf")), (L.PEN_KEY, float("-inf"))])
+def test_penalty_rejects_non_finite_history(key, bad):
+    h = rows()
+    h[20][key] = bad
+    assert any("non-finite" in p for p in L.realized_penalty(h, -1.0, 300)[0])
+
+
 def test_rollout_tolerance_and_history_parsing(tmp_path, monkeypatch):
     p, rec = L.first_rollout_problems(rows(), rows(pen=0.0, first={"Imagination/epistemic_uncertainty": 0.2 * (1 + 5e-4),
                                                                    "Train/mean_episode_length": 850.0}))
