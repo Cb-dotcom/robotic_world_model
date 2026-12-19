@@ -221,6 +221,18 @@ def test_prereg_pin_is_a_sha256():
     assert len(t.PREREG_SHA) == 64 and int(t.PREREG_SHA, 16) >= 0
 
 
+def test_confidently_wrong_ignores_lane_composition(fakes):
+    """OFF-like lane: high u and large errors everywhere; ON-like lane: low u, small errors. Within each lane u is noise,
+    so the share must stay near 0.5 (a pooled threshold would give ~0, all high errors sitting at high u)."""
+    ws = []
+    for i, (u0, err) in enumerate(((0.3, 2.0), (0.15, 0.5), (0.3, 2.0))):
+        w = lane_w(60, 5, [2.0, 3.0, 4.0], err, 20 + i)
+        w["M"]["e"] += np.random.default_rng(i).normal(0, 1.0, w["M"]["e"].shape).astype(np.float32)
+        w["M"]["u"] = np.random.default_rng(10 + i).normal(u0, 0.01, w["M"]["u"].shape)
+        ws.append(w)
+    assert 0.35 < t.cw_block(ws)["tilt"]["cw_share"] < 0.65
+
+
 def test_oof_folds_are_by_episode():
     cl = np.array([f"e{i // 4}" for i in range(400)], dtype=object)
     f = t.folds_of(cl)

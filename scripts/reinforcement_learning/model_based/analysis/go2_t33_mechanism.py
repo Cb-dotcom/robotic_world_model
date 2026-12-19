@@ -20,7 +20,7 @@ from pathlib import Path                                                      # 
 
 import numpy as np                                                            # noqa: E402
 
-PREREG_SHA = "88683306fcd2aba51aa3a7bee5ce4879bcae90c821d5ef4105af573e852ed9f9"  # CoGaR/t33_mechanism/PREREG.md, 19 Dec 2026
+PREREG_SHA = "1c913d16ff95a2e12f148d37b8c8bb68f24637b75ff69f61ae4a1be11cab572e"  # CoGaR/t33_mechanism/PREREG.md, 19 Dec 2026
 OPT_SHA = "6be723b24e1e95a6a18ac1633627a82f5117cbe907513afbcac8bfc0cd985647"  # t32_optimism.py, frozen 18 Dec
 TILT_ENDPOINT_SHA = "7a5d6228879ec1af861d879520eb4bd8a3c8b3e99b8ee346535b18d6ead02fbf"
 NORM_PREFIX, FORBIDDEN = "379d11fc16f5", ("anymal", "t15", "holdout", "sealed")
@@ -453,7 +453,8 @@ def run_lane(lane, t31, L, model, h24, problems):
 # ----------------------------------------------------------------------------- block analyses
 
 def cw_block(ws):
-    """(5) Confidently wrong: rows = window x copy at h 16 under M, pooled over the block's lanes."""
+    """(5) Confidently wrong: rows = window x copy at h 16 under M, pooled over the block's lanes; low u and high error
+    are defined within each lane (its median u, its 90th-percentile error), so lane composition cannot drive the share."""
     k16 = HI[MAIN]
     E = ws[0]["M"]["u"].shape[1]
     rep = lambda a: np.repeat(a, E)
@@ -464,13 +465,14 @@ def cw_block(ws):
     copy = np.concatenate([np.tile(np.arange(E), len(w["cluster"])) for w in ws])
     comps = dict(tilt=lambda w: np.abs(w["M"]["e"][:, :, k16]), ori=lambda w: w["M"]["ori"][:, :, k16],
                  ang=lambda w: w["M"]["ang"][:, :, k16], lin=lambda w: w["M"]["lin"][:, :, k16])
-    low, low_s = u < np.median(u), s < np.median(s)
+    cut = lambda v, q: np.concatenate([np.full((lane == i).sum(), np.percentile(v[lane == i], q)) for i in range(len(ws))])
+    low, low_s = u < cut(u, LOW_Q), s < cut(s, LOW_Q)
     ru = auc_prep(u)
     C, inv = draw(cl, np.random.default_rng(SEED))
     out = {}
     for c, fn in comps.items():
         e = np.concatenate([np.asarray(fn(w), np.float64).ravel() for w in ws])
-        hi = e > np.percentile(e, HIGH_Q)
+        hi = e > cut(e, HIGH_Q)
         if not hi.any():
             out[c] = dict(insufficient="no error above the 90th percentile (ties)")
             continue
@@ -488,9 +490,10 @@ def cw_block(ws):
 
 def ranking_block(ws):
     """(6) Out-of-fold AUROC of B, B + log u1, B + log u16m for large h-16 errors (and fall approach if supported)."""
-    F = np.column_stack([np.concatenate([w[c] for w in ws]) for c in B_COLS] +
+    lane = np.concatenate([np.full(len(w["cluster"]), i) for i, w in enumerate(ws)])
+    F = np.column_stack([np.concatenate([w[c] for w in ws]) for c in B_COLS] + [(lane == i).astype(np.float64) for i in (1, 2)] +
                         [np.log(np.concatenate([w["M"][c] for w in ws])) for c in ("u1", "u16m")])
-    nb = len(B_COLS)
+    nb = len(B_COLS) + 2                                                      # + lane indicators (policy identity)
     sets = dict(B=list(range(nb)), B_u1=list(range(nb + 1)), B_u16m=list(range(nb)) + [nb + 1])
     cl = np.concatenate([w["cluster"] for w in ws])
     targets = dict(tilt=np.abs(np.concatenate([werr(w, "M") for w in ws])),
