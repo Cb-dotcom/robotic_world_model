@@ -1,0 +1,51 @@
+"""go2_cmd_exposure.py on cells written by the real EpisodeStats from a synthetic 20 s / 10 s rollout: the CSV-only
+reading agrees with the complete interval log (cmd_transitions) wherever the CSV can tell, and keeps the rest apart."""
+import csv
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+AN = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(AN), str(AN / "tests")]
+import cmd_transitions as ct  # noqa: E402
+import go2_cmd_exposure as ce  # noqa: E402
+from test_cmd_transitions import CASE, roll  # noqa: E402
+
+
+def write_cell(folder, s, resampling=(10.0, 10.0)):
+    folder.mkdir(parents=True)
+    with open(folder / "episodes.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(s.episodes[0].keys()))
+        w.writeheader()
+        w.writerows(s.episodes)
+    (folder / "episodes_summary.json").write_text(json.dumps(dict(step_dt=0.02, episode_length_s=20.0, command_resampling_time_range_s=list(resampling),
+                                                                  summary=s.summary()), default=float))
+
+
+def test_csv_reading_matches_the_full_log_and_flags_the_invisible_resample(tmp_path):
+    s = roll(ct.LoggingEpisodeStats, **CASE)
+    write_cell(tmp_path / "L" / "eval" / "f100" / "U1_cmd10_s90", s)
+    assert ce.main(["--launch", str(tmp_path / "L"), "--out", str(tmp_path / "o")]) == 0
+    r = json.loads((tmp_path / "o" / "exposure.json").read_text())
+    g = r["groups"]["L:U1@f100"]
+    rows = s.cmdlog.rows
+    truth = {k: sum(x["end"] == "fall" and x["kind"] == k for x in rows) for k in ("episode_start", "resample")}
+    assert sum(g["falls"]["start"]) == truth["episode_start"] and sum(g["falls"]["change"]) == truth["resample"]
+    assert g["falls_total"] == 6 and r["problems"] == []
+    amb = [e for e in s.episodes if e["env"] == 3 and e["length"] > 501]          # the standing env: resample invisible
+    assert g["ambiguous"]["episodes"] == len(amb) > 0
+    expo = sum(x["length_steps"] for x in rows if x["kind"] == "resample" and x["env"] != 3) * 0.02
+    assert sum(g["exposure"]["change"]) == pytest.approx(expo)
+    w = g["within_100_steps"]
+    assert w["summary_key"] == w["start"] + w["change"] and w["start"] >= 1      # the key counts start falls too
+
+
+def test_another_schedule_is_reported_not_used(tmp_path):
+    s = roll(ct.LoggingEpisodeStats, **CASE)
+    write_cell(tmp_path / "L" / "eval" / "f030" / "F1_cmd10_s90", s, resampling=(4.0, 4.0))
+    assert ce.main(["--launch", str(tmp_path / "L"), "--out", str(tmp_path / "o")]) == 0
+    r = json.loads((tmp_path / "o" / "exposure.json").read_text())
+    assert r["groups"] == {} and "not the 20 s / 10 s protocol" in r["problems"][0]
+    assert ce.main(["--launch", str(tmp_path / "L"), "--out", str(tmp_path / "o")]) == 2
