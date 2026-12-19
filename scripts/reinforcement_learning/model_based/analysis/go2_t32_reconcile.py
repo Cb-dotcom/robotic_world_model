@@ -323,8 +323,7 @@ def checkpoints(X, cells):
                   "run_args model sha": g("world_model_checkpoint", "sha256") == model[1],
                   "run_args start sha": g("initial_policy_checkpoint", "sha256") == start[1],
                   "run_args seed": ra.get("seed") == x["seed"],
-                  "run_args penalty": g("resolved_config", "environment_config", "uncertainty_penalty_weight") == x["penalty"],
-                  "logged iterations": t.get("logged_iterations", UPDATES) == UPDATES}
+                  "run_args penalty": g("resolved_config", "environment_config", "uncertainty_penalty_weight") == x["penalty"]}         # iteration count: optimizer() reads the log ("logged_iterations" counts startup-share lines)
         X.P += [f"lane {x['tag']}: {n}" for n, ok in checks.items() if not ok]
         pols.append(dict(x, policy=t["policy"], policy_sha256=got, start_sha256=start[1], model_sha256=model[1], checks=checks))
     for rd in X.plan["rounds"][1:]:
