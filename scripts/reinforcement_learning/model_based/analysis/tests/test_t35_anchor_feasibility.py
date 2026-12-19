@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import t35_anchor_feasibility as t  # noqa: E402
@@ -67,3 +68,24 @@ def test_worktree_of_keeps_the_worktree_when_logs_p2_is_a_symlink(tmp_path):
     (wt / "logs").mkdir(parents=True)
     (wt / "logs" / "p2").symlink_to(main / "logs" / "p2")
     assert t.worktree_of(wt / "logs" / "p2" / "study") == wt
+
+
+@pytest.mark.parametrize("hi,other,key", [(0.7, 0.6, "P2"), (0.42, 0.32, "P2"), (0.7, 0.65, "P3"), (0.86, 0.81, "P3")])
+def test_a_margin_exactly_at_the_threshold_qualifies(hi, other, key):
+    a = dict(D_hi=hi, D_all=other if key == "P2" else 0.0, D_cue=other if key == "P3" else 0.0)
+    assert t.criteria(a, 14, 0.5)[key]
+    a = dict(D_hi=hi - 0.005, D_all=a["D_all"], D_cue=a["D_cue"])               # one AUROC step short
+    assert not t.criteria(a, 14, 0.5)[key]
+
+
+def test_exploratory_never_changes_the_verdict():
+    lab = t.labels()
+    names = list(lab)
+    rng = np.random.default_rng(0)
+    drift, u, cue = rng.random((15, 200)), rng.random(200), rng.random(200)
+    D = t.gate_means(drift, u, cue)
+    before = t.decide(names, D, lab, 0.2)
+    e = t.exploratory(names, D, lab, drift, u)
+    assert t.decide(names, D, lab, 0.2) == before
+    assert e["within_study"]["pairs"] == 2 * 4 + 3 * 6 and e["within_study_arm"]["pairs"] == 2 + 2 + 2
+    assert np.allclose(e["D_bot"], drift[:, u <= np.quantile(u, 0.2)].mean(1))

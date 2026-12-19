@@ -51,6 +51,7 @@ LANES = dict(
              M8001=("mixed", 2, 1), M8002=("mixed", 3, 1), M8003=("mixed", 1, 0)))
 Q, ROW0, STRIDE = 0.20, 33, 5
 RULE = dict(P1=0.80, P2=0.10, P3=0.05, P4=14, C1=0.50)
+TOL = 1e-9    # AUROC steps are 1 / (2 x 5 x 10) = 0.005: a margin exactly at a threshold (0.7 - 0.6 = 0.0999...) qualifies
 
 
 class Refused(Exception):
@@ -141,14 +142,38 @@ def gate_means(drift, u, cue, q=Q):
     return dict(D_hi=drift[:, hi].mean(1), D_lo=drift[:, ~hi].mean(1), D_all=drift.mean(1), D_cue=drift[:, top].mean(1))
 
 
+def criteria(a, conc, sel_share):
+    """The registered rule on the AUROCs a, the within-arm concordance and the x0.30 share (threshold ties qualify)."""
+    return dict(P1=a["D_hi"] >= RULE["P1"] - TOL, P2=a["D_hi"] - a["D_all"] >= RULE["P2"] - TOL,
+                P3=a["D_hi"] - a["D_cue"] >= RULE["P3"] - TOL, P4=conc >= RULE["P4"], C1=sel_share <= RULE["C1"] + TOL)
+
+
+def exploratory(names, D, lab, drift, u, q=Q):
+    """Not part of the rule; never changes the verdict. (a) the inverse gate as candidates.md describes it, the bottom
+    20 % u rows (the registered D_lo is the remaining 80 %); (b) damaged > kept concordance of D_hi only inside a study
+    (T23 and T28 differ in eval seeds and bar), and inside study and arm; (c) POST-HOC (19 Dec, after the registered
+    KILL, from the printed table): the share of drift on high-u rows, D_hi / D_lo, with its exact null."""
+    dmg = np.array([lab[n]["damaged"] for n in names])
+    study, arm = [lab[n]["study"] for n in names], [lab[n]["arm"] for n in names]
+    bot = drift[:, u <= np.quantile(u, q)].mean(1)
+    ratio = D["D_hi"] / D["D_lo"]
+    within = lambda v, key: concordance(v, dmg, key)
+    sa = [f"{s}/{x}" for s, x in zip(study, arm)]
+    return dict(D_bot=bot.tolist(), auroc_D_bot=auroc(bot[dmg], bot[~dmg]), auroc_D_lo_registered=auroc(D["D_lo"][dmg], D["D_lo"][~dmg]),
+                within_study=dict(zip(("concordance", "pairs"), within(D["D_hi"], study))),
+                within_study_arm=dict(zip(("concordance", "pairs"), within(D["D_hi"], sa))),
+                posthoc_ratio=dict(values=ratio.tolist(), auroc=auroc(ratio[dmg], ratio[~dmg]), null_p=null_auroc(ratio, dmg),
+                                   within_arm=dict(zip(("concordance", "pairs"), within(ratio, arm))),
+                                   within_study=dict(zip(("concordance", "pairs"), within(ratio, study)))))
+
+
 def decide(names, D, lab, sel_share):
     """Fixed rule on the per-policy gate means D (dict of arrays aligned with names) and the x0.30 selectivity share."""
     dmg = np.array([lab[n]["damaged"] for n in names])
     arm = [lab[n]["arm"] for n in names]
     a = {k: auroc(v[dmg], v[~dmg]) for k, v in D.items()}
     conc, pairs = concordance(D["D_hi"], dmg, arm)
-    crit = dict(P1=a["D_hi"] >= RULE["P1"], P2=a["D_hi"] - a["D_all"] >= RULE["P2"],
-                P3=a["D_hi"] - a["D_cue"] >= RULE["P3"], P4=conc >= RULE["P4"], C1=sel_share <= RULE["C1"])
+    crit = criteria(a, conc, sel_share)
     nom = [lab[n]["nominal"] for n in names]
     x30 = [lab[n]["x030"] for n in names]
     return dict(verdict="PASS" if all(crit.values()) else "KILL", failed=[k for k, ok in crit.items() if not ok],
@@ -228,6 +253,7 @@ def run(a):
     D = gate_means(drift, u, cue)
     sel = float((np.concatenate([r["u"] for r in x30]) >= np.quantile(u, 1 - Q)).mean())
     res = decide(names, D, labels(), sel)
+    res["exploratory"] = exploratory(names, D, labels(), drift, u)
     res.update(rule=RULE, q=Q, rows_nominal=int(len(u)), rows_x030=int(sum(len(r["u"]) for r in x30)),
                start_action_err=err, u_quantiles_nominal=np.quantile(u, [.5, .8, .95]).tolist(),
                policies={n: dict(path=str(pols[n]), **labels()[n], **{k: float(v[i]) for k, v in D.items()})
@@ -242,6 +268,14 @@ def run(a):
              "policy | damaged | nominal | x0.30 | D_hi | D_lo | D_all | D_cue"]
     lines += [f"{n} | {p['damaged']} | {p['nominal']} | {p['x030']} | {p['D_hi']:.4g} | {p['D_lo']:.4g} | {p['D_all']:.4g} | "
               f"{p['D_cue']:.4g}" for n, p in res["policies"].items()]
+    e = res["exploratory"]
+    lines += [f"EXPLORATORY (not the rule): AUROC D_lo (registered inverse, other 80 %) {e['auroc_D_lo_registered']:.3f} | "
+              f"D_bot (bottom 20 %) {e['auroc_D_bot']:.3f}; D_hi within study {e['within_study']['concordance']:.1f}/"
+              f"{e['within_study']['pairs']}, within study and arm {e['within_study_arm']['concordance']:.1f}/{e['within_study_arm']['pairs']}",
+              f"POST-HOC (after the KILL): D_hi/D_lo AUROC {e['posthoc_ratio']['auroc']:.3f}, exact null p "
+              f"{e['posthoc_ratio']['null_p']:.4f}, within arm {e['posthoc_ratio']['within_arm']['concordance']:.1f}/"
+              f"{e['posthoc_ratio']['within_arm']['pairs']}, within study {e['posthoc_ratio']['within_study']['concordance']:.1f}/"
+              f"{e['posthoc_ratio']['within_study']['pairs']}; a hypothesis for a fresh set, not evidence"]
     (out / "anchor.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
