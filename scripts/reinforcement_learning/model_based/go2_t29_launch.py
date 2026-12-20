@@ -382,13 +382,16 @@ class T29Confirm(t32.T32Shadow):
             raise StageError(f"{arm}: the log names {len(runs)} wandb offline runs, expected 1")
         return wandb_rows(runs[0] if Path(runs[0]).is_absolute() else self.root / runs[0])
 
+    def training_head(self):
+        return self.manifest["head"]
+
     def stage_match(self):
         outs, pen, rollout, bad = [], {}, {}, []
         for p in self.T()["pairs"]:
             on, off = p["ON"], p["OFF"]
             ra = {a: json.loads((Path(json.loads((self.out / "train" / f"{a}.json").read_text())["run_dir"]) / "run_args.json").read_text())
                   for a in (on, off)}
-            expect = dict(head=self.manifest["head"], seed=p["seed"], task="go2_flat", mode="paper_warm",
+            expect = dict(head=self.training_head(), seed=p["seed"], task="go2_flat", mode="paper_warm",
                           init_policy_sha256=self.manifest["inputs"]["start_policy"]["sha256"],
                           startup_resets_sha256=sha256(self.bank(1)[1]), startup_reset_share=self._q(),
                           max_iterations=self.S("ppo_iterations"), wm_sha256=p["model_sha256"], penalty_on=PENALTY["ON"],
@@ -529,6 +532,12 @@ class T29Adopt(T29Confirm):
         t = super().tables()
         check = t["check"]
         return dict(t, check=lambda s, root=".": check(dict(s, runs={}), root))   # the adopted runs exist by design
+
+    def training_head(self):
+        # The original run_args describe training. Evaluation stays on the new manifest HEAD.
+        if self.S("adopt").get("head") != ADOPT_HEAD:
+            raise StageError("adopt: training commit differs from the pinned source")
+        return ADOPT_HEAD
 
     def stage_train(self):
         src = Path(self.S("adopt")["out"])

@@ -506,3 +506,55 @@ def test_adopt_stage_list_and_run_check(monkeypatch):
     monkeypatch.setattr(L.T29Confirm, "tables", classmethod(lambda cls: dict(check=lambda s, root=".": seen.append(s["runs"]))))
     L.T29Adopt.tables()["check"](dict(runs={"ON2901": 6401}, other=1))
     assert seen == [{}]                    # only the run-folder refusal is lifted: the adopted runs exist by design
+
+
+@pytest.mark.parametrize("wrong_commit", [False, True])
+def test_adopt_training_then_match_keeps_training_and_evaluation_commits_separate(tmp_path, monkeypatch, wrong_commit):
+    # Simulate the original 12 training runs and their first (metadata-only) W&B row.
+    old, plan, root, paths = launch(tmp_path, monkeypatch)
+    old.manifest["head"] = L.ADOPT_HEAD
+    (old.out / "launch_manifest.json").write_text(json.dumps(old.manifest))
+    hist = {tag: [{"Data/num_terminations": 0}] + rows(pen=-0.004 if tag.startswith("ON") else 0.0)
+            for tag in old.arms()}
+
+    def set_commit(tag, ra):
+        if wrong_commit and tag == "OFF2902":
+            ra["git"]["commit"] = "f" * 40
+
+    trained(old, root, plan, edit=set_commit, hist=hist, monkeypatch=monkeypatch)
+    for tag in old.arms():
+        record = old.out / "train" / f"{tag}.json"
+        run_dir = Path(json.loads(record.read_text())["run_dir"])
+        policy = run_dir / "policy_4597.pt"
+        policy.write_text(tag)
+        record.write_text(json.dumps(dict(run_dir=str(run_dir), policy=str(policy), policy_sha256=L.sha256(policy))))
+        with (old.out / "train" / f"{tag}.log").open("a") as log:
+            log.write(f"Training completed. Policy saved to {run_dir.relative_to(root)}.\n")
+        if tag.startswith("OFF"):
+            (old.out / "match" / f"pair_{tag}.log").write_text(f"{L.ADOPT_LINE}\nMATCH: False\n")
+    digests = {str(f.relative_to(old.out)): L.sha256(f) for f in (old.out / "train").iterdir()}
+    (old.out / "status" / "train.json").write_text(json.dumps(dict(state="done", head=L.ADOPT_HEAD, outputs=digests)))
+    (old.out / "status" / "match.json").write_text(json.dumps(dict(state="error")))
+
+    out = root / "adopt"
+    s = json.loads(json.dumps(old.S("t29")))
+    settings = json.loads(json.dumps(old.manifest["settings"]).replace(str(old.out), str(out)))
+    settings["adopt"] = dict(out=str(old.out), head=L.ADOPT_HEAD)
+    L.T29Adopt.init(out, None, paths, settings, root=root, rsl_root=root.parent / "rsl_rl_rwm")
+    lc = L.T29Adopt(out, root=root)
+    assert lc.manifest["head"] != L.ADOPT_HEAD
+    (out / "train").mkdir()
+    (out / "match").mkdir()
+    lc.stage_train()
+    if wrong_commit:
+        with pytest.raises(L.StageError, match="lanes differ"):
+            lc.stage_match()
+        assert "f" * 40 in (out / "match" / "pair_OFF2902.log").read_text()
+    else:
+        lc.stage_match()
+        assert lc.pipeline_checks()["run_args_match"] and lc.pipeline_checks()["rollout_and_penalty"]
+        for pair in s["pairs"]:
+            expected = json.loads((out / "match" / ("expect_" + pair["OFF"] + ".json")).read_text())
+            assert expected["head"] == L.ADOPT_HEAD
+        assert len(lc.commands()["eval"]) == 52
+    assert not (out / "eval").exists()
