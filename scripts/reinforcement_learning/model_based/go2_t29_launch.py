@@ -274,7 +274,9 @@ def first_rollout_problems(on_rows, off_rows, rtol=ROLLOUT_RTOL):
     """(problems, record): ON and OFF see the same imagined rollout before their first update."""
     if not on_rows or not off_rows:
         return ["no logged update"], {}
-    a, b = rollout_keys(on_rows[0]), rollout_keys(off_rows[0])
+    # wandb's first history record can be a lone Data/num_terminations row (T29 launch 19 Dec): use the first update's
+    first = lambda rows: next((r for r in rows if U_KEY in r), rows[0])
+    a, b = rollout_keys(first(on_rows)), rollout_keys(first(off_rows))
     p = [] if set(a) == set(b) else [f"first-update keys differ: {sorted(set(a) ^ set(b))}"]
     if U_KEY not in a:
         p.append(f"no {U_KEY} in the first logged update")
@@ -481,6 +483,68 @@ def completion(L):
 
 
 # ---------------------------------------------------------------- command line
+# ---------------------------------------------------------------- adopt the stopped 19 Dec launch's trained lanes
+ADOPT_HEAD = "0a3f86137ea1c6d0d657257869f1def88921eb75"     # the approved launch whose match check read history row 0
+ADOPT_LINE = "[t29-match] rollout before the first update: no Imagination/epistemic_uncertainty in the first logged update"
+
+
+def adopt_problems(src, man, out):
+    """[] when src is the stopped 0a3f861 launch with these settings and inputs: train done with unchanged outputs, every
+    pair's match log holding only the row-0 failure, and no eval / report / verdict stage ever started."""
+    src, out = Path(src), Path(out)
+    try:
+        sm = json.loads((src / "launch_manifest.json").read_text())
+        tr = json.loads((src / "status" / "train.json").read_text())
+        ma = json.loads((src / "status" / "match.json").read_text())
+    except (OSError, ValueError) as e:
+        return [f"{src}: unreadable launch records ({e!r})"]
+    p = [] if sm.get("head") == ADOPT_HEAD else [f"{src} ran at {str(sm.get('head'))[:12]}, not {ADOPT_HEAD[:12]}"]
+    norm = lambda s, o: json.dumps({k: v for k, v in s.items() if k != "adopt"}, sort_keys=True).replace(str(o), "<out>")
+    if norm(sm["settings"], src) != norm(man["settings"], out):
+        p.append("the stopped launch's settings differ from this launch's (seeds, runs, models, evaluation)")
+    if {k: v["sha256"] for k, v in sm["inputs"].items()} != {k: v["sha256"] for k, v in man["inputs"].items()}:
+        p.append("the stopped launch's inputs differ from this launch's")
+    if tr.get("state") != "done" or tr.get("head") != ADOPT_HEAD:
+        p.append(f"train stage is {tr.get('state')} at {str(tr.get('head'))[:12]}")
+    p += [f"{rel} changed since the train stage" for rel, d in (tr.get("outputs") or {}).items() if sha256(src / rel) != d]
+    if ma.get("state") != "error":
+        p.append(f"match stage is {ma.get('state')}, not the recorded error")
+    for log in sorted((src / "match").glob("pair_*.log")) or [src / "match" / "pair_*.log"]:
+        if not log.is_file() or log.read_text().splitlines() != [ADOPT_LINE, "MATCH: False"]:
+            p.append(f"{log.name}: not exactly the row-0 failure")
+    if len(list((src / "match").glob("pair_*.log"))) != len(man["settings"]["t29"]["pairs"]):
+        p.append("not one match log per pair")
+    p += [f"stage {n} was started in {src}" for n in ("eval", "report", "verdict") if (src / "status" / f"{n}.json").exists()]
+    return p
+
+
+class T29Adopt(T29Confirm):
+    """T29 with the trained lanes of the stopped 19 Dec launch (same seeds, runs and models; nothing evaluated) adopted
+    instead of retrained; then the corrected match check, the 52 cells and the frozen verdict."""
+    STAGES = tuple((n, "cpu" if n == "train" else k) for n, k in STAGES)
+    LABEL = "T29 six-pair confirmation (#25), trained lanes adopted from the stopped 19 Dec launch"
+
+    @classmethod
+    def tables(cls):
+        t = super().tables()
+        check = t["check"]
+        return dict(t, check=lambda s, root=".": check(dict(s, runs={}), root))   # the adopted runs exist by design
+
+    def stage_train(self):
+        src = Path(self.S("adopt")["out"])
+        p = adopt_problems(src, self.manifest, self.out)
+        if p:
+            raise StageError("adopt: " + "; ".join(p))
+        outs = []
+        for arm in self.arms():
+            for ext in ("json", "log"):
+                dst = self.out / "train" / f"{arm}.{ext}"
+                dst.write_bytes((src / "train" / f"{arm}.{ext}").read_bytes())
+                outs.append(dst)
+            t18.trained_policy(self, arm)                  # the final policy re-derived from its log, re-hashed
+        return outs, f"adopted {len(self.arms())} trained lanes from {src} (HEAD {ADOPT_HEAD[:7]}; nothing was evaluated)"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dry-run", action="store_true")
@@ -495,7 +559,9 @@ def main(argv=None):
     p.add_argument("--retry", default=None)
     p.add_argument("--start-policy", default=None, help="H24A's policy file (default T18's registered path)")
     p.add_argument("--rsl-root", default=None)
+    p.add_argument("--adopt", type=Path, default=None, help="the stopped 19 Dec launch folder whose trained lanes to adopt")
     a = p.parse_args(argv)
+    cls = T29Adopt if a.adopt else T29Confirm
     t28_args = dict(t28_verified=str(Path(a.t28_verified).resolve()), t28_sha=a.t28_sha256.strip().lower(),
                     t28_root=str(Path(a.t28_root).resolve()))
     try:
@@ -522,16 +588,18 @@ def main(argv=None):
         lock = dict(t28_verified=t28_args["t28_verified"], t28_sha256=a.t28_sha256, t28_root=t28_args["t28_root"], recipe="M",
                     approval=a.approval, inventory_sha256=a.inventory_sha256)
         q, recs, digest = inventory(**t28_args)
-        out = a.out or Path("logs/p2") / time.strftime("t29_confirm_%m%d_%H%M", time.gmtime())
+        out = a.out or Path("logs/p2") / time.strftime("t29_adopt_%m%d_%H%M" if a.adopt else "t29_confirm_%m%d_%H%M", time.gmtime())
         P = plan(out)
         s = launch_settings(P, recs, digest, t28_args=t28_args) if not q else dict(t29={})
+        if a.adopt:
+            s["adopt"] = dict(out=str(a.adopt), head=ADOPT_HEAD)
         problems = q + lock_problems(lock, s)
         if problems:
             print("[t29] REFUSED (real mode is locked): " + "; ".join(problems))
             return 2
         lock.update(t28_sha256=t28_args["t28_sha"], t28=t32.t28_evidence(lock["t28_verified"], lock["t28_root"], "M")[1])
         if a.resume:
-            L = T29Confirm(out, root=".")
+            L = cls(out, root=".")
             m = L.manifest
             if json.dumps({k: v for k, v in m["settings"].items() if k in s}, sort_keys=True) != json.dumps(s, sort_keys=True) or \
                     any((m["approval"] or {}).get(k) != lock.get(k) for k in ("t28_sha256", "t28_root", "recipe", "t28", "inventory_sha256")):
@@ -539,10 +607,10 @@ def main(argv=None):
         else:
             if out.exists():
                 raise StageError(f"{out} exists: T29 starts in a fresh folder (or --resume it)")
-            T29Confirm.init(out, lock, dict(start_policy=a.start_policy) if a.start_policy else {}, s, root=".", rsl_root=a.rsl_root)
+            cls.init(out, lock, dict(start_policy=a.start_policy) if a.start_policy else {}, s, root=".", rsl_root=a.rsl_root)
             (out / "plan.json").write_text(json.dumps(P, indent=1))
             (out / "plan.txt").write_text(plan_text(P) + "\n")
-            L = T29Confirm(out, root=".")
+            L = cls(out, root=".")
         res = L.run(retry=a.retry)
         problems = completion(L)
         v = out / "verdict" / "verdict.txt"

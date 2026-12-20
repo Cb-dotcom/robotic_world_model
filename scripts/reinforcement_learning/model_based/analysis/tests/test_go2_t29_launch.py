@@ -438,3 +438,71 @@ def test_verdict_stage_and_completion(tmp_path, monkeypatch):
     monkeypatch.setattr(L.score, "rule_sha256", lambda: "0" * 64)
     with pytest.raises(L.StageError, match="is not the launch's"):
         lc.stage_verdict()
+
+
+def test_rollout_check_uses_the_first_update_not_a_lone_leading_record():
+    lead = {"Data/num_terminations": 3, "_step": 0}
+    on, off = [dict(lead)] + rows(), [dict(lead)] + rows(pen=0.0)
+    p, rec = L.first_rollout_problems(on, off)
+    assert p == [] and rec["exact"] and len(rec["keys"]) == 3
+    off[1]["Imagination/track_lin_vel_xy_exp"] = 0.8                      # a real difference in the first update still fails
+    assert L.first_rollout_problems(on, off)[0]
+    assert L.first_rollout_problems([dict(lead)], [dict(lead)])[0]        # no update logged at all still fails
+
+
+def _stopped(tmp_path, n_pairs=2):
+    src = tmp_path / "logs" / "p2" / "t29_confirm_1219_1642"
+    (src / "status").mkdir(parents=True)
+    (src / "train").mkdir()
+    (src / "match").mkdir()
+    settings = dict(t29=dict(pairs=[{}] * n_pairs), cells=[str(src / "eval" / "x")], runs={"ON2901": 6401})
+    man = dict(head=L.ADOPT_HEAD, settings=settings, inputs=dict(h24_model=dict(path="h", sha256="ab")))
+    (src / "launch_manifest.json").write_text(json.dumps(man))
+    (src / "train" / "ON2901.json").write_text("{}")
+    (src / "status" / "train.json").write_text(json.dumps(dict(state="done", head=L.ADOPT_HEAD,
+                                                               outputs={"train/ON2901.json": L.sha256(src / "train" / "ON2901.json")})))
+    (src / "status" / "match.json").write_text(json.dumps(dict(state="error")))
+    for k in range(n_pairs):
+        (src / "match" / f"pair_OFF290{k + 1}.log").write_text(f"{L.ADOPT_LINE}\nMATCH: False\n")
+    new_out = tmp_path / "logs" / "p2" / "t29_adopt_1220_1000"
+    new = json.loads(json.dumps(man).replace(str(src), str(new_out)))
+    new["settings"]["adopt"] = dict(out=str(src), head=L.ADOPT_HEAD)
+    return src, new, new_out
+
+
+def test_adopt_accepts_only_the_stopped_launch_as_recorded(tmp_path):
+    src, man, out = _stopped(tmp_path)
+    assert L.adopt_problems(src, man, out) == []
+    bad = json.loads(json.dumps(man))
+    bad["settings"]["runs"]["ON2901"] = 6413
+    assert any("settings differ" in x for x in L.adopt_problems(src, bad, out))
+    bad = json.loads(json.dumps(man))
+    bad["inputs"]["h24_model"]["sha256"] = "cd"
+    assert any("inputs differ" in x for x in L.adopt_problems(src, bad, out))
+    (src / "match" / "pair_OFF2902.log").write_text(f"{L.ADOPT_LINE}\n[t29-match] ON2902 realized penalty: x\nMATCH: False\n")
+    assert any("pair_OFF2902" in x for x in L.adopt_problems(src, man, out))
+
+
+@pytest.mark.parametrize("damage", ["train_output", "eval_started", "head", "missing_log"])
+def test_adopt_refuses_a_changed_or_evaluated_launch(tmp_path, damage):
+    src, man, out = _stopped(tmp_path)
+    if damage == "train_output":
+        (src / "train" / "ON2901.json").write_text('{"policy": "other"}')
+    elif damage == "eval_started":
+        (src / "status" / "eval.json").write_text("{}")
+    elif damage == "head":
+        m = json.loads((src / "launch_manifest.json").read_text())
+        m["head"] = "1813e52" + "0" * 33
+        (src / "launch_manifest.json").write_text(json.dumps(m))
+    else:
+        (src / "match" / "pair_OFF2902.log").unlink()
+    assert L.adopt_problems(src, man, out)
+
+
+def test_adopt_stage_list_and_run_check(monkeypatch):
+    assert dict(L.T29Adopt.STAGES)["train"] == "cpu" and [n for n, _ in L.T29Adopt.STAGES] == [n for n, _ in L.STAGES]
+    assert {n: k for n, k in L.T29Adopt.STAGES if n != "train"} == {n: k for n, k in L.STAGES if n != "train"}
+    seen = []
+    monkeypatch.setattr(L.T29Confirm, "tables", classmethod(lambda cls: dict(check=lambda s, root=".": seen.append(s["runs"]))))
+    L.T29Adopt.tables()["check"](dict(runs={"ON2901": 6401}, other=1))
+    assert seen == [{}]                    # only the run-folder refusal is lifted: the adopted runs exist by design
