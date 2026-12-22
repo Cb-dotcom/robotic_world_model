@@ -1,35 +1,38 @@
 #!/usr/bin/env python3
-"""T34 verdict: does fresh data add value beyond extra world-model optimization? Read-only, CPU, numpy only.
-DRAFT 19 Dec 2026, rule v2 (not frozen; it freezes with a dated "T34 launch approved" row naming rule_sha256()).
-The rule text RULE and the numbers in BAR are hashed by rule_sha256(); `go2_t34_score.py --rule-sha` prints it and the
-launcher refuses a verdict under any other rule.
+"""T34 verdict: does fresh data add value beyond additional world-model optimization? Read-only, CPU, stdlib only.
+DRAFT 22 Dec 2026, rule v3 (not frozen; it freezes with a dated "T34 launch approved" row naming RULE_SHA256). The rule
+text RULE and every number in BAR (thresholds, t quantiles, planned blocks) are hashed together by rule_sha256(bar); the
+verdict refuses any bar whose hash is not RULE_SHA256 exactly, so a changed threshold can never score under this rule.
 
-Arms per block k (PPO seed k shared, all from unchanged H24A with its saved Adam state and learning rate restored):
-  A = Frozen (frozen H24); B = Old-data refit (H24 refit on T16's own pool only, recalibrated on the historical 914
-  recording); C = Mixed refit (block k's existing T28 / T32 round-1 Mixed model: fresh x0.30 + nominal data and a fresh
-  calibration). START = unchanged H24A on the same evaluation seeds. Every policy at x0.30 and nominal, equal exposure.
+Arms per block k (one of the six planned blocks; PPO seed k shared; all from unchanged H24A with its saved Adam state and
+learning rate restored, penalty -1.0): A = Frozen (frozen H24); B = Old-data refit (H24 refit on T16's own pool only,
+recalibrated on the historical 914 recording); C = Mixed refit (block k's archived first-round Mixed model: fresh x0.30 +
+nominal data and a fresh calibration). B vs C differs in fit data, sampling mix and calibration data, not only in
+"fresh data". START = unchanged H24A on the same evaluation seeds. Every policy at x0.30 and nominal, equal exposure.
 
-STATISTICAL VERDICT (within-block paired comparisons of trained arms only; START enters only through the #19 movement
-guard, never as a bar to beat): every comparison is go2_t19_score.verdict's "shifted U vs F" at x0.30 with the #19 bar
-unchanged (IMPROVED = gm (U + 0.5) / (F + 0.5) <= 0.80 AND U fewer in every block, both arms walking; NOT IMPROVED =
-gm >= 1.0; a movement miss = NOT INTERPRETABLE; else UNCLEAR):
-  control   C vs A     (U := C, F := A)  the fresh-data refit gain replicates on the new seeds
-  old       B vs A     (U := B, F := A)  the old-data refit alone gives the gain
-  contrast  C vs B     (U := C, F := B)  fresh data adds value beyond the matched fitting and recalibration
-Readout, in this order:
-  INCOMPLETE             a needed cell is missing, or fewer blocks than min_pairs: no verdict
-  C NOT REPLICATED       control not IMPROVED: the positive control failed, the fresh-data question is not answered
-  FRESH DATA ADDS VALUE  control IMPROVED and contrast IMPROVED
-  OLD DATA SUFFICES      control IMPROVED, old IMPROVED and contrast NOT IMPROVED
-  UNRESOLVED             anything else (intermediate effects, UNCLEAR, NOT INTERPRETABLE)
-PRACTICAL SUCCESS vs START (reported separately; it never changes the statistical verdict): per arm A, B, C the #19
-"U vs START" at x0.30 and the nominal retention vs START in every block (falls <= 1.25 x START + 3, speed >= 0.80,
-tracking >= START - 0.030); for B and C T28's arm rule unchanged (vs Frozen AND vs START AND retention kept; checked
-against go2_t28_score.arm_verdict in the tests); the flag "B RETENTION ONLY" (B passes both x0.30 parts of T28's rule but
-loses nominal retention in >= 1 block; descriptive). Nominal C vs B per block is descriptive.
-Change from the 19 Dec draft (protocol sha 366963b6a6cb section 6): there C NOT REPLICATED / OLD DATA SUFFICES used T28's
-whole arm rule (START and nominal retention inside the verdict) and RETENTION ONLY was a readout label; v2 moves every
-START-relative part to the practical report.
+STATISTICAL VERDICT: one prospectively chosen paired test (T29's rule R2) per contrast, U vs F, on per-block falls at equal
+exposure: d_k = ln((F_k + 0.5) / (U_k + 0.5)); t = mean(d) / (sd(d) / sqrt(n)) (sd with n - 1; sd = 0 gives +/-inf by
+the sign of mean(d)); U BETTER iff t > t_0.975(n - 1) AND pooled U <= 0.80 x pooled F; F BETTER symmetrically; else NO
+DECISION (never evidence of equivalence). Endpoint x0.30 falls; the same test at nominal is the secondary.
+  primary    C vs B  fresh data vs the matched old-data refit (the T34 question)
+  benchmark  C vs A  the Mixed gain over frozen replicates on the new seeds (required)
+  old        B vs A  old-data refit vs frozen (reported; never changes the outcome)
+GUARD (#19) per contrast: in every block both arms speed_ratio >= 0.80 and track_per_step >= START - 0.030 at x0.30 and at
+nominal; a miss by either arm makes that contrast NOT INTERPRETABLE.
+OUTCOME, in order:
+  PARTIAL, DESCRIPTIVE ONLY  fewer than the six planned blocks complete (statistics shown, no verdict, no replacement)
+  NOT COMPARABLE             unequal exposure among START and the arms at a friction
+  NOT INTERPRETABLE          the primary or the benchmark contrast missed a guard
+  BENCHMARK NOT REPLICATED   benchmark not C BETTER at x0.30: the fresh-data question is not answered
+  TRADE-OFF                  primary C BETTER at x0.30 and B BETTER at nominal
+  FRESH DATA ADDS VALUE      primary C BETTER at x0.30
+  OLD DATA BETTER            primary B BETTER at x0.30
+  NOT DEMONSTRATED           otherwise: fresh data is not shown to add value (not evidence that old data suffices)
+PRACTICAL SUCCESS vs START (reported separately; never changes the outcome): per arm the #19 x0.30 vs START and nominal
+retention vs START in every block (falls <= 1.25 x START + 3, speed >= 0.80, tracking >= START - 0.030); T28's arm rule
+for B and C; the B RETENTION ONLY flag; nominal C vs B per block.
+HISTORICAL (never the verdict): the rule v2 draft (#19 "shifted U vs F", every pair fewer AND gm <= 0.80) per contrast
+and its v2 readout, for comparison with the 19 Dec draft only.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -49,45 +53,82 @@ import go2_t28_score as s28  # noqa: E402
 BarInvalid = s19.BarInvalid
 ARMS = dict(B="Old-data refit", C="Mixed refit")
 NAMES = dict(A="Frozen", **ARMS)
-OUTCOMES = ("FRESH DATA ADDS VALUE", "OLD DATA SUFFICES", "C NOT REPLICATED", "UNRESOLVED")
-COMPARISONS = dict(control=("C", "A"), old=("B", "A"), contrast=("C", "B"))     # name -> (U, F)
-BAR = dict(rule="T34 rule v2: draft 19 Dec 2026 (frozen by a dated row 'T34 launch approved' naming rule_sha256)",
-           t19=copy.deepcopy(s28.BAR["t19"]), joint=copy.deepcopy(s28.BAR["joint"]),
-           contrast=dict(reference="B", updated="C", friction="shifted"),
-           comparisons={k: list(v) for k, v in COMPARISONS.items()}, readout=list(OUTCOMES))
+OUTCOMES = ("FRESH DATA ADDS VALUE", "TRADE-OFF", "OLD DATA BETTER", "NOT DEMONSTRATED", "BENCHMARK NOT REPLICATED",
+            "NOT INTERPRETABLE", "NOT COMPARABLE", "PARTIAL, DESCRIPTIVE ONLY")
+CONTRASTS = dict(primary=("C", "B"), benchmark=("C", "A"), old=("B", "A"))      # name -> (U, F)
+V2_COMPARISONS = dict(control=("C", "A"), old=("B", "A"), contrast=("C", "B"))
+# Student t 0.975 quantiles by degrees of freedom (as go2_t29_score.T975; string keys survive bar.json unchanged)
+T975 = {"1": 12.706205, "2": 4.302653, "3": 3.182446, "4": 2.776445, "5": 2.570582}
+BAR = dict(rule="T34 rule v3: draft 22 Dec 2026 (frozen by a dated row 'T34 launch approved' naming the rule sha256)",
+           planned_seeds=[9401, 9402, 9403, 9404, 9405, 9406], shifted="0.3", nominal="1",
+           paired=dict(continuity=0.5, pooled_ratio_max=0.80, t975=T975),
+           guard=dict(speed_min=0.80, track_margin_vs_START=0.030),
+           contrasts={k: list(v) for k, v in CONTRASTS.items()}, readout=list(OUTCOMES),
+           t19=copy.deepcopy(s28.BAR["t19"]), joint=copy.deepcopy(s28.BAR["joint"]))      # t19 / joint: practical + v2 only
 RULE = (
-    "T34 rule v2 (fresh data vs matched old-data refit). Blocks: the planned archived first-round Mixed refits; in a block "
-    "A (frozen H24), B (H24 refit on T16's pool only, option-1 stop recalibration on 914) and C (the block's Mixed model) "
-    "share the H24A start with restored Adam state and learning rate, the PPO seed, 300 updates, penalty -1.0 and the "
-    "evaluation cells; every policy has START's exposure at each friction. STATISTICAL VERDICT from within-block paired "
-    "comparisons of trained arms at x0.30 only, each the #19 'shifted U vs F' test with the bar in BAR.t19: control C vs "
-    "A, old B vs A, contrast C vs B. Order: a missing cell or fewer than min_pairs blocks -> INCOMPLETE; control not "
-    "IMPROVED -> C NOT REPLICATED; contrast IMPROVED -> FRESH DATA ADDS VALUE; old IMPROVED and contrast NOT IMPROVED -> "
-    "OLD DATA SUFFICES; otherwise UNRESOLVED. START enters the verdict only through the #19 movement guard. PRACTICAL "
-    "SUCCESS vs START is reported separately and never changes the verdict: per arm x0.30 vs START (#19), nominal "
-    "retention vs START in every block (#19 retention bar), T28's arm rule for B and C, the B RETENTION ONLY flag, nominal "
-    "C vs B descriptive.")
+    "T34 rule v3 (fresh data vs matched old-data refit). Blocks: the six planned PPO seeds in BAR.planned_seeds, each with "
+    "A (frozen H24), B (H24 refit on T16's pool only, option-1 stop recalibration on 914) and C (the block's archived Mixed "
+    "model); in a block the arms share the H24A start with restored Adam state and learning rate, the PPO seed, 300 "
+    "updates, penalty -1.0 and the evaluation cells; every policy has START's exposure at each friction. B and C also "
+    "differ in calibration data and sampling mix. STATISTICAL VERDICT: per contrast U vs F the paired test on per-block "
+    "falls d_k = ln((F_k + 0.5) / (U_k + 0.5)), t = mean(d) / (sd(d) / sqrt(n)), sd with n - 1, sd = 0 gives +/-inf by the "
+    "sign of mean(d); U BETTER iff t > t_0.975(n - 1) AND pooled U <= 0.80 x pooled F; F BETTER symmetrically; otherwise "
+    "NO DECISION, never evidence of equivalence. Endpoint x0.30 falls; nominal falls secondary. Contrasts: primary C vs B, "
+    "benchmark C vs A (required), old B vs A (reported only). GUARD (#19): in every block both arms of a contrast "
+    "speed_ratio >= 0.80 and track_per_step >= START - 0.030 at x0.30 and nominal, else that contrast is NOT "
+    "INTERPRETABLE. OUTCOME, in order: fewer than six complete planned blocks -> PARTIAL, DESCRIPTIVE ONLY (no verdict, no "
+    "replacement block); unequal exposure -> NOT COMPARABLE; primary or benchmark NOT INTERPRETABLE -> NOT INTERPRETABLE; "
+    "benchmark not C BETTER at x0.30 -> BENCHMARK NOT REPLICATED; primary C BETTER at x0.30 and B BETTER at nominal -> "
+    "TRADE-OFF; primary C BETTER at x0.30 -> FRESH DATA ADDS VALUE; primary B BETTER at x0.30 -> OLD DATA BETTER; "
+    "otherwise NOT DEMONSTRATED. PRACTICAL SUCCESS vs START is reported separately and never changes the outcome: per arm "
+    "x0.30 vs START (#19), nominal retention vs START in every block (#19 retention bar), T28's arm rule for B and C, the B "
+    "RETENTION ONLY flag, nominal C vs B per block. The rule v2 draft (every pair fewer and gm <= 0.80) is reported as "
+    "HISTORICAL only.")
+# pinned: any change to RULE or BAR changes rule_sha256() and every verdict refuses until this line is changed on purpose
+RULE_SHA256 = "a25b269c633a3c05ef5987a6e741bd62d778f992c8ddca72833e05ccfe5bb893"
 
 
-def rule_sha256():
-    return hashlib.sha256(json.dumps(dict(rule=RULE, bar=BAR), sort_keys=True).encode()).hexdigest()
+def rule_sha256(bar=None):
+    """sha256 of the rule text together with the bar actually used (thresholds, quantiles, planned blocks)."""
+    return hashlib.sha256(json.dumps(dict(rule=RULE, bar=BAR if bar is None else bar), sort_keys=True).encode()).hexdigest()
 
 
 def check_bar(bar):
-    if set(bar) != set(BAR) or any(bar[k] != BAR[k] for k in ("joint", "readout", "contrast", "comparisons")) or \
-            not isinstance(bar["rule"], str):
-        raise BarInvalid(f"bar fields: {sorted(bar)}; joint {bar.get('joint')}; contrast {bar.get('contrast')}; "
-                         f"comparisons {bar.get('comparisons')}")
-    s19.check_bar(bar["t19"])
+    got = rule_sha256(bar)
+    if got != RULE_SHA256:
+        raise BarInvalid(f"rule sha256 {got} of this bar is not the pinned {RULE_SHA256}: a changed threshold, quantile, "
+                         f"block list or rule text never scores under T34 rule v3")
     return bar
 
 
-def missing_cells(policies, blocks, bar):
-    fr = [f"{bar['t19'][k]:g}" for k in ("shifted_friction", "nominal_friction")]
-    tags = ["START"] + [b[a] for b in blocks for a in ("A", "B", "C")]
-    return [f"{t}@{f}" for f in fr for t in tags if f"{t}@{f}" not in policies]
+def paired(u, f, bar):
+    """T29's R2 (go2_t29_score.paired, ON := U, OFF := F) with the constants of the hashed bar."""
+    c, k, crit_t = bar["paired"]["continuity"], bar["paired"]["pooled_ratio_max"], bar["paired"]["t975"]
+    n = len(u)
+    d = [math.log((b + c) / (a + c)) for a, b in zip(u, f)]
+    m = sum(d) / n if n else float("nan")
+    sd = math.sqrt(sum((x - m) ** 2 for x in d) / (n - 1)) if n > 1 else float("nan")
+    if n < 2:
+        t = float("nan")
+    elif sd > 0:
+        t = m / (sd / math.sqrt(n))
+    else:
+        t = math.copysign(math.inf, m) if m != 0 else float("nan")
+    crit = crit_t.get(str(n - 1))
+    su, sf = sum(u), sum(f)
+    u_better = crit is not None and t > crit and su <= k * sf
+    f_better = crit is not None and t < -crit and sf <= k * su
+    half = crit * sd / math.sqrt(n) if crit is not None and sd == sd else float("nan")
+    return dict(n=n, U=list(u), F=list(f), d=d, mean_d=m, sd_d=sd, t=t, t_crit=crit, u_better=u_better, f_better=f_better,
+                direction="U BETTER" if u_better else "F BETTER" if f_better else "NO DECISION",
+                gm_ratio_U_F=math.exp(-m) if n else float("nan"),
+                gm_ci95=[math.exp(-(m + half)), math.exp(-(m - half))] if half == half else None,
+                pooled_U=su, pooled_F=sf, pooled_ratio_U_F=su / sf if sf else None,
+                fewer_U_blocks=sum(a < b for a, b in zip(u, f)), more_U_blocks=sum(a > b for a, b in zip(u, f)),
+                ties=sum(a == b for a, b in zip(u, f)))
 
 
+# ---------------------------------------------------------------- practical and historical (rule v2 parts, unchanged)
 def compare(policies, blocks, u, f, bar):
     """#19's verdict with arm u in the U slot and arm f in the F slot (s19.verdict also checks equal exposure)."""
     return s19.verdict(policies, [dict(seed=b["seed"], F=b[f], U=b[u]) for b in blocks], bar["t19"])
@@ -124,79 +165,141 @@ def practical(policies, blocks, bar):
         r.update(C_minus_B=r["C"] - r["B"], ratio_C_B=(r["C"] + c) / (r["B"] + c))
     out["nominal_C_vs_B"] = dict(blocks=nom, falls_B=sum(r["B"] for r in nom), falls_C=sum(r["C"] for r in nom),
                                  gm_ratio_C_B=s19.gm([r["ratio_C_B"] for r in nom]))
-    return out, rules
+    return out
 
 
-def verdict(policies, blocks, bar):
-    """policies {"TAG@f": pooled}: START, A<seed>, B<seed>, C<seed> at both frictions; blocks [dict(seed, A, B, C)]."""
-    check_bar(bar)
-    base = dict(bar=bar, rule_sha256=rule_sha256())
-    miss = missing_cells(policies, blocks, bar)
-    if miss:
-        return dict(base, outcome="INCOMPLETE", reasons=[f"{len(miss)} cells missing: {', '.join(miss)}"], missing=miss)
-    if len(blocks) < bar["t19"]["min_pairs"]:
-        return dict(base, outcome="INCOMPLETE", reasons=[f"{len(blocks)} blocks; the rule needs {bar['t19']['min_pairs']}"], missing=[])
-    st = {k: compare(policies, blocks, u, f, bar) for k, (u, f) in COMPARISONS.items()}
-    res = {k: v["shifted_U_vs_F"]["result"] for k, v in st.items()}
-    if res["control"] != "IMPROVED":
+def historical_v2(policies, blocks, bar):
+    """The 19 Dec rule v2 readout (#19 'shifted U vs F': every pair fewer AND gm <= 0.80). Comparison only."""
+    res = {k: compare(policies, blocks, u, f, bar)["shifted_U_vs_F"] for k, (u, f) in V2_COMPARISONS.items()}
+    r = {k: v["result"] for k, v in res.items()}
+    if r["control"] != "IMPROVED":
         outcome = "C NOT REPLICATED"
-    elif res["contrast"] == "IMPROVED":
+    elif r["contrast"] == "IMPROVED":
         outcome = "FRESH DATA ADDS VALUE"
-    elif res["old"] == "IMPROVED" and res["contrast"] == "NOT IMPROVED":
+    elif r["old"] == "IMPROVED" and r["contrast"] == "NOT IMPROVED":
         outcome = "OLD DATA SUFFICES"
     else:
         outcome = "UNRESOLVED"
-    reasons = [f"{k} {NAMES[u]} vs {NAMES[f]} at x0.30 {res[k]}" for k, (u, f) in COMPARISONS.items()]
-    prac, rules = practical(policies, blocks, bar)
-    return dict(base, outcome=outcome, reasons=reasons, statistical={k: dict(U=u, F=f, shifted=st[k]["shifted_U_vs_F"],
-                pairs=st[k]["pairs"]) for k, (u, f) in COMPARISONS.items()}, practical=prac, arms=rules,
-                fresh_vs_old=dict(shifted=st["contrast"]["shifted_U_vs_F"], pairs=st["contrast"]["pairs"],
-                                  nominal=prac["nominal_C_vs_B"]), blocks=blocks)
+    return dict(note="historical rule v2 draft (19 Dec); never the T34 verdict", outcome=outcome,
+                comparisons={k: dict(U=u, F=f, result=res[k]["result"], gm_ratio=res[k]["gm_ratio"],
+                                     fewer_pairs=res[k]["fewer_pairs"], pairs=res[k]["pairs"]) for k, (u, f) in V2_COMPARISONS.items()})
+
+
+# ---------------------------------------------------------------- the verdict
+def verdict(policies, blocks, bar):
+    """policies {"TAG@f": dict(falls, exposure_s, speed_ratio, track_per_step)}: START, A<seed>, B<seed>, C<seed>;
+    blocks [dict(seed, A, B, C)] = exactly the six planned blocks in order (else BarInvalid: no verdict)."""
+    check_bar(bar)
+    seeds = [b.get("seed") for b in blocks]
+    if seeds != bar["planned_seeds"] or any(b.get(a) != f"{a}{b['seed']}" for b in blocks for a in NAMES):
+        raise BarInvalid(f"blocks {seeds} are not the six distinct planned blocks {bar['planned_seeds']} in order, each "
+                         f"tagged A / B / C<seed> (a missing or duplicated block is never replaced)")
+    fs, fn = bar["shifted"], bar["nominal"]
+    for f in (fs, fn):
+        if f"START@{f}" not in policies:
+            raise BarInvalid(f"no START cells at x{f}")
+    P = lambda t, f: policies[f"{t}@{f}"]
+    have = lambda t: all(f"{t}@{f}" in policies for f in (fs, fn))
+    done = [b for b in blocks if all(have(b[a]) for a in NAMES)]
+    incomplete = [dict(seed=b["seed"], missing=[f"{b[a]}@{f}" for a in NAMES for f in (fs, fn) if f"{b[a]}@{f}" not in policies])
+                  for b in blocks if b not in done]
+    expo = {f: sorted({round(P(t, f)["exposure_s"], 6) for t in ["START"] + [b[a] for b in done for a in NAMES]}) for f in (fs, fn)}
+    G, st = bar["guard"], {f: P("START", f) for f in (fs, fn)}
+    moves = lambda t, f: dict(speed=P(t, f)["speed_ratio"] >= G["speed_min"],
+                              tracking=P(t, f)["track_per_step"] >= st[f]["track_per_step"] - G["track_margin_vs_START"])
+    guard = {b["seed"]: {a: {f: moves(b[a], f) for f in (fs, fn)} for a in NAMES} for b in done}
+    kept = lambda a: all(all(guard[s][a][f].values()) for s in guard for f in (fs, fn))
+    falls = lambda a, f: [P(b[a], f)["falls"] for b in done]
+    stat = {}
+    for k, (u, f) in CONTRASTS.items():
+        g = dict(U=kept(u), F=kept(f))
+        x = dict(U=u, F=f, guard=g, shifted=paired(falls(u, fs), falls(f, fs), bar), nominal=paired(falls(u, fn), falls(f, fn), bar))
+        x["result"] = "NOT INTERPRETABLE" if not all(g.values()) else \
+            {"U BETTER": f"{u} BETTER", "F BETTER": f"{f} BETTER"}.get(x["shifted"]["direction"], "NO DECISION")
+        x["nominal_result"] = {"U BETTER": f"{u} BETTER", "F BETTER": f"{f} BETTER"}.get(x["nominal"]["direction"], "NO DECISION")
+        stat[k] = x
+    pr, bm = stat["primary"], stat["benchmark"]
+    n = len(done)
+    if n < len(bar["planned_seeds"]):
+        outcome, why = "PARTIAL, DESCRIPTIVE ONLY", f"{n} of {len(bar['planned_seeds'])} planned blocks complete"
+    elif len(expo[fs]) != 1 or len(expo[fn]) != 1:
+        outcome, why = "NOT COMPARABLE", f"unequal exposure {expo}"
+    elif "NOT INTERPRETABLE" in (pr["result"], bm["result"]):
+        outcome, why = "NOT INTERPRETABLE", "a movement guard missed in the " + \
+            " and ".join(k for k in ("primary", "benchmark") if stat[k]["result"] == "NOT INTERPRETABLE") + " contrast"
+    elif bm["result"] != "C BETTER":
+        outcome, why = "BENCHMARK NOT REPLICATED", f"benchmark Mixed vs Frozen at x0.30 {bm['result']}"
+    elif pr["result"] == "C BETTER" and pr["nominal_result"] == "B BETTER":
+        outcome, why = "TRADE-OFF", "Mixed fewer x0.30 falls than Old-data, Old-data fewer nominal falls"
+    elif pr["result"] == "C BETTER":
+        outcome, why = "FRESH DATA ADDS VALUE", "Mixed fewer x0.30 falls than Old-data and than Frozen"
+    elif pr["result"] == "B BETTER":
+        outcome, why = "OLD DATA BETTER", "Old-data fewer x0.30 falls than Mixed"
+    else:
+        outcome, why = "NOT DEMONSTRATED", "primary no decision: not evidence that old data suffices"
+    scored = n == len(bar["planned_seeds"]) and outcome != "NOT COMPARABLE"
+    return dict(bar=bar, rule_sha256=rule_sha256(bar), outcome=outcome, reasons=[why] + [
+                f"{k} {NAMES[x['U']]} vs {NAMES[x['F']]}: x0.30 {x['result']}, nominal {x['nominal_result']}" for k, x in stat.items()],
+                n_blocks=n, incomplete=incomplete, exposure=expo, start={f: dict(st[f]) for f in (fs, fn)}, guard=guard,
+                statistical=stat, practical=practical(policies, blocks, bar) if scored else None,
+                historical_v2=historical_v2(policies, blocks, bar) if scored else None, blocks=blocks)
 
 
 def text(v, policies):
-    if v["outcome"] == "INCOMPLETE":
-        return f"T34 OUTCOME: INCOMPLETE (no verdict): {'; '.join(v['reasons'])}\nrule sha256 {v['rule_sha256']}\n"
-    fs, fn = (f"{v['bar']['t19'][k]:g}" for k in ("shifted_friction", "nominal_friction"))
+    b0 = v["bar"]
+    fs, fn = b0["shifted"], b0["nominal"]
     q = lambda t, f: policies[f"{t}@{f}"]
     fmt = lambda x: f"{x['falls']} / {x['speed_ratio']:.3f} / {x['track_per_step']:.4f}"
+    st = v["start"]
     L = ["T34: Frozen (A), Old-data refit (B), Mixed refit (C) from H24A, optimizer restored; START = unchanged H24A",
-         f"rule sha256 {v['rule_sha256']}",
-         f"falls / speed_ratio / track_per_step; exposure per policy and friction {q('START', fs)['exposure_s']:.0f} s",
-         f"  START  x{fs} {fmt(q('START', fs))}; nominal {fmt(q('START', fn))}"]
+         f"rule sha256 {v['rule_sha256']}; blocks {v['n_blocks']} of {len(b0['planned_seeds'])} complete",
+         f"falls / speed_ratio / track_per_step; exposure per policy and friction {st[fs]['exposure_s']:.0f} s",
+         f"  START  x{fs} {fmt(st[fs])}; nominal {fmt(st[fn])}"]
     for b in v["blocks"]:
-        for f in (fs, fn):
-            L.append(f"  seed {b['seed']} x{f}: " + " | ".join(f"{a} {fmt(q(b[a], f))}" for a in ("A", "B", "C")))
-    L.append(f"STATISTICAL (paired, x{fs}, #19 bar):")
+        if str(b["seed"]) in map(str, v["guard"]):
+            for f in (fs, fn):
+                L.append(f"  seed {b['seed']} x{f}: " + " | ".join(f"{a} {fmt(q(b[a], f))}" for a in NAMES))
+    for x in v["incomplete"]:
+        L.append(f"  seed {x['seed']}: INCOMPLETE (missing {', '.join(x['missing'])}); not replaced")
+    L.append(f"STATISTICAL (paired t over blocks AND pooled <= {b0['paired']['pooled_ratio_max']:g} x pooled; x{fs} endpoint):")
     for k, x in v["statistical"].items():
-        s = x["shifted"]
-        L.append(f"  {k}: {NAMES[x['U']]} vs {NAMES[x['F']]} {s['result']} (gm (U+0.5)/(F+0.5) {s['gm_ratio']:.3f}; "
-                 f"U fewer in {s['fewer_pairs']}/{s['pairs']})")
-    L.append(f"T34 OUTCOME: {v['outcome']} ({'; '.join(v['reasons'])})")
+        for name, s in ((f"x{fs}", x["shifted"]), ("nominal", x["nominal"])):
+            ci = "n/a" if not s["gm_ci95"] else f"[{s['gm_ci95'][0]:.3f}, {s['gm_ci95'][1]:.3f}]"
+            d = {"U BETTER": f"{x['U']} BETTER", "F BETTER": f"{x['F']} BETTER"}.get(s["direction"], s["direction"])
+            L.append(f"  {k} {NAMES[x['U']]} vs {NAMES[x['F']]} {name}: {d}; falls {s['pooled_U']} vs {s['pooled_F']}; gm "
+                     f"({x['U']}+0.5)/({x['F']}+0.5) {s['gm_ratio_U_F']:.3f} 95% t interval {ci}; t {s['t']:.3f} (crit "
+                     f"{s['t_crit']}); fewer {s['fewer_U_blocks']}, more {s['more_U_blocks']}, ties {s['ties']}")
+        L.append(f"  {k} guards (both frictions, every block): {NAMES[x['U']]} {x['guard']['U']}, {NAMES[x['F']]} "
+                 f"{x['guard']['F']} -> {x['result']}")
+    L.append(f"T34 OUTCOME: {v['outcome']} ({v['reasons'][0]})")
     P = v["practical"]
-    L.append("PRACTICAL vs START (separate; does not change the outcome):")
-    for a in ("A", "B", "C"):
-        x = P[a]
-        rule = f"; T28 arm rule {'PASS' if x['t28_arm_rule']['passes'] else 'FAIL: ' + '; '.join(x['t28_arm_rule']['reasons'])}" \
-            if "t28_arm_rule" in x else ""
-        L.append(f"  {NAMES[a]}: x{fs} vs START {x['x030_vs_START']['result']} (gm {x['x030_vs_START']['gm_ratio']:.3f}); "
-                 f"nominal retention {x['nominal_retention']['result']}{rule}")
-    n = P["nominal_C_vs_B"]
-    L.append(f"  B RETENTION ONLY: {P['B_retention_only']}; C vs B nominal (descriptive): falls C {n['falls_C']} / B "
-             f"{n['falls_B']}; gm {n['gm_ratio_C_B']:.3f}")
+    if P:
+        L.append("PRACTICAL vs START (separate; does not change the outcome):")
+        for a in NAMES:
+            x = P[a]
+            rule = f"; T28 arm rule {'PASS' if x['t28_arm_rule']['passes'] else 'FAIL: ' + '; '.join(x['t28_arm_rule']['reasons'])}" \
+                if "t28_arm_rule" in x else ""
+            L.append(f"  {NAMES[a]}: x{fs} vs START {x['x030_vs_START']['result']} (gm {x['x030_vs_START']['gm_ratio']:.3f}); "
+                     f"nominal retention {x['nominal_retention']['result']} (lost in {x['lost_blocks'] or 'none'}){rule}")
+        n = P["nominal_C_vs_B"]
+        L.append(f"  B RETENTION ONLY: {P['B_retention_only']}; C vs B nominal (descriptive): falls C {n['falls_C']} / B "
+                 f"{n['falls_B']}; gm {n['gm_ratio_C_B']:.3f}")
+        h = v["historical_v2"]
+        L.append(f"HISTORICAL rule v2 draft (never the verdict): {h['outcome']} (" + "; ".join(
+            f"{k} {x['result']} gm {x['gm_ratio']:.3f} fewer {x['fewer_pairs']}/{x['pairs']}" for k, x in h["comparisons"].items()) + ")")
     return "\n".join(L) + "\n"
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--rule-sha", action="store_true", help="print the rule's sha256 and exit")
+    p.add_argument("--rule-sha", action="store_true", help="print the rule's sha256 and exit (3 if it is not the pinned one)")
     p.add_argument("--report", type=Path)
     p.add_argument("--bar", type=Path)
     p.add_argument("--out", type=Path)
     a = p.parse_args(argv)
     if a.rule_sha:
         print(f"T34 RULE sha256 {rule_sha256()}")
-        return 0
+        return 0 if rule_sha256() == RULE_SHA256 else 3
     if not (a.report and a.bar and a.out):
         p.error("--report, --bar and --out are required (or --rule-sha)")
     rep = json.loads(a.report.read_text())
@@ -207,11 +310,12 @@ def main(argv=None):
         return 3
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with a.out.open("x") as f:
-        json.dump(dict(v, report_label=rep.get("label"), report_sha256=hashlib.sha256(a.report.read_bytes()).hexdigest()), f, indent=1)
+        json.dump(dict(v, report_label=rep.get("label"), report_sha256=hashlib.sha256(a.report.read_bytes()).hexdigest()), f,
+                  indent=1, default=float)
     t = text(v, rep["policies"])
     a.out.with_suffix(".txt").write_text(t)
     print(t, end="")
-    return 4 if v["outcome"] == "INCOMPLETE" else 0
+    return 4 if v["outcome"] == "PARTIAL, DESCRIPTIVE ONLY" else 0
 
 
 if __name__ == "__main__":

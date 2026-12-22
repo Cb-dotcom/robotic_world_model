@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""T34 online-adaptation causal control: does fresh data add value beyond extra world-model optimization? DRAFT 19 Dec
-2026, design under review; no "T34 launch approved" row exists, so every GPU stage refuses (go2_t18_launch.run).
+"""T34 online-adaptation causal control: does fresh data add value beyond extra world-model optimization? DRAFT 22 Dec
+2026 (rule v3), standalone; no "T34 launch approved" row exists, so every GPU stage refuses (go2_t18_launch.run).
 
 Blocks k = the six existing first-round Mixed refits (T28 blocks 1-3, T32 round-1 blocks 1-3; T29 uses the same six).
 Per block, three PPO lanes from unchanged H24A with its saved Adam state and learning rate restored, one fresh PPO seed
@@ -12,11 +12,13 @@ s_k shared by the three, 300 updates, penalty -1.0, T16 start bank, the T28 trai
                        and B's own segments (the calibration H24's stop branch came from: T16 retrain); Q1 + Q3 gate on 913
   C_k  Mixed refit     block k's existing Mixed model (bytes bound at init, provenance checked in prepare)
 START = unchanged H24A. Evaluation: START and every lane at x0.30 and nominal, 10 s commands, fresh shared seeds.
-Verdict: analysis/go2_t34_score.py (T28's arm rule for B and C; C vs B with B as the #19 reference).
+Verdict: analysis/go2_t34_score.py rule v3 (paired T29-style test per contrast: primary C vs B, benchmark C vs A; the
+pinned rule sha256 covers the rule text and the bar; exactly the six planned blocks). B and C differ in fit data, sampling
+mix and calibration data. A stopped block (gate, error) is never replaced.
 Stages: import_check, preflight, prepare (CPU: B pool + audit; the checkpoint inventory, bound by sha256 to the archived
 launches' recorded outputs, must equal the digest pinned at init), refit, draws (CPU: B's draws replayed, T16 sources
 only), retrain (914), e3_after (CPU: Q1 + Q3 gate on 913 / round 0 only), train, match (A vs B, C vs B from run_args.json:
-only the world model and the run identity differ), eval, report (CPU: validated cells, inventory, pool audit, old-data
+only the world model and the run identity differ; every lane's realized penalty -1.0 from its wandb log), eval, report (CPU: validated cells, inventory, pool audit, old-data
 reads, gates, match), verdict (the scorer's rule sha256 must be the pinned one). No recording stage: T34 collects nothing.
 Old-data separation (B): before B's refit, recalibration, draw replay and gate run, every file argument of those commands
 must be T16's pool (audited), H24, t16_norm, 914, 913, round 0, its withheld list, T16's stage probes or B's own outputs;
@@ -40,6 +42,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -111,6 +114,58 @@ SHARED = ("start_policy", "h24_model", "t16_norm", "t16_prepare_manifest", "t16_
 OLD_INPUTS = ("h24_model", "t16_norm", "calibration_914", "probe_913", "round0", "r0_withheld")   # the only files B may read
 B_STAGES = ("refit", "draws", "retrain", "e3_after")
 HEX64 = set("0123456789abcdef")
+STEP_DT = 0.02                                      # Go2 imagination step (T32: weight -1.0 = 0.02 x u per step)
+U_KEY, PEN_KEY = "Imagination/epistemic_uncertainty", "Imagination/uncertainty"
+
+
+# ---------------------------------------------------------------- realized penalty (wandb), from T29
+# wandb_rows and realized_penalty are copied verbatim from t29-confirm a819043 go2_t29_launch.py (T34 may only add T34
+# files, so it cannot import T29's launcher). T29's first_rollout_problems is not used: T34's arms differ in the world
+# model by design, so their imagined rollouts before the first update differ. Rows without u (wandb's first history record
+# can be a lone Data/num_terminations row) are not counted; u_first is the first record carrying u.
+def wandb_rows(run_dir):
+    """Every history record of a wandb offline run as {key: value} (wandb's own reader, as go2_t32_launch.wandb_lrs;
+    workstation only)."""
+    files = sorted(Path(run_dir).glob("run-*.wandb"))
+    if len(files) != 1:
+        raise StageError(f"{run_dir}: {len(files)} run-*.wandb files, expected 1")
+    from wandb.proto import wandb_internal_pb2 as pb
+    from wandb.sdk.internal import datastore
+    ds, rows = datastore.DataStore(), []
+    ds.open_for_scan(str(files[0]))
+    while (d := ds.scan_data()) is not None:
+        r = pb.Record()
+        r.ParseFromString(d)
+        if r.WhichOneof("record_type") == "history":
+            rows.append({(i.key or "/".join(i.nested_key)): json.loads(i.value_json) for i in r.history.item})
+    return rows
+
+
+def realized_penalty(rows, weight, updates, step_dt=STEP_DT):
+    """(problems, record): the penalty each lane actually paid, from its per-update log."""
+    num = lambda key: [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+    u, pen = num(U_KEY), num(PEN_KEY)                  # a non-scalar value is not counted: the update count check names it
+    p = [] if len(u) == updates else [f"{len(u)} logged {U_KEY} values for {updates} updates"]
+    if len(pen) != updates:
+        p.append(f"{len(pen)} logged {PEN_KEY} values for {updates} updates")
+    # Ignore unrelated history entries. Each training update logs both scalars together.
+    if sum(U_KEY in row or PEN_KEY in row for row in rows) != updates:
+        p.append("expected one paired disagreement and penalty record per update")
+    if not all(math.isfinite(x) for x in u + pen):
+        p.append("non-finite disagreement or penalty")
+    if not u or min(u) <= 0:
+        p.append("disagreement u is not positive")
+    if not pen:
+        p.append(f"no logged {PEN_KEY} (episode penalty)")
+    elif weight == 0 and any(x != 0 for x in pen):
+        p.append(f"penalty OFF but a logged episode penalty is non-zero (max |x| {max(map(abs, pen))!r})")
+    elif weight < 0 and not (all(x <= 0 for x in pen) and sum(pen) < 0):
+        # an update before any imagined episode ended logs 0 (extras["log"] still holds the start reset)
+        p.append("penalty ON but the logged episode penalty is positive somewhere or never negative")
+    mean = lambda x: sum(x) / len(x) if x else None
+    return p, dict(weight=weight, step_dt=step_dt, updates=len(u), u_mean=mean(u), u_first=u[0] if u else None,
+                   u_last=u[-1] if u else None, penalty_per_step_mean=weight * mean(u) * step_dt if u else None,
+                   logged_episode_penalty_mean=mean(pen), logged_episode_penalty_n=len(pen))
 
 
 # ---------------------------------------------------------------- topology (pure)
@@ -137,18 +192,19 @@ def check_settings(s, root="."):
                          f"nominal: {s['eval_frictions']}")
     bl, ppo = s["blocks"], s["ppo_seeds"]
     nums = [b["block"] for b in bl]
-    if len(bl) < s["bar"]["t19"]["min_pairs"] or len(set(nums)) != len(nums) or not set(nums) <= set(ARCHIVED_REFIT_SEEDS):
-        raise StageError(f"blocks: at least {s['bar']['t19']['min_pairs']} distinct archived Mixed blocks from "
-                         f"{sorted(ARCHIVED_REFIT_SEEDS)}: {nums}")
+    if nums != sorted(ARCHIVED_REFIT_SEEDS):                       # the final design: all six blocks at 1x, standalone
+        raise StageError(f"blocks: exactly the six archived Mixed blocks {sorted(ARCHIVED_REFIT_SEEDS)} in order: {nums}")
     bad = {b["block"]: b["refit_seed"] for b in bl if b["refit_seed"] != ARCHIVED_REFIT_SEEDS[b["block"]]}
     if bad:
         raise StageError(f"refit seeds must be the paired Mixed refit's ({ARCHIVED_REFIT_SEEDS}): {bad}")
     if len(ppo) != len(bl) or len(set(ppo)) != len(ppo) or set(ppo) & RESERVED_PPO_SEEDS:
         raise StageError(f"PPO seeds: one distinct new seed per block, not {sorted(RESERVED_PPO_SEEDS)}: {ppo}")
+    if list(ppo) != s["bar"]["planned_seeds"]:
+        raise StageError(f"PPO seeds {ppo} are not the rule's planned blocks {s['bar']['planned_seeds']}")
     ev = s["eval_seeds"]
     if len(ev) < 2 or len(ev) % 2 or len(set(ev)) != len(ev) or set(ev) & (RESERVED_SEEDS | EVAL_USED):
         raise StageError(f"evaluation seeds: pairs of distinct new seeds (not {sorted(EVAL_USED)} or a recording seed): {ev}")
-    if s["rule_sha256"] != score.rule_sha256():
+    if s["rule_sha256"] != score.rule_sha256() or s["rule_sha256"] != score.RULE_SHA256:
         raise StageError(f"rule sha256 {s['rule_sha256']} is not the scorer's {score.rule_sha256()}")
     inv = s["inventory_sha256"]
     if inv is not None and not (isinstance(inv, str) and len(inv) == 64 and set(inv) <= HEX64):
@@ -195,7 +251,7 @@ def plan(settings, out):
                            pairs=[(b["A"], b["B"]), (b["C"], b["B"])]))
     n = counts(s)
     budget = {k: dict(counts=v, low_h=hours(v)[0], high_h=hours(v)[1]) for k, v in n.items()}
-    return dict(protocol="T34 old-data control (draft 19 Dec 2026, under review)", out=str(out), settings=s, runs=s["runs"],
+    return dict(protocol="T34 old-data control, standalone, 6 blocks 1x, rule v3 (draft 22 Dec 2026, not approved)", out=str(out), settings=s, runs=s["runs"],
                 start_cells=cell("START"), blocks=blocks, pool=str(out / "prepare" / "pool"), budget=budget,
                 cells=cells_of(s), not_in_t34=list(NOT_IN_T34), rule_sha256=s["rule_sha256"])
 
@@ -673,7 +729,24 @@ class T34Launch(t28.T28Launch):
             if "MATCH: True" not in log.read_text():
                 raise StageError(f"{F} vs {U}: the lanes differ beyond the world model and the run identity ({log})")
             outs += [ej, log]
-        return outs, f"{len(outs) // 2} pairs (A vs B, C vs B) differ only in the world model and the run identity"
+        pen, bad = {}, []
+        for a in self.arms():                    # every lane trains with weight -1.0: it must have paid the penalty
+            q, pen[a] = realized_penalty(self.history(a), self.S("penalty_weight"), self.S("ppo_iterations"))
+            bad += [f"{a}: {x}" for x in q]
+        j = self.out / "match" / "penalty.json"
+        j.write_text(json.dumps(dict(ok=not bad, problems=bad, weight=self.S("penalty_weight"), realized_penalty=pen), indent=1))
+        if bad:
+            raise StageError("realized penalty: " + "; ".join(bad))
+        return outs + [j], (f"{len(outs) // 2} pairs (A vs B, C vs B) differ only in the world model and the run identity; "
+                            f"all {len(pen)} lanes paid penalty {self.S('penalty_weight'):g}")
+
+    def history(self, arm):
+        """The lane's wandb history rows (the offline run its training log names; go2_t29_launch.T29Confirm.history)."""
+        text = t32.ANSI.sub("", (self.out / "train" / f"{arm}.log").read_text(errors="replace"))
+        runs = sorted(set(t32.WANDB_SYNC.findall(text)))
+        if len(runs) != 1:
+            raise StageError(f"{arm}: the log names {len(runs)} wandb offline runs, expected 1")
+        return wandb_rows(runs[0] if Path(runs[0]).is_absolute() else self.root / runs[0])
 
     def _old_data_ok(self):
         try:
@@ -689,6 +762,7 @@ class T34Launch(t28.T28Launch):
                         o / "prepare" / "bind.json", lambda x: json.loads(x)["inventory_sha256"] == self.S("inventory_sha256")),
                     draws_t16_only=ok(o / "draws" / "summary.json"), e3_gate=ok(o / "e3_after" / "gate.json"),
                     old_data_only=self._old_data_ok(),
+                    realized_penalty=ok(o / "match" / "penalty.json"),
                     run_args_match=all(t18._file_ok(o / "match" / f"pair_{F}_{U}.log", lambda x: "MATCH: True" in x)
                                        for _, _, F, U, _ in self.lanes()))
 
@@ -711,6 +785,7 @@ class T34Launch(t28.T28Launch):
                    draws=json.loads((self.out / "draws" / "summary.json").read_text())["fits"],
                    stop_settings=json.loads((self.out / "retrain" / "stop_settings.json").read_text()),
                    e3_after=json.loads((self.out / "e3_after" / "gate.json").read_text()),
+                   realized_penalty=json.loads((self.out / "match" / "penalty.json").read_text()),
                    train={a: dict(policy_sha256=t["policy_sha256"], optimizer=t.get("optimizer"), wall_s=t["wall_s"],
                                   realized_startup_share=t["realized_startup_share"], world_model=t["world_model"]) for a, t in trains.items()},
                    eval_cell_wall_s=json.loads((self.out / "eval" / "cells.json").read_text())["wall_s"],
@@ -727,7 +802,10 @@ class T34Launch(t28.T28Launch):
     def stage_verdict(self):
         if score.rule_sha256() != self.S("rule_sha256"):
             raise StageError(f"the scorer's rule {score.rule_sha256()[:12]} is not the launch's {self.S('rule_sha256')[:12]}")
-        return t28.T28Launch.stage_verdict(self)
+        outs, note = t28.T28Launch.stage_verdict(self)
+        if note == "OUTCOME: PARTIAL, DESCRIPTIVE ONLY":
+            raise StageError("the scorer found incomplete blocks: PARTIAL, DESCRIPTIVE ONLY, no verdict (no replacement)")
+        return outs, note
 
 
 def completion_problems(L):

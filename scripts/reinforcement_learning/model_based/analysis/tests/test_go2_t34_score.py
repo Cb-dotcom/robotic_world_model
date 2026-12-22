@@ -1,9 +1,11 @@
-"""T34 verdict (rule v2): the statistical verdict from the three paired #19 comparisons (C vs A, B vs A, C vs B) in
-their fixed order, practical success vs START reported apart and never changing the verdict, T28's arm rule unchanged in
-the practical part (checked against go2_t28_score.arm_verdict), C vs B with B in the reference slot, INCOMPLETE on a
-missing cell, the bar guard and the pinned rule sha256."""
+"""T34 verdict (rule v3): the paired test (T29's R2, cross-checked on T29's own counts) per contrast, the outcome order
+(PARTIAL / NOT COMPARABLE / NOT INTERPRETABLE / BENCHMARK NOT REPLICATED / TRADE-OFF / FRESH / OLD BETTER / NOT
+DEMONSTRATED), movement guards of both arms at both frictions, practical success vs START and the historical v2 readout
+reported apart and never changing the outcome, the pinned rule sha256 covering the rule text AND the bar actually used (a
+changed threshold refuses), exactly the six planned blocks (a missing or duplicated block refuses)."""
 import copy
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -13,16 +15,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import go2_t28_score as s28  # noqa: E402
 import go2_t34_score as sc  # noqa: E402
 
-SEEDS = (9401, 9402, 9403)
+SEEDS = tuple(range(9401, 9407))
 BLOCKS = [dict(seed=s, A=f"A{s}", B=f"B{s}", C=f"C{s}") for s in SEEDS]
 P = lambda falls, speed=0.90, track=0.93: dict(falls=falls, exposure_s=12800.0, speed_ratio=speed, track_per_step=track)
+A0, B0, C0 = (8, 13, 7, 2, 8, 9), (8, 12, 9, 7, 10, 8), (1, 1, 0, 1, 1, 0)
 
 
-def policies(a=(8, 13, 7), b=(8, 12, 9), c=(1, 1, 0), start030=21, nom_b=(2, 3, 2), nom_c=(2, 3, 1), edit=None):
+def policies(a=A0, b=B0, c=C0, start030=21, nom_a=(5,) * 6, nom_b=(2, 3, 2, 2, 3, 2), nom_c=(2, 3, 1, 2, 3, 1), edit=None):
     p = {"START@0.3": P(start030, 0.89, 0.92), "START@1": P(4, 0.93, 0.958)}
     for i, s in enumerate(SEEDS):
         p[f"A{s}@0.3"], p[f"B{s}@0.3"], p[f"C{s}@0.3"] = P(a[i], 0.88, 0.91), P(b[i], 0.87, 0.91), P(c[i], 0.87, 0.91)
-        p[f"A{s}@1"], p[f"B{s}@1"], p[f"C{s}@1"] = P(5, 0.93, 0.955), P(nom_b[i], 0.93, 0.955), P(nom_c[i], 0.93, 0.955)
+        p[f"A{s}@1"], p[f"B{s}@1"], p[f"C{s}@1"] = P(nom_a[i], 0.93, 0.955), P(nom_b[i], 0.93, 0.955), P(nom_c[i], 0.93, 0.955)
     for k, x in (edit or {}).items():
         p[k].update(x)
     return p
@@ -33,85 +36,126 @@ def v(**kw):
 
 
 @pytest.mark.parametrize("kw, outcome, why", [
-    (dict(), "FRESH DATA ADDS VALUE", "contrast Mixed refit vs Old-data refit at x0.30 IMPROVED"),
-    (dict(b=(1, 1, 1), c=(1, 1, 1)), "OLD DATA SUFFICES", "contrast Mixed refit vs Old-data refit at x0.30 NOT IMPROVED"),
-    (dict(b=(0, 0, 0), c=(1, 1, 0)), "OLD DATA SUFFICES", "old Old-data refit vs Frozen at x0.30 IMPROVED"),
-    (dict(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2)), "OLD DATA SUFFICES", "contrast"),   # retention is practical only
-    (dict(b=(2, 1, 1), c=(1, 1, 0)), "UNRESOLVED", "contrast Mixed refit vs Old-data refit at x0.30 UNCLEAR"),
-    (dict(b=(8, 0, 0), c=(1, 1, 1)), "UNRESOLVED", "old Old-data refit vs Frozen at x0.30 UNCLEAR"),   # contrast NOT IMPROVED
-    (dict(nom_c=(2, 12, 1)), "FRESH DATA ADDS VALUE", "control Mixed refit vs Frozen at x0.30 IMPROVED"),
-    (dict(start030=0), "FRESH DATA ADDS VALUE", "contrast"),                                  # C does not beat START
-    (dict(c=(8, 12, 9)), "C NOT REPLICATED", "control Mixed refit vs Frozen at x0.30 NOT IMPROVED"),
-    (dict(edit={"C9402@0.3": dict(speed_ratio=0.5)}), "C NOT REPLICATED", "control Mixed refit vs Frozen at x0.30 NOT INTERPRETABLE"),
-    (dict(edit={"B9402@0.3": dict(speed_ratio=0.5)}), "UNRESOLVED", "contrast Mixed refit vs Old-data refit at x0.30 NOT INTERPRETABLE"),
-    (dict(b=(1, 1, 1), c=(1, 1, 1), edit={"B9401@0.3": dict(track_per_step=0.85)}), "UNRESOLVED", "NOT INTERPRETABLE")])
+    (dict(), "FRESH DATA ADDS VALUE", "primary Mixed refit vs Old-data refit: x0.30 C BETTER"),
+    (dict(b=C0), "NOT DEMONSTRATED", "not evidence that old data suffices"),
+    (dict(b=(1, 2, 1, 0, 2, 1)), "NOT DEMONSTRATED", "primary Mixed refit vs Old-data refit: x0.30 NO DECISION"),
+    (dict(b=(0,) * 6, c=(0,) * 6), "NOT DEMONSTRATED", "x0.30 NO DECISION"),                 # 0 vs 0 never wins
+    (dict(a=(15, 13, 17, 12, 18, 19), b=(0,) * 6, c=(3, 4, 3, 4, 3, 4)), "OLD DATA BETTER", "x0.30 B BETTER"),
+    (dict(c=A0), "BENCHMARK NOT REPLICATED", "benchmark Mixed vs Frozen at x0.30 NO DECISION"),
+    (dict(nom_b=C0, nom_c=(8, 9, 10, 8, 9, 10)), "TRADE-OFF", "nominal B BETTER"),
+    (dict(nom_c=(2, 12, 1, 2, 3, 1)), "FRESH DATA ADDS VALUE", "primary"),                    # retention is practical only
+    (dict(start030=0), "FRESH DATA ADDS VALUE", "primary"),                                   # C does not beat START
+    (dict(edit={"C9402@0.3": dict(speed_ratio=0.5)}), "NOT INTERPRETABLE", "primary and benchmark"),
+    (dict(edit={"B9406@1": dict(track_per_step=0.90)}), "NOT INTERPRETABLE", "in the primary contrast"),   # nominal guard
+    (dict(edit={"A9401@0.3": dict(speed_ratio=0.79)}), "NOT INTERPRETABLE", "in the benchmark contrast"),
+    (dict(edit={"C9401@0.3": dict(exposure_s=6400.0)}), "NOT COMPARABLE", "unequal exposure")])
 def test_readout(kw, outcome, why):
     r = v(**kw)
     assert r["outcome"] == outcome, r["reasons"]
     assert any(why in x for x in r["reasons"]), r["reasons"]
 
 
-def test_practical_is_separate_from_the_verdict():
-    """START-relative parts are reported, never decide: C below START's bar or losing retention keeps the outcome."""
+def test_paired_test_reproduces_t29s_numbers():
+    """T29's nominal and x0.30 counts (ON = U, OFF = F) give the review's figures (check-output.txt): NO DECISION."""
+    x = sc.paired([1, 1, 3, 1, 2, 3], [1, 2, 7, 4, 2, 4], sc.BAR)
+    assert x["gm_ratio_U_F"] == pytest.approx(0.645875361850152) and x["t"] == pytest.approx(2.4369999854513806)
+    assert x["gm_ci95"] == pytest.approx([0.40727795594556865, 1.024251317694239]) and x["direction"] == "NO DECISION"
+    assert x["pooled_ratio_U_F"] == pytest.approx(0.55) and x["t_crit"] == 2.570582
+    assert sc.paired([1, 1, 0, 0, 0, 0], [0, 2, 0, 2, 0, 1], sc.BAR)["t"] == pytest.approx(0.9108106716854062)
+    same = sc.paired([2] * 6, [5] * 6, sc.BAR)                                   # sd 0: t = +inf, pooled 12 <= 24
+    assert same["t"] == math.inf and same["direction"] == "U BETTER"
+    assert sc.paired([5] * 6, [6] * 6, sc.BAR)["direction"] == "NO DECISION"     # t = inf but pooled 30 > 0.8 x 36
+
+
+def test_practical_and_historical_are_separate_from_the_verdict():
     base = v()
-    for kw in (dict(start030=0), dict(nom_c=(2, 12, 1)), dict(nom_b=(9, 12, 9))):
+    for kw in (dict(start030=0), dict(nom_c=(2, 12, 1, 2, 3, 1)), dict(nom_b=(9, 12, 9, 9, 12, 9))):
         r = v(**kw)
         assert r["outcome"] == base["outcome"] == "FRESH DATA ADDS VALUE"
-        assert {k: x["shifted"] for k, x in r["statistical"].items()} == {k: x["shifted"] for k, x in base["statistical"].items()}
+        assert r["statistical"]["primary"]["shifted"] == base["statistical"]["primary"]["shifted"]
     p = v(start030=0)["practical"]
     assert p["C"]["x030_vs_START"]["result"] == "NOT IMPROVED" and not p["C"]["t28_arm_rule"]["passes"]
-    assert v(nom_c=(2, 12, 1))["practical"]["C"]["lost_blocks"] == [9402]
-    r = v(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2))
+    assert v(nom_c=(2, 12, 1, 2, 3, 1))["practical"]["C"]["lost_blocks"] == [9402]
+    r = v(b=C0, nom_b=(2, 12, 2, 2, 3, 2))
     assert r["practical"]["B_retention_only"] and not r["practical"]["B"]["t28_arm_rule"]["passes"]
-    assert not v()["practical"]["B_retention_only"]
-    assert v()["practical"]["A"]["x030_vs_START"]["result"] == "IMPROVED"          # A 8/13/7 vs START 21
-    t = sc.text(r, policies(b=(1, 1, 1), c=(1, 1, 1), nom_b=(2, 12, 2)))
-    assert t.index("T34 OUTCOME: OLD DATA SUFFICES") < t.index("PRACTICAL vs START") and "B RETENTION ONLY: True" in t
+    assert r["historical_v2"]["outcome"] == "OLD DATA SUFFICES" and r["outcome"] == "NOT DEMONSTRATED"   # no equivalence in v3
+    assert v()["practical"]["A"]["x030_vs_START"]["result"] == "IMPROVED"
+    t = sc.text(r, policies(b=C0, nom_b=(2, 12, 2, 2, 3, 2)))
+    assert t.index("T34 OUTCOME: NOT DEMONSTRATED") < t.index("PRACTICAL vs START") < t.index("HISTORICAL rule v2")
+    assert "B RETENTION ONLY: True" in t and "95% t interval" in t
 
 
-def test_rule_sha_is_pinned_and_covers_text_and_bar(monkeypatch, capsys):
+def test_partial_lists_incomplete_blocks_and_gives_no_verdict():
+    p = policies()
+    del p["B9402@1"]
+    r = sc.verdict(p, BLOCKS, sc.BAR)
+    assert r["outcome"] == "PARTIAL, DESCRIPTIVE ONLY" and r["incomplete"] == [dict(seed=9402, missing=["B9402@1"])]
+    assert r["n_blocks"] == 5 and r["statistical"]["primary"]["shifted"]["n"] == 5 and r["practical"] is None
+    assert "INCOMPLETE (missing B9402@1); not replaced" in sc.text(r, p)
+    with pytest.raises(sc.BarInvalid, match="no START"):
+        sc.verdict({k: x for k, x in policies().items() if k != "START@1"}, BLOCKS, sc.BAR)
+
+
+@pytest.mark.parametrize("blocks", [BLOCKS[:5], BLOCKS[:5] + [BLOCKS[4]], BLOCKS[::-1], [BLOCKS[0]] + BLOCKS[:5],
+                                    [dict(BLOCKS[0], B="C9401")] + BLOCKS[1:], BLOCKS + [dict(seed=9407, A="A9407", B="B9407", C="C9407")]],
+                         ids=["missing_pair", "duplicate_block", "reordered", "duplicate_first", "wrong_tag", "extra_block"])
+def test_exactly_the_six_planned_blocks(blocks):
+    with pytest.raises(sc.BarInvalid, match="six distinct planned blocks"):
+        sc.verdict(policies(), blocks, sc.BAR)
+
+
+def test_rule_sha_is_pinned_and_covers_the_bar_actually_used(monkeypatch, capsys, tmp_path):
     h = sc.rule_sha256()
+    assert h == sc.RULE_SHA256 and v()["rule_sha256"] == h
     assert sc.main(["--rule-sha"]) == 0 and capsys.readouterr().out == f"T34 RULE sha256 {h}\n"
-    assert v()["rule_sha256"] == h
-    monkeypatch.setattr(sc, "RULE", sc.RULE + " ")
-    assert sc.rule_sha256() != h
-    monkeypatch.undo()
-    monkeypatch.setitem(sc.BAR["t19"]["shifted"], "gm_falls_ratio_max", 0.81)
-    assert sc.rule_sha256() != h
+    changed = [("paired", "pooled_ratio_max", 0.81), ("paired", "continuity", 0.25), ("guard", "speed_min", 0.70),
+               ("guard", "track_margin_vs_START", 0.05)]
+    for sect, key, val in changed:                                               # the bug: a changed threshold scored under h
+        bad = copy.deepcopy(sc.BAR)
+        bad[sect][key] = val
+        assert sc.rule_sha256(bad) != h
+        with pytest.raises(sc.BarInvalid, match="is not the pinned"):
+            sc.verdict(policies(), BLOCKS, bad)
+    for edit in (lambda b: b["paired"]["t975"].update({"5": 2.0}), lambda b: b["planned_seeds"].__setitem__(0, 9501),
+                 lambda b: b["t19"]["shifted"].update(gm_falls_ratio_max=0.9), lambda b: b["readout"].reverse()):
+        bad = copy.deepcopy(sc.BAR)
+        edit(bad)
+        with pytest.raises(sc.BarInvalid, match="is not the pinned"):
+            sc.check_bar(bad)
+    rep, bar = tmp_path / "report.json", tmp_path / "bar.json"
+    rep.write_text(json.dumps(dict(label="t", policies=policies(), blocks=BLOCKS)))
+    bad = copy.deepcopy(sc.BAR)
+    bad["paired"]["pooled_ratio_max"] = 0.99
+    bar.write_text(json.dumps(bad))
+    assert sc.main(["--report", str(rep), "--bar", str(bar), "--out", str(tmp_path / "v" / "verdict.json")]) == 3
+    assert not (tmp_path / "v").exists()
+    monkeypatch.setattr(sc, "RULE", sc.RULE + " ")                               # the module's own text changed
+    with pytest.raises(sc.BarInvalid, match="is not the pinned"):
+        v()
+    assert sc.main(["--rule-sha"]) == 3
+
+
+def test_bar_survives_json_unchanged():
+    assert sc.rule_sha256(json.loads(json.dumps(sc.BAR))) == sc.RULE_SHA256
 
 
 def test_arm_rule_is_t28s_unchanged():
     """The same counts under go2_t28_score.arm_verdict (A in F's slot, the arm in S's) give the same parts."""
-    for kw in (dict(), dict(nom_b=(2, 12, 2)), dict(b=(30, 1, 1)), dict(start030=0), dict(edit={"B9401@0.3": dict(speed_ratio=0.5)})):
+    for kw in (dict(), dict(nom_b=(2, 12, 2, 2, 3, 2)), dict(b=(30, 1, 1, 1, 1, 1)), dict(start030=0),
+               dict(edit={"B9401@0.3": dict(speed_ratio=0.5)})):
         p = policies(**kw)
         ours = sc.arm_verdict(p, BLOCKS, "B", sc.BAR)
         theirs = s28.arm_verdict(p, [dict(seed=b["seed"], F=b["A"], S=b["B"]) for b in BLOCKS], "S", s28.BAR)
         for k in ("passes", "shifted_ok", "retention_kept", "lost_blocks"):
             assert ours[k] == theirs[k], (kw, k)
         assert [x.replace("Old-data refit", "Shift-only") for x in ours["reasons"]] == theirs["reasons"]
-
-
-def test_contrast_puts_b_in_the_reference_slot():
-    x = v(b=(4, 5, 6), c=(1, 1, 0))["fresh_vs_old"]
-    assert [r["F"] for r in x["pairs"]] == ["B9401", "B9402", "B9403"] and [r["U"] for r in x["pairs"]] == ["C9401", "C9402", "C9403"]
-    assert x["shifted"]["gm_ratio"] == pytest.approx(((1.5 / 4.5) * (1.5 / 5.5) * (0.5 / 6.5)) ** (1 / 3))
-    assert x["nominal"]["falls_C"] == 6 and x["nominal"]["falls_B"] == 7
-
-
-def test_incomplete_and_guards():
-    p = policies()
-    del p["B9402@1"]
-    r = sc.verdict(p, BLOCKS, sc.BAR)
-    assert r["outcome"] == "INCOMPLETE" and r["missing"] == ["B9402@1"]
-    assert sc.verdict(policies(), BLOCKS[:2], sc.BAR)["outcome"] == "INCOMPLETE"
-    with pytest.raises(sc.BarInvalid, match="exposure"):
-        sc.verdict(policies(edit={"C9401@0.3": dict(exposure_s=6400.0)}), BLOCKS, sc.BAR)
-    for bad in (dict(sc.BAR, contrast=dict(sc.BAR["contrast"], reference="A")), dict(sc.BAR, readout=sc.BAR["readout"][::-1]),
-                dict(sc.BAR, comparisons=dict(sc.BAR["comparisons"], control=["C", "B"])),
-                dict(sc.BAR, t19=dict(sc.BAR["t19"], min_pairs=2))):
-        with pytest.raises(sc.BarInvalid):
-            sc.check_bar(bad)
     assert sc.BAR["t19"] == s28.BAR["t19"] and sc.BAR["joint"] == s28.BAR["joint"]
+
+
+def test_primary_puts_b_in_the_reference_slot():
+    x = v(b=(4, 5, 6, 4, 5, 6))["statistical"]["primary"]
+    assert (x["U"], x["F"]) == ("C", "B") and x["shifted"]["F"] == [4, 5, 6, 4, 5, 6] and x["shifted"]["U"] == list(C0)
+    assert x["shifted"]["gm_ratio_U_F"] == pytest.approx(((1.5 / 4.5) * (1.5 / 5.5) * (0.5 / 6.5)) ** (1 / 3))
 
 
 def test_cli_writes_verdict_and_refuses_overwrite(tmp_path):
@@ -121,6 +165,11 @@ def test_cli_writes_verdict_and_refuses_overwrite(tmp_path):
     bar.write_text(json.dumps(sc.BAR))
     assert sc.main(["--report", str(rep), "--bar", str(bar), "--out", str(tmp_path / "v" / "verdict.json")]) == 0
     out = json.loads((tmp_path / "v" / "verdict.json").read_text())
-    assert out["outcome"] == "FRESH DATA ADDS VALUE" and "T34 OUTCOME" in (tmp_path / "v" / "verdict.txt").read_text()
+    assert out["outcome"] == "FRESH DATA ADDS VALUE" and out["bar"] == json.loads(bar.read_text())
+    assert "T34 OUTCOME" in (tmp_path / "v" / "verdict.txt").read_text()
     with pytest.raises(FileExistsError):
         sc.main(["--report", str(rep), "--bar", str(bar), "--out", str(tmp_path / "v" / "verdict.json")])
+    p = policies()
+    del p["C9406@0.3"]
+    rep.write_text(json.dumps(dict(label="t", policies=p, blocks=BLOCKS)))
+    assert sc.main(["--report", str(rep), "--bar", str(bar), "--out", str(tmp_path / "w" / "verdict.json")]) == 4

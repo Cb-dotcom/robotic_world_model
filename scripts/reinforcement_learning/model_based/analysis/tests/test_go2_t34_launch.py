@@ -52,10 +52,11 @@ def test_dry_run_plan_counts_and_budget(tmp_path, capsys):
     assert P["rule_sha256"] == L.score.rule_sha256() == P["settings"]["rule_sha256"]
     assert g["alone"]["low_h"] == pytest.approx((6 * 866 + 6 * 72 + 18 * 286 + 76 * 111) / 3600)
     assert g["alone"]["high_h"] == pytest.approx((6 * 1260 + 6 * 88 + 18 * 495 + 76 * 200) / 3600)
-    three = L.plan(dict(blocks=L.SETTINGS["blocks"][:3], ppo_seeds=[9401, 9402, 9403]), tmp_path / "q")
-    assert three["cells"] == 40 and three["budget"]["alone"]["counts"]["lane"] == 9
-    two_x = L.plan(dict(blocks=L.SETTINGS["blocks"][:3], ppo_seeds=[9401, 9402, 9403], eval_seeds=[94, 95, 96, 97]), tmp_path / "r")
-    assert two_x["cells"] == 80 and two_x["budget"]["alone"]["counts"] == dict(record=0, refit=3, retrain=3, lane=9, cell=80)
+    assert "standalone, 6 blocks 1x, rule v3" in P["protocol"]
+    for variant in (dict(blocks=L.SETTINGS["blocks"][:3], ppo_seeds=[9401, 9402, 9403]),                   # withdrawn 22 Dec
+                    dict(blocks=L.SETTINGS["blocks"][:3], ppo_seeds=[9401, 9402, 9403], eval_seeds=[94, 95, 96, 97])):
+        with pytest.raises(L.StageError, match="exactly the six archived Mixed blocks"):
+            L.plan(variant, tmp_path / "q")
     assert L.main(["dry-run", "--out", str(tmp_path / "d")]) == 0
     assert json.loads((tmp_path / "d" / "plan.json").read_text())["cells"] == 76 and "GPU alone" in capsys.readouterr().out
     assert L.main(["dry-run", "--out", str(tmp_path / "d")]) == 2                        # never overwrites a plan
@@ -73,6 +74,8 @@ def test_dry_run_plan_counts_and_budget(tmp_path, capsys):
     (dict(run_base=6201), "reuse"), (dict(run_base=6401), "reuse"), (dict(run_base=6410), "reuse"),
     (dict(eval_seeds=[92, 93]), "evaluation seeds"), (dict(ppo_seeds=[2901, 9402, 9403, 9404, 9405, 9406]), "PPO seeds"), (dict(run_base=5801), "reuse"), (dict(ppo_iterations=200), "300 PPO"),
     (dict(eval_frictions=[0.3]), "friction"), (dict(rule_sha256="0" * 64), "rule sha256"),
+    (dict(ppo_seeds=[9411, 9412, 9413, 9414, 9415, 9416]), "planned blocks"), (dict(ppo_seeds=[9402, 9401, 9403, 9404, 9405, 9406]), "planned blocks"),
+    (dict(blocks=L.SETTINGS["blocks"][::-1]), "exactly the six"),
     (dict(inventory_sha256="abc"), "inventory_sha256")])
 def test_guards(tmp_path, bad, match):
     with pytest.raises(L.StageError, match=match):
@@ -250,7 +253,7 @@ def test_inventory_binds_every_start_and_its_digest_is_pinned_at_init(tmp_path, 
     ("unlogged", "block 6 (T32 round 1 block 3 (PPO 9103)): input c6_calibration is not record/r3/calibration.npz"),
     ("incomplete", "t32/completion.json does not record a complete launch"),
     ("gate", "block 3 (T28 block 3 (PPO 8003)): stage e3_after is gate_failed"),
-    ("shared", "input calibration_914"), ("no_w", "no stop weight chosen"), ("missing", "FileNotFoundError"),
+    ("shared", "input calibration_914"), ("h24", "input h24_model"), ("no_w", "no stop weight chosen"), ("missing", "FileNotFoundError"),
     ("t16_norm", "input t16_norm"), ("t16_status", "is not the recorded prepare output prepare/data/reset_states.npz")])
 def test_inventory_refuses_every_unbound_or_substituted_file(tmp_path, monkeypatch, edit, match):
     root, paths = repo(tmp_path, monkeypatch)
@@ -272,6 +275,8 @@ def test_inventory_refuses_every_unbound_or_substituted_file(tmp_path, monkeypat
         (arch / "t28" / "status" / "e3_after.json").write_text(json.dumps(dict(state="gate_failed", outputs={})))
     elif edit == "shared":
         save(Path(paths["calibration_914"]), 4242)                                  # not the 914 the launches recorded
+    elif edit == "h24":                                                           # H24: bytes T28 / T32 did not record
+        Path(paths["h24_model"]).write_bytes(b"another H24")
     elif edit == "no_w":
         (arch / "t28" / "retrain" / "r1M" / "run" / "option1.json").write_text(json.dumps(dict(chosen_w=None)))
         st = arch / "t28" / "status" / "retrain.json"
@@ -453,15 +458,54 @@ def test_match_paired_lanes_differ_only_in_the_model(tmp_path, monkeypatch, edit
         log.write_text(buf.getvalue())
         return code
     in_process(lc, monkeypatch, run)
+    monkeypatch.setattr(lc, "history", lambda arm: history())
     if match:
         with pytest.raises(L.StageError, match=match):
             lc.stage_match()
         return
     outs, note = lc.stage_match()
-    assert "12 pairs" in note and lc.pipeline_checks()["run_args_match"]
+    assert "12 pairs" in note and "all 18 lanes paid penalty -1" in note and lc.pipeline_checks()["run_args_match"]
+    pen = json.loads((lc.out / "match" / "penalty.json").read_text())
+    assert pen["ok"] and set(pen["realized_penalty"]) == set(lc.arms()) and lc.pipeline_checks()["realized_penalty"]
+    assert pen["realized_penalty"]["B9402"]["u_first"] == 2.0 and pen["realized_penalty"]["B9402"]["updates"] == 300
     e = json.loads((lc.out / "match" / "expect_C9401_B9401.json").read_text())
     assert e["wm_f8_sha256"] == L.sha256(paths["c1_model"]) and e["wm_u8_sha256"] == L.sha256(lc.round_model("1B"))
     assert json.loads((lc.out / "match" / "expect_A9405_B9405.json").read_text())["wm_f8_sha256"] == L.sha256(paths["h24_model"])
+
+
+def history(u=2.0, pen=-0.04, n=300, lone_first=True):
+    """A lane's wandb history: wandb's first record can be a lone Data/num_terminations row (T29 launch 19 Dec)."""
+    rows = [{"Data/num_terminations": 3}] if lone_first else []
+    return rows + [{L.U_KEY: u + i * 1e-3, L.PEN_KEY: pen, "Loss/policy_learning_rate": 2.5e-4} for i in range(n)]
+
+
+@pytest.mark.parametrize("rows, match", [
+    (history(), None), (history(lone_first=False), None),
+    (history(pen=0.0), "never negative"),                                  # a lane that trained with the penalty off
+    (history(n=299), "299 logged"), (history(u=0.0), "not positive"),
+    (history()[:5] + [{L.U_KEY: 2.0}, {L.PEN_KEY: -0.04}] + history()[6:], "one paired"),    # u and penalty in separate rows
+    (history()[:-1] + [{L.U_KEY: float("nan"), L.PEN_KEY: -0.04}], "non-finite")])
+def test_realized_penalty_every_lane_minus_one(rows, match):
+    q, rec = L.realized_penalty(rows, -1.0, 300)
+    if match is None:
+        assert q == [] and rec["u_first"] == 2.0 and rec["penalty_per_step_mean"] == pytest.approx(-1.0 * rec["u_mean"] * 0.02)
+    else:
+        assert any(match in x for x in q), q
+
+
+def test_match_refuses_a_lane_that_did_not_pay_the_penalty(tmp_path, monkeypatch):
+    root, paths = repo(tmp_path, monkeypatch)
+    lc = init(root, paths)
+    for b in lc.blocks():
+        lc.round_model(b["round"]).parent.mkdir(parents=True)
+        lc.round_model(b["round"]).write_bytes(f"B {b['round']}".encode())
+        for a in ("A", "B", "C"):
+            run_args(lc, b[a], lc.models()[b[a]], b["seed"])
+    in_process(lc, monkeypatch, lambda stage, tag, cmd, log: log.write_text("MATCH: True\n") or 0)
+    monkeypatch.setattr(lc, "history", lambda arm: history(pen=0.0) if arm == "B9404" else history())
+    with pytest.raises(L.StageError, match="realized penalty: B9404: penalty ON but"):
+        lc.stage_match()
+    assert not json.loads((lc.out / "match" / "penalty.json").read_text())["ok"] and not lc.pipeline_checks()["realized_penalty"]
 
 
 def test_match_refuses_a_lane_whose_model_is_not_the_bound_one(tmp_path, monkeypatch):
@@ -481,7 +525,8 @@ def test_report_verdict_and_completion(tmp_path, monkeypatch):
     for rel, body in (("prepare/bind.json", dict(ok=True, inventory_sha256="d" * 64, blocks={})),
                       ("prepare/pool/pool_audit.json", dict(ok=True, groups={}, fresh_rows_found=0)),
                       ("draws/summary.json", dict(ok=True, fits={})), ("retrain/stop_settings.json", dict(chosen_w={})),
-                      ("e3_after/gate.json", dict(ok=True)), ("eval/cells.json", dict(wall_s=[]))):
+                      ("e3_after/gate.json", dict(ok=True)), ("eval/cells.json", dict(wall_s=[])),
+                      ("match/penalty.json", dict(ok=True, realized_penalty={}))):
         (o / rel).parent.mkdir(parents=True, exist_ok=True)
         (o / rel).write_text(json.dumps(body))
     for a in lc.arms():
@@ -490,10 +535,6 @@ def test_report_verdict_and_completion(tmp_path, monkeypatch):
                                                                  world_model="m", optimizer="restored")))
     blocks6 = [dict(seed=s, A=f"A{s}", B=f"B{s}", C=f"C{s}") for s in range(9401, 9407)]
     pol = ts.policies()
-    for s in (9404, 9405, 9406):
-        for t in ("A", "B", "C"):
-            for f in ("0.3", "1"):
-                pol[f"{t}{s}@{f}"] = dict(pol[f"{t}{9401 + (s - 9404)}@{f}"])
     monkeypatch.setattr(lc, "policies", lambda: {t: ("p", "s") for t in ["START", *lc.arms()]})
     monkeypatch.setattr(L.t23, "validated_cells", lambda L_, want: (pol, ["c"] * 76))
     monkeypatch.setattr(lc, "old_data_problems", lambda stages=None: [])
@@ -503,6 +544,7 @@ def test_report_verdict_and_completion(tmp_path, monkeypatch):
     rep = json.loads((o / "report" / "report.json").read_text())
     assert rep["inventory_sha256"] == "d" * 64 and rep["rule_sha256"] == L.score.rule_sha256() and "groups" not in rep["pool_audit"]
     assert [b["seed"] for b in rep["blocks"]] == list(range(9401, 9407)) and rep["old_data_problems"] == []
+    assert rep["realized_penalty"]["ok"]
     (o / "bar.json").write_text(json.dumps(L.score.BAR))
     v = o / "verdict" / "verdict.json"
     assert L.score.main(["--report", str(o / "report" / "report.json"), "--bar", str(o / "bar.json"), "--out", str(v)]) == 0
