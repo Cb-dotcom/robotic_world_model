@@ -144,6 +144,8 @@ def fakes(monkeypatch):
     monkeypatch.setattr(t, "make_heads", lambda sd, L: fake_heads(sd))
     monkeypatch.setattr(tc, "make_policy", lambda name, tr, meta, norm, has_cmd, act: (fake_act, dict(fake=True)))
     monkeypatch.setattr(t, "load_actor", fake_actor)
+    monkeypatch.setitem(t.PINS, "bank", "")                                   # every sha256 starts with ""; q of bank_folder
+    monkeypatch.setitem(t.PINS, "q", 0.25)
 
 
 # ----------------------------------------------------------------------------- synthetic recordings
@@ -242,7 +244,7 @@ def bank_folder(tmp, n=60, seed=7):
     return d / "reset_states.npz"
 
 
-def t28_t29(tmp, monkeypatch):
+def t28_t29(tmp, monkeypatch, bank):
     start = tmp / "start_policy_4298.pt"
     start.write_text(json.dumps(dict(bias=0.0, early=0.0)))
     monkeypatch.setitem(t.PINS, "start", t.sha(start)[:12])
@@ -258,7 +260,10 @@ def t28_t29(tmp, monkeypatch):
             rel = Path("logs/p2/t29/runs") / tag / "policy_4597.pt"
             (tmp / "wt29" / rel).parent.mkdir(parents=True)
             (tmp / "wt29" / rel).write_text(json.dumps(dict(bias=0.01 * (k + 1), early=early)))
-            (t29 / "train" / f"{tag}.json").write_text(json.dumps(dict(policy=str(rel), policy_sha256=t.sha(tmp / "wt29" / rel))))
+            (tmp / "wt29" / rel.parent / "run_args.json").write_text(json.dumps(dict(startup_resets_sha256=t.sha(bank),
+                                                                                       startup_reset_share=0.25)))
+            (t29 / "train" / f"{tag}.json").write_text(json.dumps(dict(policy=str(rel), policy_sha256=t.sha(tmp / "wt29" / rel),
+                                                                       run_dir=str(rel.parent))))
     return start, t28, t29
 
 
@@ -379,7 +384,9 @@ def test_model_tables_std32_rows_and_contexts(tmp_path, fakes):
     tr, _ = q_load(p)
     eps, _ = t.spawn_episodes(tr, episodes_of(tr, NORM, "x")[0], NORM)
     sd = SD()
-    su, std, same, u_rows = t.model_tables(sd, fake_heads(sd), eps, NORM, tilt_deg, 2)
+    su, std, same, rows, bad = t.model_tables(sd, fake_heads(sd), eps, NORM, tilt_deg, 2)
+    u_rows = rows["u"]
+    assert bad == dict(startup=0, std32=0) and set(rows) == set(t.MOD) and [len(v) for v in rows["ae"]] == [120, 45, 20]
     names = [s[0] for s in t.SEGS]
     S, N = su.arrays("u")
     assert list(N[:, names.index("early")]) == [50, 45, 20] and N[0, names.index("later")] == 70
@@ -414,16 +421,19 @@ def test_closed_loop_reads_nothing_after_the_spawn(tmp_path, fakes):
     tr, _ = q_load(p)
     eps, _ = t.spawn_episodes(tr, episodes_of(tr, NORM, "x")[0], NORM)
     sd = SD()
-    T, Tc = t.closed_tables(sd, fake_heads(sd), fake_act, eps, NORM, tilt_deg, 8)
+    T, Tc, Tm, gaps, bad = t.closed_tables(sd, fake_heads(sd), fake_act, eps, NORM, tilt_deg, 8)
+    assert len(gaps) == 2 and bad == dict(through_first_stop=0, after_first_stop=0)
     for e in eps:
         e.S[1:] = 30.0
         e.A[1:] = 9.0
         e.feat[1:] = 9.0
-    T2, Tc2 = t.closed_tables(sd, fake_heads(sd), fake_act, eps, NORM, tilt_deg, 8)
+    T2, Tc2, Tm2, _, _ = t.closed_tables(sd, fake_heads(sd), fake_act, eps, NORM, tilt_deg, 8)
     for m in ("imag_tilt", "u_cl", "p_stop_cl"):
         assert np.array_equal(T.arrays(m)[0], T2.arrays(m)[0])
-    for m in ("stop50", "cum_stop50", "imag_max_tilt_ge20"):
+    for m in ("stop50", "cum_stop50", "imag_max_tilt_ge20", "imag_max_tilt_ge20_through_stop", "episode_any_copy_stop50"):
         assert np.array_equal(Tc.arrays(m)[0], Tc2.arrays(m)[0])
+    for m in ("imag_tilt", "u_cl", "p_stop_cl", "first_stop"):
+        assert np.array_equal(Tm.arrays(m)[0], Tm2.arrays(m)[0])
     assert not np.array_equal(T.arrays("tilt_gap")[0], T2.arrays("tilt_gap")[0])     # the gap reads the physics rows
     S, N = Tc.arrays("phys_fall_le50")
     assert list(S[:, 0]) == [0.0, 1.0] and list(Tc.arrays("stop50")[1][:, 0]) == [E, E]
@@ -436,7 +446,7 @@ def test_closed_loop_reads_nothing_after_the_spawn(tmp_path, fakes):
 def test_full_run(tmp_path, fakes, monkeypatch, capsys):
     mp = manifest(tmp_path)
     bank = bank_folder(tmp_path)
-    start, t28, t29 = t28_t29(tmp_path, monkeypatch)
+    start, t28, t29 = t28_t29(tmp_path, monkeypatch, bank)
     (t29 / "report").mkdir()
     (t29 / "report" / "lanes.json").write_text(json.dumps(dict(startup_resets_sha256=t.sha(bank))))
     rc = t.main(argv(mp, tmp_path / "o", bank, "--t28", str(t28), "--t29", str(t29), "--start", str(start)))
@@ -485,7 +495,7 @@ def test_run_without_t28_and_infeasible_closed_loop(tmp_path, fakes, monkeypatch
 def test_refusals(tmp_path, fakes, monkeypatch, capsys):
     mp = manifest(tmp_path)
     bank = bank_folder(tmp_path)
-    start, t28, t29 = t28_t29(tmp_path, monkeypatch)
+    start, t28, t29 = t28_t29(tmp_path, monkeypatch, bank)
     sealed = tmp_path / "sealed_bank.npz"
     sealed.write_bytes(bank.read_bytes())
     assert t.main(argv(mp, tmp_path / "o1", sealed)) == 2
@@ -514,3 +524,170 @@ def test_gate_failure_writes_nothing(tmp_path, fakes, monkeypatch, capsys):
     monkeypatch.setattr(t, "tf_pass", shifted)
     assert t.main(argv(mp, tmp_path / "o", bank)) == 3 and not (tmp_path / "o").exists()
     assert "GATE" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------------------- 22 Dec v2: verification additions
+
+def test_stop_rule_is_the_imagination_round():
+    """go2_flat.py:130 sigmoid(x).round().bool(): p = 0.5 (logit 0, or a logit too small to move a float32 sigmoid) is no stop."""
+    got = t.stop_rule(np.array([-50.0, -1.0, 0.0, 1e-9, 0.01, 1.0, 80.0]))
+    assert got.tolist() == [False, False, False, False, True, True, True]
+
+
+def counting_heads(sd, nan_at=None, nan_copy=0):
+    """fake_heads with driving-head logits +5 from call index 10 + head (copy h first stops at step 11 + h), else -5; with
+    nan_at, the copy's predicted state is NaN from that call on (it propagates through its own predictions)."""
+    base, calls = fake_heads(sd), [0]
+
+    def heads(xs, xa):
+        means, u, lg = base(xs, xa)
+        m = calls[0]
+        calls[0] += 1
+        B = means.shape[1]
+        lg = np.where(m >= 10 + np.arange(E)[:, None], 5.0, -5.0) * np.ones((1, B))
+        if nan_at is not None and m >= nan_at:
+            means = means.copy()
+            means[:, np.arange(B) % E == nan_copy] = np.nan
+        return means, u, lg
+    return heads
+
+
+def test_closed_loop_masks_after_the_first_stop_and_counts_nonfinite(tmp_path, fakes):
+    p = trace(tmp_path / "r.npz", [[(80, "time_out")], [(30, "fall")], [(70, "time_out")]])
+    tr, _ = q_load(p)
+    eps, _ = t.spawn_episodes(tr, episodes_of(tr, NORM, "x")[0], NORM)
+    n = len(eps)
+    sd = SD()
+    T, Tc, Tm, gaps, bad = t.closed_tables(sd, counting_heads(sd), fake_act, eps, NORM, tilt_deg, 8)
+    pc = Tm.prof_counts()
+    assert pc["first_stop"]["sum"][10:10 + E] == [n] * E and sum(pc["first_stop"]["sum"]) == n * E
+    for j in range(t.CL_STEPS):                                               # copies alive at step j + 1: first stop >= j
+        assert pc["imag_tilt"]["n"][j] == n * sum(10 + h >= j for h in range(E))
+    assert T.prof_counts()["imag_tilt"]["n"] == [n] * t.CL_STEPS               # untruncated: every copy, every step
+    c = t.counts(Tc)
+    assert c["stop50"] == dict(k=n * E, n=n * E) and c["episode_any_copy_stop50"] == dict(k=n, n=n)
+    assert bad == dict(through_first_stop=0, after_first_stop=0)
+    _, _, _, _, bad = t.closed_tables(sd, counting_heads(sd, nan_at=20), fake_act, eps, NORM, tilt_deg, 8)
+    assert bad == dict(through_first_stop=0, after_first_stop=n * 30)        # copy 0 stops at index 10: NaN 20..49 is after
+    _, _, Tm5, _, bad = t.closed_tables(sd, counting_heads(sd, nan_at=5), fake_act, eps, NORM, tilt_deg, 8)
+    assert bad == dict(through_first_stop=n * 6, after_first_stop=n * 39)     # 5..10 valid, 11..49 after
+    assert Tm5.prof_counts()["u_cl"]["n"][6] == n * (E - 1)                   # non-finite u (from the NaN input) not averaged
+
+
+def test_model_tables_count_nonfinite_on_valid_rows_only(tmp_path, fakes):
+    p = trace(tmp_path / "r.npz", [[(80, "time_out")], [(30, "fall")]])
+    tr, _ = q_load(p)
+    eps, _ = t.spawn_episodes(tr, episodes_of(tr, NORM, "x")[0], NORM)
+    sd = SD()
+    base, calls = fake_heads(sd), [0]
+
+    def heads(xs, xa):
+        means, u, lg = base(xs, xa)
+        m = calls[0]
+        calls[0] += 1
+        means = means.copy()
+        if m == 5:
+            means[:, 0] = np.nan                                              # episode 0, step 6: valid
+        if m == 40:
+            means[:, 1] = np.nan                                              # episode 1 (L = 30), step 41: padding
+        return means, u, lg
+    *_, bad = t.model_tables(sd, heads, eps, NORM, tilt_deg, 8)
+    assert bad == dict(startup=1, std32=0)
+
+
+def test_prefall_age_matched_controls():
+    L = [30, 100, 200, 10, 600, 5]
+    kind = ["fall", "time_out", "time_out", "fall", "fall", "fall"]
+    rows = dict(u=[np.arange(1, min(x, 500) + 1) * (10.0 if i in (0, 3, 5) else 1.0) for i, x in enumerate(L)])
+    r = t.prefall(L, kind, rows)
+    p1 = r["1"]["u"]
+    assert p1["falls"] == 4 and p1["excluded"] == dict(before_spawn=0, beyond_rows=1, no_control=0, nonfinite=0)
+    got = {x[0]: x for x in p1["pairs"]}
+    assert got[30] == [30, 290.0, 29.0, 3]                                    # controls: L 100, 200, 600 (alive after 30)
+    assert got[10] == [10, 90.0, (90 + 9 + 9 + 9) / 4, 4]                     # L 30 is a control: alive after step 10
+    assert got[5][2] == pytest.approx((40 + 4 + 4 + 40 + 4) / 5)
+    assert r["8"]["u"]["excluded"]["before_spawn"] == 1                       # L 5: step -3
+    s = t.prefall_summary(p1["pairs"])
+    assert s["n"] == 3 and s["n_fall_above_control"] == 3
+    r2 = t.prefall([50, 20], ["fall", "time_out"], dict(u=[np.ones(50), np.ones(20)]))
+    assert r2["1"]["u"]["excluded"]["no_control"] == 1 and r2["1"]["u"]["pairs"] == []
+
+
+def test_bank_pins_and_t29_records(tmp_path, fakes, monkeypatch):
+    bank = bank_folder(tmp_path)
+    start, t28, t29 = t28_t29(tmp_path, monkeypatch, bank)
+    q = json.loads((bank.parent / "manifest.json").read_text())["startup_reset_share"]
+    binfo = dict(sha256=t.sha(bank), q=q)
+    rec, prob = t.bank_check(binfo, t29)
+    assert prob == [] and rec["sha_records"] == 12 and rec["q_records"] == 12 and rec["q_values"] == [0.25]
+    assert t.bank_check(binfo, None)[0]["t29"].startswith("not checked")
+    ra = tmp_path / "wt29" / "logs" / "p2" / "t29" / "runs" / "OFF2903" / "run_args.json"
+    ra.write_text(json.dumps(dict(startup_resets_sha256="0" * 64, startup_reset_share=0.3)))
+    _, prob = t.bank_check(binfo, t29)
+    assert len(prob) == 2 and "OFF2903" in prob[0] and "not the bank's q" in prob[1]
+    monkeypatch.setitem(t.PINS, "bank", "f" * 12)
+    monkeypatch.setitem(t.PINS, "q", 0.39)
+    _, prob = t.bank_check(binfo, None)
+    assert len(prob) == 2 and "pinned" in prob[0] and "pinned" in prob[1]
+
+
+def test_nonfinite_prediction_is_a_named_problem(tmp_path, fakes, monkeypatch, capsys):
+    mp = manifest(tmp_path)
+    bank = bank_folder(tmp_path)
+
+    made = [0]
+
+    def nan_heads(sd, L):
+        base, calls, me = fake_heads(sd), [0], made[0]
+        made[0] += 1
+
+        def heads(xs, xa):
+            means, u, lg = base(xs, xa)
+            calls[0] += 1
+            if me == 2 and calls[0] == 3:                                     # lane 2 (gates done), startup pass step 3
+                means = means.copy()
+                means[:, 0, 4] = np.nan
+            return means, u, lg
+        return heads
+    monkeypatch.setattr(t, "make_heads", nan_heads)
+    assert t.main(argv(mp, tmp_path / "o", bank)) == 1
+    j = json.loads((tmp_path / "o" / "t38.json").read_text())
+    assert any("valid rows with a non-finite predicted state, u or stop logit (startup pass)" in p for p in j["problems"])
+
+
+def test_read_existing_json(tmp_path, fakes, monkeypatch, capsys):
+    import t38_read as rd
+    mp = manifest(tmp_path)
+    bank = bank_folder(tmp_path)
+    start, t28, t29 = t28_t29(tmp_path, monkeypatch, bank)
+    assert t.main(argv(mp, tmp_path / "o", bank, "--t28", str(t28), "--t29", str(t29), "--start", str(start))) == 0
+    capsys.readouterr()
+    jp = tmp_path / "o" / "t38.json"
+    assert rd.main([str(tmp_path / "o" / "t3*.json")]) == 0
+    out = capsys.readouterr().out
+    assert "######## R1-R3" in out and "######## R4" in out and out.index("######## R1-R3") < out.index("######## R4")
+    assert "OFF_1,1@1.0 M closed loop (untruncated): stop by 50 0/45 copies" in out and "finite: OK" in out
+    assert "profile phys tilt n " in out and "masked" in out and "pre-fall" in out
+    j = json.loads(jp.read_text())
+    for x in j["lanes"].values():                                             # the 22 Dec run's schema (commit e5b1434)
+        x.get("phys", {}).pop("profile_1_50_counts", None)
+        x.pop("prefall", None)
+        for v in x.get("model", {}).values():
+            v.pop("profile_1_50_counts", None)
+            v.pop("nonfinite_valid_rows", None)
+        for v in x.get("closed_loop", {}).values():
+            for k in ("counts", "masked", "profile_1_50_counts", "nonfinite_copy_steps", "stop_rule"):
+                v.pop(k, None)
+    j["bank"].pop("check")
+    monkeypatch.setitem(rd.PINS, "bank", "")                                  # the reader's own pins (75971b5acca4, 0.390)
+    monkeypatch.setitem(rd.PINS, "q", 0.25)
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps(j))
+    assert rd.main([str(old)]) == 0
+    out = capsys.readouterr().out
+    assert "OFF_1,1@1.0 M closed loop (untruncated): stop by 50 0/45 copies" in out and "not stored" in out
+    assert "stop rule of this run: p >= 0.5" in out
+    j["lanes"]["OFF_1,1@1.0"]["model"]["M"]["startup"]["u"]["rows"]["1-5"] -= 1    # one row skipped: a non-finite u
+    old.write_text(json.dumps(j))
+    assert rd.main([str(old)]) == 1 and "NON-FINITE" in capsys.readouterr().out
+    assert rd.main([str(tmp_path / "nothing*.json")]) == 2

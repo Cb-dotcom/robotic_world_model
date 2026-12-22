@@ -49,19 +49,36 @@ R2 model on recorded transitions (teacher forced, recorded states and actions). 
 R2b closed loop in imagination from the physics spawn (T33-causal's closed_roll, imported unchanged): copy h driven by
   head h, first input (spawn state, recorded a_1), later actions from the lane's own recorded policy on the observation
   rebuilt from the copy's own state, its own previous action and the step-1 command held (no row after the spawn is
-  read), 50 steps, under M_1,k and H24. Per copy: imagined tilt per step, u, p_stop; imagined stop by step 50 = any
-  driving-head p_stop >= 0.5 (go2_flat._parse_terminations rounds the sigmoid); cumulative stop 1 - prod(1 - p); imagined
-  max tilt >= 20 deg (T32's walking limit). Beside the same episode's physics: tilt gap (imagined copy-mean - recorded) on
-  steps where the episode is alive; physics fall by step 50; recorded max tilt >= 20 deg within steps 1..min(L, 50).
-  Split: episodes that physically fell by step 50 vs episodes with L > 100. Needs policy_observation, previous_action,
-  state, command and a policy passing policy_loop.policy_checks, else "infeasible" for that lane (a problem).
-R3 start-state coverage. Spawn vectors (state 45 with torque 0 + previous action 12) of every kept episode (T32 lanes
+  read), 50 steps, under M_1,k and H24. Per copy: imagined tilt per step, u, p_stop; imagined stop = the imagination's
+  own rule on the driving head's logit, envs/go2_flat.py:130 torch.sigmoid(x).round().bool() (stop iff p > 0.5; torch
+  rounds half to even, so p = 0.5 is no stop), applied at envs/base.py:240 / :280; p15_train.py:34-37 default
+  ("selected", 0.5), for which termination_rule.install patches nothing (termination_rule.py:26, :117). Cumulative stop
+  1 - prod(1 - p); imagined max tilt >= 20 deg (T32's walking limit). Beside the same episode's physics: tilt gap (imagined
+  copy-mean - recorded) on steps where the episode is alive; physics fall by step 50; recorded max tilt >= 20 deg within
+  steps 1..min(L, 50). Split: episodes that physically fell by step 50 vs episodes with L > 100. UNTRUNCATED: every copy
+  is rolled all 50 steps (the imagination would have reset it at its first stop); MASKED (22 Dec v2): per copy, the steps
+  after its first predicted stop are dropped (the stop step is kept), reported separately at copy level, with the first
+  stop step counts. Counts are written unrounded with their denominators (copies, episodes). Needs policy_observation,
+  previous_action, state, command and a policy passing policy_loop.policy_checks, else "infeasible" (a problem).
+R2c pre-fall alignment (22 Dec v2): for every physical fall at step L_f <= 500 and k in 1, 4, 8, the startup-context
+  values at step L_f - k (u, |tilt err|, signed tilt err = one-step imagined - real tilt, nRMSE, p_stop; and the closed-loop
+  tilt gap where L_f - k <= 50) against the mean over the same lane's episodes still alive after step L_f (age-matched
+  surviving starts); pooled per arm and friction. Falls with no control or L_f - k < 1 are counted, not used.
+Non-finite (22 Dec v2): a non-finite predicted state, u or stop logit on a valid row (teacher forced: steps 1..min(L,
+  500) and every std32 row; closed loop: through each copy's first stop) is a named problem (exit 1); non-finite values
+  after a copy's first stop are a separate named problem (they affect only the untruncated projections).
+Bank check (22 Dec v2): sha256 prefix and q pinned (PINS); with --t29, every startup_resets_sha256 and
+  startup_reset_share in T29's JSON records and in the 12 trainings' run_args.json must equal the bank's; else a problem.
+R3 start-state distribution (not coverage: the fitter does train on first transitions, its startup windows begin at a
+  physical reset row, go2_startup_prepare.py:19; R3 measures how far the physics spawns and first steps lie from the
+  bank's startup examples). Spawn vectors (state 45 with torque 0 + previous action 12) of every kept episode (T32 lanes
   pooled per friction; START) against the bank, in the normalizer's units (state_std, action_std): nearest-neighbour
   distance to the bank vs the bank's leave-one-out nearest-neighbour distances (share above the bank's 99th percentile);
   per dimension the share outside the bank's [min, max] (1e-6 tolerance) and the standardized mean difference; share with
   any dimension outside. Step 1 (row 0 state 45 + a_1 12) against the first successors of the bank's startup segments, the
   same way, when startup.json and segments/ are present.
-R4 policy replay on START's own recorded observations (T35's design): every kept T28 nominal episode, steps 1..500, the 13
+R4 (SEPARATE from R1-R3: T29 actors open loop, NOT what they experienced in physics; T29 recorded no traces) policy
+  replay on START's own recorded observations (T35's design): every kept T28 nominal episode, steps 1..500, the 13
   deterministic actors (policy_loop.Policy, recorder clip) on the recorded policy_observation. START must reproduce its
   recorded actions (max |error| <= 1e-3), else R4 is "infeasible". Per row: |ON_k - OFF_k|, |ON_k - START|,
   |OFF_k - START|, |ON_k|, |OFF_k| (raw action units), and (|OFF_k - START| - |ON_k - START|) paired. Spearman of
@@ -91,7 +108,7 @@ import go2_t33_causal_ranking as tc                                           # 
 t33 = tc.t33
 
 TC_SHA = "249f2db8b8b2bbf12ff407275189cc4069ec051efbb1d57fc8a60b0d29efe035"   # go2_t33_causal_ranking.py at d47814f
-PINS = dict(start="c9602925006d")
+PINS = dict(start="c9602925006d", bank="75971b5acca4", q=0.390)              # bank / q: T38 run of 22 Dec
 FINAL = "policy_4597.pt"
 PAIRS = tuple((f"ON290{k}", f"OFF290{k}") for k in range(1, 7))
 FORBIDDEN = ("anymal", "t15", "holdout", "sealed")
@@ -102,7 +119,8 @@ CL_SEGS = SEGS[:3] + (("early", 1, 50),)
 FALL_BINS = (("1-25", 1, 25), ("26-50", 26, 50), ("51-100", 51, 100), ("101-500", 101, 500), (">500", 501, None))
 JSON_CAP = 5 << 20                                                            # T29 records searched for the bank sha256
 MODEL_CHUNK = 128                                                             # episodes per teacher-forced pass (memory)
-N_BOOT, SEED, GATE_TOL, ACTION_TOL, STOP_P, TILT_HIGH, NN_Q, RANGE_TOL = 2000, 0, 1e-5, 1e-3, 0.5, 20.0, 99, 1e-6
+N_BOOT, SEED, GATE_TOL, ACTION_TOL, TILT_HIGH, NN_Q, RANGE_TOL, Q_TOL = 2000, 0, 1e-5, 1e-3, 20.0, 99, 1e-6, 5e-4
+PRE_K = (1, 4, 8)                                                             # steps before a physical fall
 TORQUE, GRAV = slice(33, 45), slice(6, 9)
 NEED_KEYS = ("state", "previous_action", "episode_step")
 PHYS = ("tilt", "roll_rate", "pitch_rate", "wxy", "act", "dact", "tau")
@@ -156,6 +174,10 @@ class Tab:
         if metric not in self.P:
             return None
         return [fnum(x) for x in ratio(*self.P[metric])]
+
+    def prof_counts(self):
+        """{metric: {sum, n}} per step 1..prof_len: the profile's numerators and denominators (rows with a finite value)."""
+        return {m: dict(sum=[float(x) for x in s], n=[int(x) for x in n]) for m, (s, n) in self.P.items()}
 
     def arrays(self, metric, mask=None):
         S, N = np.asarray(self.S[metric], np.float64), np.asarray(self.N[metric], np.float64)
@@ -242,6 +264,65 @@ def spearman(a, b):
     if m.sum() < 3 or a[m].std() == 0 or b[m].std() == 0:
         return None
     return float(np.corrcoef(ranks(a[m]), ranks(b[m]))[0, 1])
+
+
+def counts(tab, mask=None):
+    """{metric: {k, n}} over all rows of a one-segment Tab: unrounded numerator (a count for 0/1 metrics) and denominator."""
+    out = {}
+    for m in tab.S:
+        S, N = tab.arrays(m, mask)
+        out[m] = dict(k=float(S.sum()), n=int(N.sum()))
+    return out
+
+
+def stop_rule(lg):
+    """The imagination's stop on logits: envs/go2_flat.py:130 torch.sigmoid(x).squeeze(-1).round().bool()."""
+    try:
+        import torch
+    except ImportError:          # shortcut: laptop tests have no torch; float32 sigmoid > 0.5 (torch may differ by 1 ulp at 0.5)
+        with np.errstate(over="ignore"):
+            return (np.float32(1) / (np.float32(1) + np.exp(-np.asarray(lg, np.float32)))) > np.float32(0.5)
+    return torch.sigmoid(torch.from_numpy(np.ascontiguousarray(lg, np.float32))).round().bool().numpy()
+
+
+def prefall(L, kind, rows, ks=PRE_K):
+    """Per k and metric: value at step L_f - k of every physical fall vs the mean at the same step over the episodes still
+    alive after step L_f (same lane). rows: {metric: per-episode arrays, index 0 = step 1}. -> pairs [L_f, fall, ctrl, n_ctrl]
+    and the falls not used."""
+    L, fell = np.asarray(L), np.asarray(kind) == "fall"
+    out = {}
+    for k in ks:
+        out[str(k)] = {}
+        for q, vals in rows.items():
+            pairs, ex = [], dict(before_spawn=0, beyond_rows=0, no_control=0, nonfinite=0)
+            for i in np.flatnonzero(fell):
+                s = int(L[i]) - k
+                if s < 1:
+                    ex["before_spawn"] += 1
+                    continue
+                if s > len(vals[i]):
+                    ex["beyond_rows"] += 1
+                    continue
+                v = float(vals[i][s - 1])
+                if not np.isfinite(v):
+                    ex["nonfinite"] += 1
+                    continue
+                c = [float(vals[j][s - 1]) for j in np.flatnonzero(L > L[i]) if len(vals[j]) >= s and np.isfinite(vals[j][s - 1])]
+                if not c:
+                    ex["no_control"] += 1
+                    continue
+                pairs.append([int(L[i]), v, float(np.mean(c)), len(c)])
+            out[str(k)][q] = dict(falls=int(fell.sum()), excluded=ex, pairs=pairs)
+    return out
+
+
+def prefall_summary(pairs):
+    if not pairs:
+        return dict(n=0)
+    P = np.asarray(pairs, np.float64)
+    return dict(n=len(P), fall_mean=float(P[:, 1].mean()), control_mean=float(P[:, 2].mean()),
+                diff_mean=float((P[:, 1] - P[:, 2]).mean()), n_fall_above_control=int((P[:, 1] > P[:, 2]).sum()),
+                controls_median=float(np.median(P[:, 3])))
 
 
 # ----------------------------------------------------------------------------- recordings and episodes
@@ -353,26 +434,33 @@ def errors(M, G, rec, norm, tilt):
                 nrmse=np.sqrt(((M.mean(1, dtype=np.float64) - rec) ** 2).mean(-1)), p_stop=sigmoid(G).mean(1))
 
 
+def bad_rows(M, U, G):
+    """M [n, E, k, 45], U [n, k], G [n, E, k] -> [n, k] True where the state, u or a stop logit is not finite."""
+    return ~(np.isfinite(M).all((1, 3)) & np.isfinite(U) & np.isfinite(G).all(1))
+
+
 def model_tables(sd, heads, eps, norm, tilt, chunk):
     """R2 for one model on the kept episodes (order kept). -> startup Tab, std32 Tab, startup Tab on the std32 rows,
-    per-episode startup u rows."""
-    T_su, T_std, T_same, u_rows = Tab(), Tab(), Tab(), []
+    per-episode startup rows {metric: arrays}, non-finite valid rows {startup, std32}."""
+    T_su, T_std, T_same, ep_rows, bad = Tab(), Tab(), Tab(), {q: [] for q in MOD}, dict(startup=0, std32=0)
     for c0 in range(0, len(eps), chunk):
         ch = eps[c0:c0 + chunk]
         k = max(min(e.L, MAX_STEP) for e in ch)
         X = [Ext(e, min(e.L, MAX_STEP)) for e in ch]
         Sx, Ax = stack([x.S for x in X], k + 1), stack([x.A for x in X], k + 1)
         M, U, G = tf_pass(sd, heads, Sx, Ax, 1, k)
+        valid = np.arange(k)[None] < np.array([min(e.L, MAX_STEP) for e in ch])[:, None]   # padded rows are not valid
+        bad["startup"] += int((bad_rows(M, U, G) & valid).sum())
         met = errors(M, G, Sx[:, 1:k + 1], norm, tilt)
         met["u"] = U
         for i, e in enumerate(ch):
             n = min(e.L, MAX_STEP)
             for q in MOD:
                 T_su.add(q, met[q][i, :n])
+                ep_rows[q].append(met[q][i, :n].copy())
             rows = np.arange(H_CTX, n, STD_STRIDE)
             for q in MOD:
                 T_same.add(q, met[q][i, rows], steps=rows + 1)
-            u_rows.append(U[i, :n].copy())
         pairs = [(i, r) for i, e in enumerate(ch) for r in range(H_CTX, min(e.L, MAX_STEP), STD_STRIDE)]
         got = {q: {} for q in MOD}
         for p0 in range(0, len(pairs), 4 * chunk):
@@ -380,6 +468,7 @@ def model_tables(sd, heads, eps, norm, tilt, chunk):
             Sw = np.stack([ch[i].S[r - H_CTX:r + 1] for i, r in pp])
             Aw = np.stack([ch[i].A[r - H_CTX:r + 1] for i, r in pp])
             M1, U1, G1 = tf_pass(sd, heads, Sw, Aw, H_CTX, 1)
+            bad["std32"] += int(bad_rows(M1, U1, G1).sum())
             m1 = errors(M1, G1, Sw[:, H_CTX:H_CTX + 1], norm, tilt)
             m1["u"] = U1
             for z, (i, r) in enumerate(pp):
@@ -389,7 +478,7 @@ def model_tables(sd, heads, eps, norm, tilt, chunk):
             rows = np.arange(H_CTX, min(e.L, MAX_STEP), STD_STRIDE)
             for q in MOD:
                 T_std.add(q, [got[q][i, r] for r in rows], steps=rows + 1)
-    return T_su, T_std, T_same, u_rows
+    return T_su, T_std, T_same, ep_rows, bad
 
 
 class Stash:
@@ -405,9 +494,13 @@ class Stash:
 
 
 def closed_tables(sd, heads, act, eps, norm, tilt, chunk):
-    """R2b for one model: closed loop from the physics spawn (T33-causal closed_roll, H = 1, start j = 1 of S')."""
-    T, Tc = Tab(CL_SEGS), Tab((("all", 1, None),), prof=0)
+    """R2b for one model: closed loop from the physics spawn (T33-causal closed_roll, H = 1, start j = 1 of S').
+    -> T (per episode, copy means, untruncated), Tc (per copy / episode shares), Tm (per copy, MASKED after the copy's first
+    stop), per-episode untruncated tilt gaps [50], non-finite copy-steps {through_first_stop, after_first_stop}."""
+    T, Tc, Tm, gaps = Tab(CL_SEGS), Tab((("all", 1, None),), prof=0), Tab(CL_SEGS), []
+    bad = dict(through_first_stop=0, after_first_stop=0)
     sm, ss = norm["state_mean"].astype(np.float64), norm["state_std"].astype(np.float64)
+    steps = np.arange(CL_STEPS)
     for c0 in range(0, len(eps), chunk):
         ch = eps[c0:c0 + chunk]
         X = [Ext(e, min(e.L, 2)) for e in ch]                                # nothing after the first recorded row is read
@@ -415,23 +508,41 @@ def closed_tables(sd, heads, act, eps, norm, tilt, chunk):
         Xp, Up = tc.closed_roll(sd, st, act, X, [(i, 1) for i in range(len(ch))], CL_STEPS, 1)
         n, E = Up.shape[:2]
         drive, cols = np.tile(np.arange(E), n), np.arange(n * E)
-        P = np.stack([sigmoid(lg[drive, cols]).reshape(n, E) for lg in st.logits], -1)    # [n, E, steps]
+        G = np.stack([np.asarray(lg)[drive, cols].reshape(n, E) for lg in st.logits], -1)  # driving-head logits [n, E, steps]
+        P, stop = sigmoid(G), stop_rule(G)
+        first = np.where(stop.any(-1), stop.argmax(-1), CL_STEPS)            # first stop index per copy (CL_STEPS: none)
+        alive = steps <= first[..., None]                                     # the stop step itself is kept
+        nonfin = ~(np.isfinite(Xp).all(-1) & np.isfinite(Up) & np.isfinite(G))
+        bad["through_first_stop"] += int((nonfin & alive).sum())
+        bad["after_first_stop"] += int((nonfin & ~alive).sum())
         it = tilt(Xp[..., GRAV].astype(np.float64) * ss[GRAV] + sm[GRAV])                 # [n, E, steps]
         for i, e in enumerate(ch):
             k = min(e.L, CL_STEPS)
             rt = tilt(e.S[:k, GRAV].astype(np.float64) * ss[GRAV] + sm[GRAV])
             gap = np.full(CL_STEPS, np.nan)
             gap[:k] = it[i].mean(0)[:k] - rt
+            gaps.append(gap)
             T.add("tilt_gap", gap)
             T.add("imag_tilt", it[i].mean(0))
             T.add("u_cl", Up[i].mean(0))
             T.add("p_stop_cl", P[i].mean(0))
-            Tc.add("stop50", (P[i] >= STOP_P).any(1).astype(np.float64))
+            Tc.add("stop50", stop[i].any(1).astype(np.float64))
             Tc.add("cum_stop50", 1 - np.prod(1 - P[i], 1))
             Tc.add("imag_max_tilt_ge20", (it[i].max(1) >= TILT_HIGH).astype(np.float64))
+            Tc.add("imag_max_tilt_ge20_through_stop", (np.where(alive[i], it[i], -np.inf).max(1) >= TILT_HIGH).astype(np.float64))
+            Tc.add("episode_any_copy_stop50", [float(stop[i].any())])
             Tc.add("phys_fall_le50", [float(e.kind == "fall" and e.L <= CL_STEPS)])
             Tc.add("phys_max_tilt_ge20", [float(rt.max() >= TILT_HIGH)])
-    return T, Tc
+            for h in range(E):
+                a, g = alive[i, h], np.full(CL_STEPS, np.nan)
+                g[:k] = it[i, h, :k] - rt
+                m = lambda v: np.where(a, v, np.nan)
+                Tm.add("imag_tilt", m(it[i, h]))
+                Tm.add("u_cl", m(Up[i, h]))
+                Tm.add("p_stop_cl", m(P[i, h]))
+                Tm.add("tilt_gap", m(g))
+                Tm.add("first_stop", m((steps == first[i, h]).astype(np.float64)))   # profile sum = copies first stopping
+    return T, Tc, Tm, gaps, bad
 
 
 # ----------------------------------------------------------------------------- gates
@@ -511,13 +622,22 @@ def run_lane(spec, L, model, activation, state, problems):
             state["tf"] = gate_tf(state["t31"], sd, heads, eps_all, norm)
         if not state["cl"]:
             state["cl"] = gate_closed(state["t31"], sd, heads, eps_all, norm)
-        su, std, same, u_rows = model_tables(sd, heads, eps_all, norm, L.q.tilt_deg, MODEL_CHUNK)
-        out["model"][mname] = dict(startup=su, std32=std, startup_on_std_rows=same)
+        su, std, same, ep_rows, bad = model_tables(sd, heads, eps_all, norm, L.q.tilt_deg, MODEL_CHUNK)
+        out["model"][mname] = dict(startup=su, std32=std, startup_on_std_rows=same, nonfinite=bad)
+        problems += [f"{name} {mname}: {v} valid rows with a non-finite predicted state, u or stop logit ({kk} pass)"
+                     for kk, v in bad.items() if v]
         if spec.get("keep_obs") and mname == "H24":
-            out["u_rows"] = u_rows
+            out["u_rows"] = ep_rows["u"]
         if all(act is not None for act, a0, a1 in acts if a1 > a0):           # every recording of the lane, or none
-            out["closed"][mname] = merge_tabs([closed_tables(sd, heads, act, eps_all[a0:a1], norm, L.q.tilt_deg, opt.CHUNK)
-                                               for act, a0, a1 in acts if a1 > a0])
+            cl = merge_tabs([closed_tables(sd, heads, act, eps_all[a0:a1], norm, L.q.tilt_deg, opt.CHUNK)
+                             for act, a0, a1 in acts if a1 > a0])
+            out["closed"][mname] = cl
+            ep_rows["tilt_gap_cl"] = cl[3]
+            problems += [f"{name} {mname}: closed loop, {v} copy-steps with a non-finite predicted state, u or stop logit "
+                         f"{kk.replace('_', ' ')}" + (" (untruncated projections only)" if kk == "after_first_stop" else "")
+                         for kk, v in cl[4].items() if v]
+        out.setdefault("prefall", {})[mname] = prefall([e.L for e in eps_all], [e.kind for e in eps_all], ep_rows)
+        del ep_rows
     if spec.get("keep_obs"):
         out["eps"] = eps_all
     print(f"  {name}: {len(eps_all)} episodes from a physical reset, {time.time() - t0:.0f} s", flush=True)
@@ -525,9 +645,13 @@ def run_lane(spec, L, model, activation, state, problems):
 
 
 def merge_tabs(tabs):
-    T, Tc = Tab(tabs[0][0].segs), Tab(tabs[0][1].segs, prof=0)
-    for a, b in tabs:
-        for dst, src in ((T, a), (Tc, b)):
+    """closed_tables results of several recordings (in episode order) -> one result."""
+    T, Tc, Tm, gaps, bad = Tab(tabs[0][0].segs), Tab(tabs[0][1].segs, prof=0), Tab(tabs[0][2].segs), [], {}
+    for a, b, c, g, nb in tabs:
+        gaps += g
+        for kk, v in nb.items():
+            bad[kk] = bad.get(kk, 0) + v
+        for dst, src in ((T, a), (Tc, b), (Tm, c)):
             for m in src.S:
                 dst.S.setdefault(m, []).extend(src.S[m])
                 dst.N.setdefault(m, []).extend(src.N[m])
@@ -535,7 +659,7 @@ def merge_tabs(tabs):
                 q = dst.P.setdefault(m, [np.zeros(len(ps)), np.zeros(len(pn))])
                 q[0] += ps
                 q[1] += pn
-    return T, Tc
+    return T, Tc, Tm, gaps, bad
 
 
 # ----------------------------------------------------------------------------- R3 coverage
@@ -626,6 +750,56 @@ def t29_policies(folder):
     return got, prob
 
 
+def walk(x, path=""):
+    """(key path, value) of every key in a JSON object."""
+    if isinstance(x, dict):
+        for k, v in x.items():
+            yield f"{path}/{k}", v
+            yield from walk(v, f"{path}/{k}")
+    elif isinstance(x, list):
+        for i, v in enumerate(x):
+            yield from walk(v, f"{path}[{i}]")
+
+
+def bank_check(binfo, t29):
+    """Pins of the bank sha256 and q, and (with t29) every startup_resets_sha256 / startup_reset_share in T29's JSON
+    records and in the 12 trainings' run_args.json against the bank. -> (record, problems)."""
+    prob, sha_rec, q_rec, files = [], [], [], []
+    if not binfo["sha256"].startswith(PINS["bank"]):
+        prob.append(f"bank sha256 {binfo['sha256'][:12]} is not the pinned {PINS['bank']}")
+    if binfo["q"] is None or abs(float(binfo["q"]) - PINS["q"]) > Q_TOL:
+        prob.append(f"bank startup_reset_share q {binfo['q']} is not the pinned {PINS['q']} (+- {Q_TOL})")
+    if t29 is None:
+        return dict(pins=dict(PINS), t29="not checked (needs --t29)"), prob
+    t29, root = Path(t29), worktree_of(t29)
+    files = [p for p in sorted(t29.rglob("*.json")) if p.stat().st_size < JSON_CAP]
+    for tag in (t for p in PAIRS for t in p):
+        tj = t29 / "train" / f"{tag}.json"
+        rd = json.loads(tj.read_text()).get("run_dir") if tj.is_file() else None
+        ra = None if rd is None else (Path(rd) if Path(rd).is_absolute() else root / rd) / "run_args.json"
+        if ra is None or not ra.is_file():
+            prob.append(f"T29 {tag}: no run_args.json ({ra})")
+        else:
+            files.append(Path(allowed(ra, tag)))
+    for p in dict.fromkeys(files):
+        try:
+            j = json.loads(p.read_text(errors="replace"))
+        except ValueError:
+            continue
+        for k, v in walk(j):
+            if k.endswith("/startup_resets_sha256"):
+                sha_rec.append((str(p), k, v))
+            elif k.endswith("/startup_reset_share"):
+                q_rec.append((str(p), k, v))
+    bad_sha = [r for r in sha_rec if r[2] != binfo["sha256"]]
+    bad_q = [r for r in q_rec if not isinstance(r[2], (int, float)) or binfo["q"] is None or abs(r[2] - float(binfo["q"])) > 1e-12]
+    prob += ["T29 records name no startup_resets_sha256"] * (not sha_rec) + ["T29 records name no startup_reset_share"] * (not q_rec)
+    prob += [f"T29 record {p} {k} = {v}, not the bank's {binfo['sha256'][:12]}" for p, k, v in bad_sha]
+    prob += [f"T29 record {p} {k} = {v}, not the bank's q {binfo['q']}" for p, k, v in bad_q]
+    return dict(pins=dict(PINS), json_files=len(files), sha_records=len(sha_rec), q_records=len(q_rec),
+                sha_mismatch=bad_sha, q_mismatch=bad_q, q_values=sorted({r[2] for r in q_rec if isinstance(r[2], (int, float))})), prob
+
+
 def replay(start_lane, pols, start_path, activation, problems):
     """R4 on the START group's kept episodes (their recorded policy observations, steps 1..500)."""
     eps = start_lane.get("eps") or []
@@ -677,19 +851,46 @@ def lane_json(x):
         return r
     m = L >= SURV_MIN
     r["phys"] = dict(all=describe(x["phys"]), survivors=describe(x["phys"], m),
-                     profile_1_50={q: x["phys"].profile(q) for q in PHYS})
+                     profile_1_50={q: x["phys"].profile(q) for q in PHYS}, profile_1_50_counts=x["phys"].prof_counts())
     r["model"] = {k: dict(startup=describe(v["startup"]), startup_survivors=describe(v["startup"], m),
-                          profile_1_50={q: v["startup"].profile(q) for q in MOD},
-                          std32=describe(v["std32"], diff=None), startup_on_std_rows=describe(v["startup_on_std_rows"], diff=None))
+                          profile_1_50={q: v["startup"].profile(q) for q in MOD}, profile_1_50_counts=v["startup"].prof_counts(),
+                          std32=describe(v["std32"], diff=None), startup_on_std_rows=describe(v["startup_on_std_rows"], diff=None),
+                          nonfinite_valid_rows=v["nonfinite"])
                   for k, v in x["model"].items()}
     r["closed_loop"] = {}
     fell = (np.array(x["kind"]) == "fall") & (L <= CL_STEPS)
-    for k, (T, Tc) in x["closed"].items():
-        r["closed_loop"][k] = dict(per_step=describe(T, diff=None), per_copy=describe(Tc, diff=None),
-                                   phys_fell_le50=describe(Tc, fell, diff=None), phys_lived_gt100=describe(Tc, L > SURV_MIN, diff=None),
-                                   per_step_phys_fell_le50=describe(T, fell, diff=None),
-                                   profile_1_50={q: T.profile(q) for q in ("imag_tilt", "tilt_gap", "u_cl", "p_stop_cl")})
+    for k, (T, Tc, Tm, _, bad) in x["closed"].items():
+        fc = Tm.prof_counts()["first_stop"]
+        r["closed_loop"][k] = dict(
+            stop_rule="envs/go2_flat.py:130 torch.sigmoid(logit).round().bool() on the driving head (stop iff p > 0.5)",
+            per_step=describe(T, diff=None), per_copy=describe(Tc, diff=None),
+            counts=dict(all=counts(Tc), phys_fell_le50=counts(Tc, fell), phys_lived_gt100=counts(Tc, L > SURV_MIN)),
+            phys_fell_le50=describe(Tc, fell, diff=None), phys_lived_gt100=describe(Tc, L > SURV_MIN, diff=None),
+            per_step_phys_fell_le50=describe(T, fell, diff=None),
+            profile_1_50={q: T.profile(q) for q in ("imag_tilt", "tilt_gap", "u_cl", "p_stop_cl")},
+            profile_1_50_counts=T.prof_counts(),
+            masked=dict(note="per copy, steps after its first predicted stop dropped (stop step kept); rows = copy-steps",
+                        per_step=describe(Tm, diff=None), profile_1_50={q: Tm.profile(q) for q in Tm.P},
+                        profile_1_50_counts=Tm.prof_counts(), first_stop_step_counts=[int(v) for v in fc["sum"]],
+                        copies=int(fc["n"][0]), copies_no_stop50=int(fc["n"][0] - sum(fc["sum"]))),
+            nonfinite_copy_steps=bad)
+    r["prefall"] = {k: {kk: {q: dict(summary=prefall_summary(d["pairs"]), **d) for q, d in v.items()} for kk, v in pf.items()}
+                    for k, pf in x.get("prefall", {}).items()}
     return r
+
+
+def prefall_pool(res):
+    """Pre-fall pairs pooled per friction, arm and model over the lanes."""
+    out = {}
+    for x in res.values():
+        sp = x["spec"]
+        for mname, pf in x.get("prefall", {}).items():
+            for k, v in pf.items():
+                for q, d in v.items():
+                    g = out.setdefault(f"x{sp['friction']}", {}).setdefault(sp["arm"], {}).setdefault(mname, {}).setdefault(k, {})
+                    g.setdefault(q, []).extend(d["pairs"])
+    return {f: {a: {m: {k: {q: prefall_summary(p) for q, p in v.items()} for k, v in mk.items()} for m, mk in am.items()}
+                for a, am in fa.items()} for f, fa in out.items()}
 
 
 def own(arm):
@@ -715,7 +916,7 @@ def blocks(res, lanes):
             r["closed_loop"] = {}
             for m in ("M", "H24"):
                 if m in off["closed"] and m in on["closed"]:
-                    (To, Tco), (Tn, Tcn) = off["closed"][m], on["closed"][m]
+                    (To, Tco), (Tn, Tcn) = off["closed"][m][:2], on["closed"][m][:2]
                     r["closed_loop"][m] = dict(**{q: two_sample(Tco, Tcn, q, "all") for q in ("stop50", "cum_stop50", "imag_max_tilt_ge20")},
                                                u_cl=two_sample(To, Tn, "u_cl", "early"), tilt_gap=two_sample(To, Tn, "tilt_gap", "early"))
             per[str(b)] = r
@@ -731,7 +932,13 @@ def text(r):
          "LATER = 51-500. D = OFF - ON per block, 95 % episode bootstrap. Own model: M_1,k for ON / OFF, H24 for F / START.",
          f"gates: teacher-forced vs t31 roll {'passed' if r['gates']['tf'] else 'NOT RUN'}; closed loop vs t31 roll "
          f"{'passed' if r['gates']['closed'] else 'NOT RUN'}; bank {r['bank']['sha256'][:12]} ({r['bank']['n']} reset states, "
-         f"q {r['bank'].get('q')}, named in T29 records: {r['bank'].get('in_t29_records')})"]
+         f"q {r['bank'].get('q')}, named in T29 records: {r['bank'].get('in_t29_records')})",
+         "bank check: " + (r["bank"]["check"]["t29"] if "t29" in r["bank"]["check"] else
+                           f"{r['bank']['check']['sha_records']} sha256 / {r['bank']['check']['q_records']} q records in "
+                           f"{r['bank']['check']['json_files']} T29 JSON files, {len(r['bank']['check']['sha_mismatch'])} / "
+                           f"{len(r['bank']['check']['q_mismatch'])} mismatches, q values {r['bank']['check']['q_values']}"),
+         "######## R1-R3: T32 PILOT PHYSICS (pilot policies U / OFF / F and START, recorded physics traces; not T29's policies)"]
+    k_n = lambda d: f"{d['k']:.0f}/{d['n']}"
     for fr in [str(x) for x in opt.FRICTIONS] + ["START"]:
         names = sorted(n for n, x in r["lanes"].items() if (x["spec"]["arm"] == "START") == (fr == "START")
                        and (fr == "START" or str(x["spec"]["friction"]) == fr))
@@ -739,8 +946,8 @@ def text(r):
             continue
         L.append(f"== {'x' + fr if fr != 'START' else 'START (T28 nominal recordings, model H24 only)'}")
         L.append("  lane | episodes | falls 1-25 / 26-50 / 51-100 / 101-500 | tilt early / later | |w_xy| early / later | "
-                 "|da| early / later | own model |tilt err| early / later | u early / later | p_stop early | closed loop: "
-                 "stop50 | max tilt >= 20 | phys fall <= 50")
+                 "|da| early / later | own model |tilt err| early / later | u early / later | p_stop early | closed loop "
+                 "(copies; untruncated): stop by 50 | max tilt >= 20 (through first stop) | episodes: phys fall <= 50")
         for n in names:
             x = r["lanes"][n]
             if "phys" not in x:
@@ -750,9 +957,9 @@ def text(r):
             m = x["model"][own(x["spec"]["arm"])]["startup"]
             el = lambda d, q: f"{g(d[q]['mean']['early'], 2)} / {g(d[q]['mean']['later'], 2)}"
             cl = x["closed_loop"].get(own(x["spec"]["arm"]))
-            cls = "infeasible" if not cl else (f"{g(cl['per_copy']['stop50']['mean']['all'], 2)} | "
-                                              f"{g(cl['per_copy']['imag_max_tilt_ge20']['mean']['all'], 2)} | "
-                                              f"{g(cl['per_copy']['phys_fall_le50']['mean']['all'], 2)}")
+            cc = cl["counts"]["all"] if cl else None
+            cls = "infeasible" if not cl else (f"{k_n(cc['stop50'])} | {k_n(cc['imag_max_tilt_ge20'])} "
+                                              f"({k_n(cc['imag_max_tilt_ge20_through_stop'])}) | {k_n(cc['phys_fall_le50'])}")
             L.append(f"  {n:13s} | {x['n_episodes']} | {fb['1-25']['falls']} / {fb['26-50']['falls']} / {fb['51-100']['falls']} / "
                      f"{fb['101-500']['falls']} | {el(p, 'tilt')} | {el(p, 'wxy')} | {el(p, 'dact')} | {el(m, 'ae')} | "
                      f"{el(m, 'u')} | {g(m['p_stop']['mean']['early'])} | {cls}")
@@ -769,6 +976,18 @@ def text(r):
             if cl:
                 L.append(f"    closed loop under M: stop50 {c(cl['stop50'])}, max tilt >= 20 {c(cl['imag_max_tilt_ge20'])}, "
                          f"u_cl {c(cl['u_cl'], 3)}, tilt gap {c(cl['tilt_gap'])}")
+        for arm, am in sorted(r["prefall"].get("x" + fr, {}).items()):
+            mm = am.get(own(arm), {})
+            if not any(v["u"]["n"] for v in mm.values()):
+                L.append(f"  pre-fall {arm} own model: no fall with an age-matched control")
+                continue
+            for k, v in mm.items():
+                q = lambda m: (lambda x: f"{m} {g(x.get('fall_mean'))} vs {g(x.get('control_mean'))}" if x["n"] else f"{m} n/a")(v[m])
+                L.append(f"  pre-fall {arm} own model, {k} step(s) before the fall: {v['u']['n']} falls with controls | "
+                         + " | ".join(q(m) for m in ("u", "ae", "e", "nrmse", "p_stop", "tilt_gap_cl") if m in v)
+                         + f" (fall vs age-matched survivors; falls above control: u {v['u'].get('n_fall_above_control')})")
+    L.append("######## R3: start-state distribution (distribution difference from the bank's startup examples, not missing "
+             "coverage: the fitter trains on first transitions)")
     for k, cv in r["coverage"].items():
         if "insufficient" in cv:
             L.append(f"R3 {k}: {cv['insufficient']}")
@@ -778,6 +997,7 @@ def text(r):
                  f"share above bank LOO p99 {cv['share_nn_above_bank_p99']:.3f}; any dim outside bank range "
                  f"{cv['share_any_dim_outside']:.3f}; top SMD " + ", ".join(f"{a} {v:+.2f}" for a, v in cv["top_smd"].items()))
     R4 = r["replay"]
+    L.append("######## R4: T29 OPEN-LOOP REPLAY (T29 actors on START's observations; NOT what they experienced; separate from R1-R3)")
     if "infeasible" in R4:
         L.append(f"R4: {R4['infeasible']}")
     else:
@@ -864,6 +1084,8 @@ def main(argv=None):
         print(f"T38: {len(lanes)} lanes bound; H24 {h24['sha256'][:12]}; bank {binfo['sha256'][:12]} ({binfo['n']} reset states); "
               f"START group {'yes' if a.t28 else 'no'}; R4 {'yes' if pols else 'no'}", flush=True)
         L, models, problems = opt.lib(a.code), {}, list(pol_problems)
+        binfo["check"], bprob = bank_check(binfo, allowed(a.t29, "t29") if a.t29 else None)
+        problems += bprob
         state = dict(t31=t31, tf=False, cl=False)
 
         def model(ref):
@@ -900,8 +1122,11 @@ def main(argv=None):
                  manifest_sha256=sha(a.manifest), norm=norm, h24=h24, bank=binfo,
                  gates=dict(tf=state["tf"], closed=state["cl"], tol=GATE_TOL),
                  t29_policies={k: dict(path=str(p), sha256=sha(p)) for k, p in pols.items()},
-                 lanes={n: lane_json(x) for n, x in res.items()}, blocks=blocks(res, lanes), coverage=cov,
-                 replay=R4, problems=problems, wall_s=time.time() - t0)
+                 lanes={n: lane_json(x) for n, x in res.items()}, blocks=blocks(res, lanes), prefall=prefall_pool(res),
+                 coverage=cov, coverage_note="R3 is a distribution difference from the bank's startup examples, not missing "
+                 "coverage: the fitter trains on first transitions (startup windows, go2_startup_prepare.py:19)",
+                 replay=R4, replay_note="R4: T29 actors open loop on START's observations; NOT what they experienced; "
+                 "separate from the T32 physics evidence (R1-R3)", problems=problems, wall_s=time.time() - t0)
         out.mkdir(parents=True)
         (out / "t38.json").write_text(json.dumps(r, indent=1, default=float))
         t = text(r)
