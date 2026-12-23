@@ -16,18 +16,42 @@ NOT brought back by any restore (IsaacLab 2.3.0 / PhysX):
 Nothing is lost in the motors: Go2 uses DCMotorCfg (no delay, no network, no memory between steps).
 
 torch is imported inside the functions: the arguments are checked before the simulator starts, torch must come after.
+
+THE RESTORE TEST (mode repeat; order D1) replays recorded actions from three kinds of starts of one recording:
+  falls       8 / 16 / 24 / 40 steps before every fall; the verdict uses 24
+  recoveries  24 steps before a recovery (T24 rule: tilt 20 deg or more in an episode without a fall), until 25 steps after it
+  walking     49 steps in which the robot stays below 20 deg, from 32 rows before the start (or the start of the episode)
+              until 25 rows after the window; half of these starts have 1 to 31 rows of history, one such start per episode
+Starts with fewer than 32 rows of history are also counted alone. `go2_branch_lib.py verdict DIR ...` pools the recordings
+of one floor (same walker, same condition, other seeds), so that a floor with rare falls can reach the minimum.
+A floor gets PASS when, 24 steps before the fall, at least 90 % of the falls repeat within 5 steps; the median tilt
+difference after 8 steps is at most 1 deg (falls and walking); at most 1 % of the walking starts fall; and there are at least
+30 falls and 300 walking starts. With fewer it says TOO FEW and never PASS. Intervals are 95 %: Wilson for shares (by start),
+bootstrap for the median. They are printed; the point values decide.
+
+Open points (the orders give no number or leave the reading open):
+  - "a minimum number of falls" = 30 per floor: if only 75 % of the falls really repeat, 30 falls pass in less than 5 % of the tests
+  - "almost no new falls" = at most 1 % of at least 300 walking starts: with none in 300 the interval still ends near 1 %
+  - "tilt difference after 8 steps" = the median; the 90th percentile is printed beside it
+  - recoveries have no limit in the orders: new falls and tilt are printed, they do not decide
 """
 from __future__ import annotations
 
+import json
 import math
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "model_based" / "analysis"))
 from pre_reset_transitions import TransitionBuffer, array
 
 LATE = 5                     # a repeated fall counts within +-5 steps of the recorded one
+MODEL_HISTORY = 32           # rows that the world model reads before a start
+REPEAT_AT, AFTER, CALM_TILT = 24, 25, 20.0            # deciding offset; rows that must follow an event; T24's tilt limit
+MIN_FALLS, MIN_WALKING, MIN_REPEAT, MAX_TILT_DEG, MAX_NEW_FALLS = 30, 300, 0.90, 1.0, 0.01
 SPLIT_SEED, PROBE_SHARE = 101, 0.2
 COMMANDS = [(vx, wz) for vx in (0.0, 0.30, 0.45, 0.60) for wz in (-0.4, 0.0, 0.4)]
 ERROR_KEYS = ("lin_vel_m_s", "ang_vel_rad_s", "tilt_deg", "joint_pos_rad", "joint_vel_rad_s")
@@ -113,7 +137,6 @@ def perturb(snap, sigma, gen, limits):
 
 def parse_error(spec):
     """'key=value,...' or a JSON file. `gravity` (RMSE per gravity number) may stand in for tilt_deg."""
-    import json
     if "=" in spec:
         values = {k.strip(): float(v) for k, v in (item.split("=", 1) for item in spec.split(","))}
     else:
@@ -186,8 +209,40 @@ def choose(trace, before, steps, max_len, limit, history=0, resample_dt=None):
         elif resample_dt and trace["sim_time_left"][t0, n] <= (steps + 1) * resample_dt:
             skipped["new_command"] += 1
         else:
-            jobs.append(dict(env=n, start=t0, fall=fall))
+            jobs.append(dict(env=n, start=t0, fall=fall, history=t0 - first))
     return jobs[:limit], dict(skipped, over_limit=max(0, len(jobs) - limit))
+
+
+def choose_calm(trace, before, max_len, limit, walking, recovery_row, seed):
+    """(recovery starts, walking starts), see the text at the top. `fall` is the last recorded row of the window here."""
+    done, fall, steps = trace["done"], trace["terminated"] & ~trace["time_out"], before + AFTER
+    tilt = tilt_deg(trace["next_state"][..., 6:9])
+    rng, recoveries, short, long = np.random.default_rng(seed), [], [], []
+    for n in range(done.shape[1]):
+        first = 0
+        for e in [*np.flatnonzero(done[:, n]).tolist(), len(done) - 1]:
+            def job(t0):
+                return dict(env=n, start=t0, fall=t0 + steps - 1, history=t0 - first)
+
+            def in_time(t0):
+                return trace["sim_episode_length"][t0, n] + steps < max_len
+
+            def calm(t0):
+                return in_time(t0) and (tilt[max(first, t0 - MODEL_HISTORY):t0 + steps + AFTER, n] < CALM_TILT).all()
+            R = None if e < first or fall[e, n] else recovery_row(tilt[first:e + 1, n])
+            if R is not None and in_time(first + R + 1 - before):
+                recoveries.append(job(first + R + 1 - before))
+            last = e - steps - AFTER                              # the episode goes on for AFTER rows behind the window
+            early = [t for t in range(first + 1, min(first + MODEL_HISTORY - 1, last) + 1) if calm(t)]
+            if early:
+                short.append(job(int(rng.choice(early))))
+            long += [job(t) for t in range(first + MODEL_HISTORY, last + 1, steps) if calm(t)]
+            first = e + 1
+
+    def draw(jobs, k):
+        return [jobs[i] for i in sorted(rng.choice(len(jobs), min(k, len(jobs)), replace=False))] if jobs else []
+    few = draw(short, walking // 2)
+    return draw(recoveries, limit), few + draw(long, walking - len(few))
 
 
 def rounds(jobs):
@@ -251,28 +306,88 @@ def tilt_deg(gravity):
 
 
 # ---------------------------------------------------------------- the three tests
-def repeat_test(run, trace, falls, offsets):
-    """Same start, same actions: does the fall come back? `falls` were chosen for the largest offset."""
-    out = {}
-    for b in offsets:
-        jobs = [dict(f, start=f["fall"] + 1 - b) for f in falls]
-        at, diff, readback = [], {1: [], 4: [], 8: []}, 0.0
-        for part in rounds(jobs):
-            data = run(jobs=part, steps=b + LATE, replay=True).data
-            for j in part:
-                n, t0 = j["env"], j["start"]
-                at.append(fall_step(data, n))
-                readback = max(readback, float(np.abs(data["state"][0, n] - trace["state"][t0, n]).max()))
-                for k in diff:             # only while both runs are still in the same episode
-                    if k <= b and not data["done"][:k - 1, n].any():
-                        diff[k].append(abs(float(tilt_deg(data["next_state"][k - 1, n, 6:9])
-                                                 - tilt_deg(trace["next_state"][t0 + k - 1, n, 6:9]))))
-        at = np.array(at)
-        out[b] = dict(starts=len(jobs), fell_again=float(((at > 0) & (np.abs(at - b) <= LATE)).mean()),
-                      fell_early=float(((at > 0) & (at < b - LATE)).mean()), readback_error=readback,
-                      tilt_diff_deg={k: dict(n=len(v), median=float(np.median(v)), p90=float(np.percentile(v, 90)))
-                                     for k, v in diff.items() if v}, fall_steps=at.tolist())
+def repeat_test(run, trace, jobs, steps):
+    """Same start, same actions. One row per start; `event_step` is the step number of the recorded fall (or window end)."""
+    rows = []
+    for part in rounds(jobs):
+        data = run(jobs=part, steps=steps, replay=True).data
+        for j in part:
+            n, t0 = j["env"], j["start"]
+            event, tilt = j["fall"] + 1 - t0, {}
+            for k in (1, 4, 8):            # only while both runs are still in the same episode
+                if k <= event and not data["done"][:k - 1, n].any():
+                    tilt[str(k)] = abs(float(tilt_deg(data["next_state"][k - 1, n, 6:9])
+                                             - tilt_deg(trace["next_state"][t0 + k - 1, n, 6:9])))
+            rows.append(dict(robot=n, start=t0, history=j["history"], event_step=event, fall_step=fall_step(data, n), tilt=tilt,
+                             readback=float(np.abs(data["state"][0, n] - trace["state"][t0, n]).max())))
+    return rows
+
+
+def wilson(k, n):
+    """95 % interval of a share."""
+    if not n:
+        return [0.0, 1.0]
+    z, p = 1.959964, k / n
+    mid, half = p + z * z / (2 * n), z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return [max(0.0, (mid - half) / (1 + z * z / n)), min(1.0, (mid + half) / (1 + z * z / n))]
+
+
+def repeat_summary(rows, falls):
+    """falls: `good` = falls again within LATE steps of the recorded fall. Otherwise `good` = no fall in the window."""
+    at, event = np.array([r["fall_step"] for r in rows], int), np.array([r["event_step"] for r in rows], int)
+    good = (at > 0) & (np.abs(at - event) <= LATE) if falls else at == 0
+    short = np.array([r["history"] < MODEL_HISTORY for r in rows], bool)
+    out = dict(starts=len(rows), good=int(good.sum()), ci95=wilson(int(good.sum()), len(rows)), short_history=int(short.sum()),
+               short_history_good=int(good[short].sum()), fell_early=int(((at > 0) & (at < event - LATE)).sum()),
+               readback_error=max([r["readback"] for r in rows], default=0.0), tilt_diff_deg={})
+    for k in ("1", "4", "8"):
+        v = np.array([r["tilt"][k] for r in rows if k in r["tilt"]])
+        if len(v):
+            again = np.median(np.random.default_rng(0).choice(v, (2000, len(v))), axis=1)
+            out["tilt_diff_deg"][k] = dict(n=len(v), median=float(np.median(v)), ci95=np.percentile(again, [2.5, 97.5]).tolist(),
+                                           p90=float(np.percentile(v, 90)))
     return out
+
+
+def repeat_line(name, x, falls):
+    n, good, tilt = x["starts"], x["good"], x["tilt_diff_deg"].get("8")
+    if not n:
+        return f"  {name}: no starts"
+    k, ci, few = good, x["ci95"], x["short_history_good"]
+    if not falls:
+        k, ci, few = n - good, [1 - ci[1], 1 - ci[0]], x["short_history"] - few
+    return (f"  {name}: {'fall again within ' + str(LATE) + ' steps' if falls else 'new falls'} {k} of {n} = {k / n:.1%} "
+            f"[{ci[0]:.1%}, {ci[1]:.1%}]" + (f", too early {x['fell_early']}" if falls else "")
+            + f"; with fewer than {MODEL_HISTORY} rows of history {few} of {x['short_history']}; "
+            + (f"tilt difference after 8 steps median {tilt['median']:.2f} [{tilt['ci95'][0]:.2f}, {tilt['ci95'][1]:.2f}], "
+               f"p90 {tilt['p90']:.2f} deg (n {tilt['n']}); " if tilt else "") + f"restore error {x['readback_error']:.1e}")
+
+
+def restore_verdict(results):
+    """(PASS | FAIL | TOO FEW, lines) from the result.json contents of one floor."""
+    where = [{k: v for k, v in r["condition"].items() if k != "seed"} for r in results]
+    if any(w != where[0] for w in where) or len({r["condition"]["seed"] for r in results}) != len(results):
+        raise ValueError("only recordings of one walker in one condition, each with another seed, can be pooled")
+    if not all(r["complete"] and str(REPEAT_AT) in r.get("repeat", {}) for r in results):
+        raise ValueError(f"a recording did not finish, or has no repeat test {REPEAT_AT} steps before the falls")
+    f, rec, w = (repeat_summary([x for r in results for x in part(r)], falls) for part, falls in (
+        (lambda r: r["repeat"][str(REPEAT_AT)], True), (lambda r: r["recoveries"], False), (lambda r: r["walking"], False)))
+    fail, few = [], []
+    if not all(r["constants_unchanged"] for r in results):
+        fail.append("mass, centre of mass or friction changed")
+    for name, x, least in (("falls", f, MIN_FALLS), ("walking starts", w, MIN_WALKING)):
+        if x["starts"] < least:
+            few.append(f"{x['starts']} {name} of {least}")
+        elif not x["tilt_diff_deg"].get("8", dict(median=math.inf))["median"] <= MAX_TILT_DEG:
+            fail.append(f"tilt difference of the {name}")
+    if f["starts"] >= MIN_FALLS and f["good"] < MIN_REPEAT * f["starts"]:
+        fail.append("falls do not repeat")
+    if w["starts"] >= MIN_WALKING and w["starts"] - w["good"] > MAX_NEW_FALLS * w["starts"]:
+        fail.append("new falls in walking")
+    verdict = "FAIL" if fail else "TOO FEW" if few else "PASS"
+    return verdict, [repeat_line(f"falls, {REPEAT_AT} steps before", f, True), repeat_line("recoveries", rec, False),
+                     repeat_line("walking", w, False),
+                     f"  RESTORE friction x{where[0]['friction']:g}: {verdict}" + (f" ({'; '.join(fail + few)})" if fail or few else "")]
 
 
 def ceiling_test(run, falls, before, sigma, tries):
@@ -361,3 +476,9 @@ def constants(robot):
     """Mass, centre of mass and friction of every robot: one value for the whole process."""
     v = robot.root_physx_view
     return dict(masses=array(v.get_masses()), coms=array(v.get_coms()), materials=array(v.get_material_properties()))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 or sys.argv[1] != "verdict":
+        sys.exit("usage: go2_branch_lib.py verdict OUT ...   (folders of go2_branch_record.py --mode repeat, one floor)")
+    print("\n".join(restore_verdict([json.loads((Path(p) / "result.json").read_text()) for p in sys.argv[2:]])[1]))

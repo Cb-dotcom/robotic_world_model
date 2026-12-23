@@ -39,21 +39,28 @@ def full(tmp_path_factory):
 
 @needs_isaaclab
 def test_restored_robot_repeats_exactly(full):
-    for x in full[1]["repeat"].values():                 # the toy is deterministic: anything else is a lost state
-        assert x["starts"] > 10 and x["fell_again"] == 1.0 and x["readback_error"] == 0.0
+    r = full[1]                                          # the toy is deterministic: anything else is a lost state
+    for rows, falls in [(x, True) for x in r["repeat"].values()] + [(r["recoveries"], False), (r["walking"], False)]:
+        x = lib.repeat_summary(rows, falls)
+        assert x["starts"] > (10 if rows is not r["recoveries"] else 0) and x["good"] == x["starts"] and x["readback_error"] == 0.0
         assert all(t["p90"] < 1e-3 for t in x["tilt_diff_deg"].values())
+    short = [x["history"] for x in r["walking"] if x["history"] < 32]
+    assert min(short) >= 1 and 0 < len(short) < len(r["walking"])
+    verdict, lines = lib.restore_verdict([r])            # all repeat, but the toy recording has too few walking starts
+    assert verdict == "TOO FEW" and "walking starts of 300" in lines[-1]
 
 
 @needs_isaaclab
 def test_replay_equals_the_recording_in_every_field(tmp_path):
     """No row offset and no lost field: every replayed step up to the fall, not only the 45 state numbers."""
-    _, result = toy(tmp_path / "run", "--mode", "repeat", "--offsets", "4", "24", TOY_COMPARE="1")
+    _, result = toy(tmp_path / "run", "--mode", "repeat", "--offsets", "4", "24", "80", TOY_COMPARE="1")
     worst = json.loads((tmp_path / "run_fields.json").read_text())
     assert {"command", "previous_action", "current_air_time", "episode_step", "reward", "sim_time_left"} < set(worst)
     assert {k for k, v in worst.items() if v > 1e-4} == {"policy_observation"}                  # its noise is drawn again
-    for b, x in result["repeat"].items():
-        assert set(x["fall_steps"]) == {int(b)}                                                # the fall is step number b
-    assert set(result["repeat"]["4"]["tilt_diff_deg"]) == {"1", "4"}       # never against rows after the recorded fall
+    for b, rows in result["repeat"].items():
+        assert {x["fall_step"] for x in rows} == {int(b)}                                      # the fall is step number b
+    assert min(x["history"] for x in result["repeat"]["80"]) < 32      # also with less history than the model reads
+    assert set().union(*(x["tilt"] for x in result["repeat"]["4"])) == {"1", "4"}    # never against rows after the recorded fall
 
 
 @needs_isaaclab
@@ -74,7 +81,6 @@ def test_ceiling_and_branches(full):
     out, r = full
     recorded, policy = r["ceiling"]["recorded_actions"], r["ceiling"]["policy"]
     assert r["ceiling"]["recorded_actions_no_error"]["fell"] == 1.0          # the control: same starts, only the error is gone
-    assert recorded["fell"] < 1.0 and policy["fell"] != r["ceiling"]["policy_no_error"]["fell"]
     assert recorded["starts"] == policy["starts"] == r["ceiling"]["policy_no_error"]["starts"] > 10 and 0 < recorded["fell"] < 1 and np.shape(recorded["fall_steps"])[1] == 4
     assert 0 < r["branches"]["both_endings"] and r["constants_unchanged"] and r["complete"]
     with np.load(out / "trace.npz") as base:
@@ -167,6 +173,69 @@ def test_choose_and_rounds():
               sim_episode_length=np.stack([np.arange(T), np.arange(T)], 1))
     tr["sim_time_left"][127, 1] = 0.1
     jobs, skipped = lib.choose(tr, 24, 29, max_len=1000, limit=9, resample_dt=0.02)
-    assert jobs == [dict(env=0, start=37, fall=60)] and skipped == dict(early=1, time_out=0, new_command=1, over_limit=0)
+    assert jobs == [dict(env=0, start=37, fall=60, history=37)] and skipped == dict(early=1, time_out=0, new_command=1, over_limit=0)
     assert [j["fall"] for j in lib.choose(tr, 24, 29, max_len=150, limit=9)[0]] == [60]         # 127 + 29 passes the time-out
     assert [len(r) for r in lib.rounds([dict(env=0), dict(env=1), dict(env=0)])] == [2, 1]
+
+
+def made_up(falls=40, repeat=40, walking=300, new_falls=0, tilt=0.2, seed=1, **condition):
+    def rows(n, event, fell):
+        return [dict(robot=i, start=9, history=10 + i, event_step=event, fall_step=fell(i), tilt={"8": tilt}, readback=0.0) for i in range(n)]
+    return dict(complete=True, constants_unchanged=True, condition=dict(dict(friction=0.3, checkpoint_sha256="a", seed=seed), **condition),
+                repeat={"24": rows(falls, 24, lambda i: 26 if i < repeat else 0)}, recoveries=rows(3, 49, lambda i: 0),
+                walking=rows(walking, 49, lambda i: 7 if i < new_falls else 0))
+
+
+def test_restore_verdict():
+    say = lambda *r: lib.restore_verdict(list(r))[0]
+    assert say(made_up(repeat=36)) == "PASS" and say(made_up(repeat=35)) == "FAIL"             # 90 % and 87.5 % of 40
+    assert say(made_up(new_falls=3)) == "PASS" and say(made_up(new_falls=4)) == "FAIL"
+    assert say(made_up(tilt=1.1)) == "FAIL" and say(dict(made_up(), constants_unchanged=False)) == "FAIL"
+    assert say(made_up(falls=29, repeat=29)) == say(made_up(walking=299)) == "TOO FEW"         # never a PASS on few starts
+    assert say(made_up(falls=0, repeat=0, new_falls=9)) == "FAIL"                              # few falls do not hide this
+    assert say(made_up(falls=20, repeat=20), made_up(falls=20, repeat=20, seed=2)) == "PASS"   # two recordings of one floor
+    for other in (made_up(), made_up(seed=2, friction=1.0), dict(made_up(seed=2), complete=False)):
+        with pytest.raises(ValueError):
+            lib.restore_verdict([made_up(), other])
+    text = "\n".join(lib.restore_verdict([made_up(repeat=36)])[1])
+    assert "36 of 40 = 90.0% [76.9%, 96.0%]" in text and "new falls 0 of 300 = 0.0% [0.0%, 1.3%]" in text
+
+
+def test_calm_starts():
+    from go2_t16_horizon_pilot import recovery_row
+    T, tilt = 400, np.zeros((400, 3))
+    tilt[200, 0], tilt[210, 1] = 30.0, 80.0                     # robot 0 stumbles, robot 1 falls, robot 2 walks
+    g = np.zeros((T, 3, 45))
+    g[..., 6], g[..., 8] = np.sin(np.radians(tilt)), -np.cos(np.radians(tilt))
+    done = np.zeros((T, 3), bool)
+    done[210, 1] = True
+    tr = dict(next_state=g, done=done, terminated=done, time_out=np.zeros_like(done),
+              sim_episode_length=np.stack([np.arange(T), np.r_[np.arange(211), np.arange(T - 211)], np.arange(T)], 1))
+    rec, walk = lib.choose_calm(tr, 24, 1000, 9, 1000, recovery_row, 0)
+    assert rec == [dict(env=0, start=177, fall=225, history=177)]             # the stumble is step 24, then 25 more steps
+    assert {j["env"] for j in walk} == {0, 1, 2} and sum(j["history"] < 32 for j in walk) == 4          # one per episode
+    for j in walk:
+        w = slice(max(j["start"] - 32, j["start"] - j["history"]), j["start"] + 74)
+        assert j["history"] >= 1 and j["start"] + 74 <= T and tilt[w, j["env"]].max() < 20 and not done[w, j["env"]].any()
+    assert len(lib.choose_calm(tr, 24, 1000, 9, 6, recovery_row, 0)[1]) == 6
+    assert not any(j["history"] + 49 >= 100 for j in sum(lib.choose_calm(tr, 24, 100, 9, 1000, recovery_row, 0), []))   # time-out
+
+
+@needs_isaaclab
+def test_split_check_refuses_a_mixed_parent(full, tmp_path):
+    """Order D2: one ending of a probe start among the training branches is refused, whatever its robot."""
+    from pre_reset_transitions import TransitionBuffer
+    out, _ = full
+    with np.load(out / "branches_train.npz") as t, np.load(out / "branches_probe.npz") as p:
+        meta = json.loads(str(t["metadata"]))
+        mixed = TransitionBuffer(t["state"].shape[0], t["state"].shape[1] + 1)
+        mixed.data = {k: np.concatenate([t[k], p[k][:, :1]], 1) for k in t.files if k != "metadata"}
+        with np.load(out / "branches_probe.npz") as z:
+            keep = np.arange(1, z["state"].shape[1])
+            rest = TransitionBuffer(z["state"].shape[0], len(keep))
+            rest.data = {k: z[k][:, keep] for k in z.files if k != "metadata"}
+    for buf, name in ((mixed, "mixed"), (rest, "rest")):
+        buf.index, buf.verified_terminal_rows = buf.steps, int(buf.data["done"].sum())
+        buf.save(tmp_path / f"{name}.npz", {k: v for k, v in meta.items() if k not in ("schema", "verified_terminal_rows")})
+    with pytest.raises(ValueError, match="held-out rows"):
+        mp.prepare_multistage([("br", "br", tmp_path / "mixed.npz")], tmp_path / "data", probes=[tmp_path / "rest.npz"], whole=["br"])

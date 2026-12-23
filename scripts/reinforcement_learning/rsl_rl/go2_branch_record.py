@@ -2,9 +2,10 @@
 """Record Go2 with its full simulator state, then go back to a saved state in the same robot and run again.
 
 Every run records OUT/trace.npz: the layout of record_pre_reset_transitions.py (its own hooks are used) plus the full
-state (sim_*) at every step. Then the chosen tests run in the same process, on starts before recorded falls:
+state (sim_*) at every step. Then the chosen tests run in the same process, on starts of that recording:
   level     nothing more: falls and recoveries of the recording under the chosen condition
-  repeat    same start, same actions, 8 / 16 / 24 / 40 steps before a fall: does the fall come back?
+  repeat    same start, same actions, before falls (8 / 16 / 24 / 40 steps), before recoveries and in normal walking:
+            does the same thing happen again? go2_branch_lib.py holds the PASS rule and pools several recordings
   ceiling   start + an error as large as the model's one-step error, 32 tries, recorded actions and policy:
             the best fall score that a model with this error can reach; the same starts without the error as control
   branches  several endings from the same start -> branches_train.npz and branches_probe.npz (other robots, never fit)
@@ -33,6 +34,7 @@ parser.add_argument("--out", type=Path, required=True, help="new folder")
 parser.add_argument("--offsets", type=int, nargs="+", default=[8, 16, 24, 40], help="repeat: steps before the fall")
 parser.add_argument("--before", type=int, default=24, help="ceiling and branches: start this many steps before the fall")
 parser.add_argument("--max-starts", type=int, default=64)
+parser.add_argument("--walking-starts", type=int, default=lib.MIN_WALKING, help="repeat: starts in normal walking")
 parser.add_argument("--tries", type=int, default=32, help="ceiling: tries per start")
 parser.add_argument("--error", help="ceiling: the model's one-step error, a JSON file or 'key=value,...' with "
                                     + ", ".join(lib.ERROR_KEYS) + " (RMS per number; tilt_deg: whole angle)")
@@ -58,7 +60,7 @@ try:
         raise ValueError(f"{opt.out} exists")
     if any(a.split("=")[0] == "--task" for a in rest):
         raise ValueError(f"--task is fixed: {TASK}")
-    if opt.history < 32 or min(opt.offsets + [opt.before, opt.max_starts, opt.tries, opt.branches, opt.branch_steps]) < 1:
+    if opt.history < 32 or min(opt.offsets + [opt.before, opt.max_starts, opt.tries, opt.branches, opt.branch_steps, opt.walking_starts]) < 1:
         raise ValueError("--history must be 32 or more and all counts positive")
 except (ValueError, OSError) as error:
     parser.error(str(error))
@@ -138,6 +140,9 @@ def main(env_cfg, agent_cfg):
         runner.alg.policy.eval()
         policy = runner.get_inference_policy(device=base.device)
         fixed = lib.constants(robot)
+        result["condition"] = dict(checkpoint_sha256=rec.sha256(checkpoint), friction=args.friction_scale, side_load_kg=opt.side_load_kg,
+                                   side_load_left_m=opt.side_load_offset_m, command_list=opt.command_list, num_envs=args.num_envs,
+                                   num_steps=args.num_steps, cmd_resample_s=args.cmd_resample_s, seed=agent_cfg.seed)
 
         def each_step():
             if opt.side_load_kg:
@@ -195,18 +200,15 @@ def main(env_cfg, agent_cfg):
             return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, each_step=each_step, **kw)
         limit = dict(max_len=base.max_episode_length, limit=opt.max_starts)
         if "repeat" in opt.mode:
-            far = max(opt.offsets)
-            falls, skipped = lib.choose(trace, far, far + lib.LATE, **limit)
-            lines.append(f"REPEAT {len(falls)} falls (skipped {skipped})")
-            if falls:
-                result["repeat"] = lib.repeat_test(run, trace, falls, opt.offsets)
-            for b, x in result.get("repeat", {}).items():
-                tilt = x["tilt_diff_deg"].get(8)
-                ok = "" if b != 24 or not tilt else (
-                    "  PASS" if x["fell_again"] >= 0.9 and tilt["median"] <= 1.0 else "  FAIL")
-                lines.append(f"  {b:3d} steps before: falls again within {lib.LATE} steps {x['fell_again']:.0%}, earlier {x['fell_early']:.0%}; "
-                             + (f"tilt difference after 8 steps median {tilt['median']:.2f}, p90 {tilt['p90']:.2f} deg (n {tilt['n']}); " if tilt else "")
-                             + f"restore error {x['readback_error']:.1e}{ok}")
+            result["repeat"] = {}
+            for b in opt.offsets:
+                falls, skipped = lib.choose(trace, b, b + lib.LATE, **limit)
+                rows = result["repeat"][str(b)] = lib.repeat_test(run, trace, falls, b + lib.LATE)
+                lines.append(lib.repeat_line(f"REPEAT {b} steps before a fall (skipped {skipped})", lib.repeat_summary(rows, True), True))
+            calm = lib.choose_calm(trace, lib.REPEAT_AT, walking=opt.walking_starts, recovery_row=recovery_row, seed=agent_cfg.seed, **limit)
+            for name, jobs in zip(("recoveries", "walking"), calm):
+                rows = result[name] = lib.repeat_test(run, trace, jobs, lib.REPEAT_AT + lib.AFTER)
+                lines.append(lib.repeat_line(name, lib.repeat_summary(rows, False), False))
         if "ceiling" in opt.mode:
             falls, skipped = lib.choose(trace, opt.before, opt.before + lib.LATE, resample_dt=float(base.step_dt), **limit)
             lines.append(f"CEILING {len(falls)} starts {opt.before} steps before a fall (skipped {skipped}), error {sigma}")
@@ -234,6 +236,8 @@ def main(env_cfg, agent_cfg):
         same = all(np.array_equal(v, fixed[k]) for k, v in lib.constants(robot).items())
         lines.append(f"mass and friction unchanged: {same}; files in {opt.out}")
         result.update(constants_unchanged=same, complete=True)
+        if str(lib.REPEAT_AT) in result.get("repeat", {}):
+            lines.append(lib.restore_verdict([result])[1][-1])
     finally:
         if lines:                                      # an error in a later test must not lose the earlier results
             write_json(opt.out / "result.json", result)
