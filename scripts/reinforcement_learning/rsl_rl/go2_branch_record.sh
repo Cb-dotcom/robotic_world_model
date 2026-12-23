@@ -5,6 +5,9 @@
 #       setsid nohup bash <this script> smoke "<approval text>" > branch_smoke.out 2>&1 < /dev/null &
 #   any other run (one process, same checks):        EXPECT=<commit> POLICY=<policy.pt> POLICY_SHA=<12 or more digits> \
 #       bash <this script> run "<approval text>" --mode ... --num_envs 64 --num_steps ... --seed ...
+#   restore test (order D1), both floors:            EXPECT=<commit> POLICY=<policy.pt> POLICY_SHA=<12 or more digits> \
+#       setsid nohup bash <this script> restore "<approval text>" > restore.out 2>&1 < /dev/null &
+# restore = as go2_restore_laptop.sh: 256 robots x 2000 steps, at most PARTS (6) recordings per floor until there are 30 falls.
 # smoke = walker s2 at friction x 0.30 (falls often): 64 robots x 1500 steps, repeat test at 8 / 16 / 24 / 40 steps, 8 branches
 # per start, the best-possible-score test with 8 tries if ERROR is given (the model's one-step error; see --help), then a
 # level check with a side load and the fixed command list, and the existing preparation on the branch files (CPU).
@@ -16,8 +19,8 @@ unset PYTHONPATH D8_PYTHONPATH
 MODE=${1:-} APPROVAL=${2:-}
 case "$MODE" in
   check) ;;
-  smoke|run) case "$APPROVAL" in ""|*"<"*|--*) refuse "$MODE uses the GPU: give the approval text as argument 2";; esac; shift 2;;
-  *) refuse "mode '$MODE' (check | smoke \"<approval text>\" | run \"<approval text>\" <arguments>)";;
+  smoke|run|restore) case "$APPROVAL" in ""|*"<"*|--*) refuse "$MODE uses the GPU: give the approval text as argument 2";; esac; shift 2;;
+  *) refuse "mode '$MODE' (check | smoke \"<approval text>\" | restore \"<approval text>\" | run \"<approval text>\" <arguments>)";;
 esac
 [ "$MODE" != run ] || [ $# -gt 0 ] || refuse "run needs the arguments of go2_branch_record.py"
 [[ ${EXPECT:-} =~ ^[0-9a-f]{7,40}$ ]] || refuse "set EXPECT to the commit that holds go2_branch_record.py"
@@ -43,8 +46,8 @@ WT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd); cd "$WT"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "$WT has tracked changes"
 [ "$(sha256sum "$SL/record_pre_reset_transitions.py" | cut -c1-12)" = "$REC_SHA" ] || die "the recorder is not $REC_SHA"
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = "$RSL_EXPECT" ] || die "rsl_rl_rwm is not $RSL_EXPECT"
-if [ "$MODE" = run ]; then
-  [ -n "${POLICY:-}" ] && [[ ${POLICY_SHA:-} =~ ^[0-9a-f]{12,64}$ ]] || refuse "run needs POLICY and POLICY_SHA (12 or more digits)"
+if [ "$MODE" = run ] || [ "$MODE" = restore ]; then
+  [ -n "${POLICY:-}" ] && [[ ${POLICY_SHA:-} =~ ^[0-9a-f]{12,64}$ ]] || refuse "$MODE needs POLICY and POLICY_SHA (12 or more digits)"
 else POLICY=$S2 POLICY_SHA=$S2_SHA; fi
 [ -f "$POLICY" ] || die "no policy at $POLICY"
 [[ $(sha256sum "$POLICY" | cut -c1-64) == "$POLICY_SHA"* ]] || die "the policy is not $POLICY_SHA"
@@ -75,6 +78,22 @@ gpu() {   # gpu NAME arguments: one simulator process; only its own result file 
   echo "$name took $(( $(date +%s) - t0 )) s"
 }
 if [ "$MODE" = run ]; then LIMIT_S=${LIMIT_S:-14400} gpu run "$@"; echo "BRANCH DONE -> $O"; exit 0; fi
+
+if [ "$MODE" = restore ]; then
+  ALL=
+  for f in 0.30 1.0; do
+    D=() V= SEED=7200; [ $f = 0.30 ] || SEED=7210
+    for i in $(seq 1 "${PARTS:-6}"); do
+      gpu "x${f}_$i" --mode repeat --max-starts 200 --friction-scale $f --num_envs 256 --num_steps 2000 --cmd_resample_s 10 --seed $((SEED + i))
+      D+=("$O/x${f}_$i"); V=$(cpu $PY $SL/go2_branch_lib.py verdict "${D[@]}") || die "no verdict"
+      echo "$i recording(s) of floor x$f together:"; echo "$V"
+      [[ $V == *": TOO FEW"* ]] || break
+    done
+    ALL+=$(tail -n 1 <<< "$V")
+  done
+  case "$ALL" in *": FAIL"*) R=FAIL;; *": TOO FEW"*) R="NOT DECIDED";; *) R=PASS;; esac
+  echo "RESTORE RESULT: $R -> $O"; exit 0
+fi
 
 TESTS=(repeat branches) EXTRA=()
 if [ -n "${ERROR:-}" ]; then TESTS+=(ceiling); EXTRA=(--error "$ERROR" --tries 8); else echo "ERROR is not set: the best-possible-score test is left out"; fi
