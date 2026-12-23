@@ -1,0 +1,760 @@
+{
+ "doc": "Go2 walkers by training lineage and the recordings that each world model was fitted or stop-calibrated on. parent = the walker whose weights PPO started from; null = from scratch. Family = the last ancestor. run-log:N and every-attempt:N are line numbers of 23 Dec 2026 in the project records. recorded_falls = falls in pre-reset recordings by recording seed (null: not counted in the records); a walker without it has no such recording listed. falls = evaluation counts (x0.30 / nominal, 12,800 s per policy) unless stated. candidate: from-scratch walker that walks and could give a new family (its checkpoint file was not checked). Add every new walker (with checkpoint_sha256) and every new model here before building the sets.",
+ "walkers": {
+  "s2": {
+   "checkpoint_sha256": "bb9d12414f46",
+   "source": "run-log:141, 147, 219, 324; start_unitree_queue.sh seed 2",
+   "falls": "219 / 6 per 12,800 s at x0.30 / nominal",
+   "recorded_falls": {
+    "101": 1,
+    "102": 121,
+    "911": 39,
+    "912": 46,
+    "913": 55,
+    "914": 52
+   },
+   "note": "start of every Go2 walker trained in imagination"
+  },
+  "unitree_s1": {
+   "source": "run-log:141",
+   "falls": "3 in 640 episodes, nominal",
+   "candidate": true
+  },
+  "start_vel": {
+   "source": "run-log:117",
+   "falls": "29 in 642 episodes, nominal",
+   "candidate": true
+  },
+  "start_novel": {
+   "source": "run-log:119",
+   "falls": "39 in 640 episodes, nominal",
+   "candidate": true,
+   "note": "policy has no speed input; stands still at 0.1-0.3 m/s"
+  },
+  "gait_s1": {
+   "source": "run-log:126",
+   "falls": "1 in 640 episodes, nominal",
+   "candidate": true
+  },
+  "gait_s2": {
+   "source": "run-log:126",
+   "falls": "6 in 640 episodes, nominal",
+   "candidate": true
+  },
+  "jun12": {
+   "checkpoint_sha256": "27b9b9afc721",
+   "source": "run-log:49, 97, 114",
+   "falls": "7 in 320 episodes, nominal",
+   "candidate": true,
+   "note": "lies down at 0.2-0.3 m/s; its June recordings have post-reset fall rows; which June run it is was never resolved"
+  },
+  "jun17": {
+   "checkpoint_sha256": "3c154637f678",
+   "source": "run-log:50",
+   "falls": "14 in 321 episodes, nominal",
+   "candidate": false,
+   "note": "does not walk (speed ratio 0.05)"
+  },
+  "posture_s1": {
+   "source": "run-log:136",
+   "falls": "2 in 640 episodes, nominal",
+   "candidate": false,
+   "note": "stands still"
+  },
+  "posture_s2": {
+   "source": "run-log:136",
+   "falls": "0 in 640 episodes, nominal",
+   "candidate": false,
+   "note": "stands still"
+  },
+  "G0": {
+   "source": "run-log:179, 180",
+   "falls": "52,431 at nominal, median episode 11 steps",
+   "candidate": false,
+   "note": "cannot stand; trained inside a model fitted on s2's recording"
+  },
+  "s2_it50": {
+   "parent": "s2",
+   "source": "go2_t16_launch.py SETTINGS stage_iterations; run-log:327",
+   "falls": "not evaluated; the T16 recordings of all 6 stages together with one H24A batch (seed 111) hold 282 nominal and 578 x0.30 falls (run-log:427)",
+   "note": "T16 stage 1: recording seeds 501, 601"
+  },
+  "s2_it250": {
+   "parent": "s2",
+   "source": "go2_t16_launch.py SETTINGS stage_iterations; run-log:327",
+   "falls": "not evaluated; the T16 recordings of all 6 stages together with one H24A batch (seed 111) hold 282 nominal and 578 x0.30 falls (run-log:427)",
+   "note": "T16 stage 2: recording seeds 502, 602, probe 702"
+  },
+  "s2_it500": {
+   "parent": "s2",
+   "source": "go2_t16_launch.py SETTINGS stage_iterations; run-log:327",
+   "falls": "not evaluated; the T16 recordings of all 6 stages together with one H24A batch (seed 111) hold 282 nominal and 578 x0.30 falls (run-log:427)",
+   "note": "T16 stage 3: recording seeds 503, 603"
+  },
+  "s2_it1000": {
+   "parent": "s2",
+   "source": "go2_t16_launch.py SETTINGS stage_iterations; run-log:327",
+   "falls": "not evaluated; the T16 recordings of all 6 stages together with one H24A batch (seed 111) hold 282 nominal and 578 x0.30 falls (run-log:427)",
+   "note": "T16 stage 4: recording seeds 504, 604, probe 704"
+  },
+  "s2_it2000": {
+   "parent": "s2",
+   "source": "go2_t16_launch.py SETTINGS stage_iterations; run-log:327",
+   "falls": "not evaluated; the T16 recordings of all 6 stages together with one H24A batch (seed 111) hold 282 nominal and 578 x0.30 falls (run-log:427)",
+   "note": "T16 stage 5: recording seeds 505, 605"
+  },
+  "D3": {
+   "parent": "s2",
+   "checkpoint_sha256": "bb8248325cef",
+   "source": "run-log:219, 224; v6_dev_go2_d3.sh:84",
+   "falls": "368 at x0.30",
+   "recorded_falls": {
+    "915": 63,
+    "103": 178
+   }
+  },
+  "D7": {
+   "parent": "s2",
+   "checkpoint_sha256": "38e4805ea6fc",
+   "source": "run-log:241, 270, 324; v6_dev_go2_d7.sh:80",
+   "falls": "306 / 1,156 per 12,800 s at x0.30 / nominal",
+   "recorded_falls": {
+    "916": 61,
+    "104": null
+   }
+  },
+  "U8": {
+   "parent": "D7",
+   "checkpoint_sha256": "b2309f04",
+   "source": "run-log:281, 293, 324",
+   "falls": "10 / 954 per 12,800 s at x0.30 / nominal"
+  },
+  "F8": {
+   "parent": "D7",
+   "checkpoint_sha256": "2a01e92f",
+   "source": "run-log:281, 293, 324",
+   "falls": "861 / not scored per 12,800 s at x0.30 / nominal"
+  },
+  "T20_ON2001-2003": {
+   "parent": "s2",
+   "source": "run-log:385",
+   "falls": "21, 6, 2 / 15, 6, 8"
+  },
+  "T20_OFF2001-2003": {
+   "parent": "s2",
+   "source": "run-log:385",
+   "falls": "8, 6, 19 / 6, 3, 4"
+  },
+  "T20_DON2001": {
+   "parent": "s2",
+   "source": "run-log:385, every-attempt:647",
+   "falls": "7 / 9"
+  },
+  "H24A": {
+   "parent": "s2",
+   "checkpoint_sha256": "c9602925006d",
+   "source": "run-log:345, 355",
+   "falls": "21 / 3 per 12,800 s at x0.30 / nominal",
+   "recorded_falls": {
+    "917": 12,
+    "105": 8,
+    "918-920": 25,
+    "106-108": 25,
+    "921-923": 28
+   },
+   "note": "also recorded in T23 (seeds 931-936, 111-113), T28 (961-966, 141-146) and T32 round 1 (3101-3133); falls per seed not listed here"
+  },
+  "T18_F18": {
+   "parent": "H24A",
+   "source": "run-log:356",
+   "falls": "54 / 27"
+  },
+  "T18_U18": {
+   "parent": "H24A",
+   "source": "run-log:356",
+   "falls": "0 / 6"
+  },
+  "T19_F1001-1003": {
+   "parent": "H24A",
+   "source": "run-log:383",
+   "falls": "35, 18, 16 / 26, 3, 17"
+  },
+  "T19_U1001-1003": {
+   "parent": "H24A",
+   "source": "run-log:383",
+   "falls": "1, 4, 2 / 3, 18, 9"
+  },
+  "T21_OFF1001-1003": {
+   "parent": "H24A",
+   "source": "run-log:390",
+   "falls": "75, 16, 49 / 18, 9, 24"
+  },
+  "T22_KEEP1001-1003": {
+   "parent": "H24A",
+   "source": "run-log:403",
+   "falls": "not scored / 5, 3, 1"
+  },
+  "T23_FR6001-6003": {
+   "parent": "H24A",
+   "source": "run-log:408",
+   "falls": "4, 4, 7 / 3, 3, 3"
+  },
+  "T23_FN6001-6003": {
+   "parent": "H24A",
+   "source": "run-log:408",
+   "falls": "53 updates only: 79, 205, 14 nominal"
+  },
+  "T23_UR6002": {
+   "parent": "H24A",
+   "source": "run-log:408",
+   "falls": "0 / 2"
+  },
+  "T28_F8001-8003": {
+   "parent": "H24A",
+   "source": "run-log:475",
+   "falls": "7, 13, 8 / 12, 9, 3"
+  },
+  "T28_S8001-8003": {
+   "parent": "H24A",
+   "source": "run-log:475",
+   "falls": "0, 1, 1 / 0, 3, 12"
+  },
+  "T28_M8001-8003": {
+   "parent": "H24A",
+   "source": "run-log:475",
+   "falls": "1, 1, 0 / 2, 3, 1"
+  },
+  "T32_F_r1": {
+   "parent": "H24A",
+   "source": "run-log:486",
+   "falls": "2, 8, 9 / 10 in total"
+  },
+  "T32_U_r1": {
+   "parent": "H24A",
+   "source": "run-log:486",
+   "falls": "1, 1, 0 / 0, 2, 4"
+  },
+  "T32_OFF_r1": {
+   "parent": "H24A",
+   "source": "run-log:486",
+   "falls": "7 / 34 in total"
+  },
+  "T29_ON2901-2906": {
+   "parent": "H24A",
+   "source": "run-log:527",
+   "falls": "2 / 11 in total"
+  },
+  "T29_OFF2901-2906": {
+   "parent": "H24A",
+   "source": "run-log:527",
+   "falls": "5 / 20 in total"
+  },
+  "T34_A_B_C9401-9406": {
+   "parent": "H24A",
+   "source": "go2_t34_launch.py:6",
+   "falls": "not scored"
+  },
+  "T23_UR6001": {
+   "parent": "H24A",
+   "checkpoint_sha256": "02e1f46666f4",
+   "source": "run-log:408, 417, 421",
+   "falls": "0 / 20",
+   "recorded_falls": {
+    "951": 26
+   }
+  },
+  "T23_UR6003": {
+   "parent": "H24A",
+   "checkpoint_sha256": "e5c700343ccb",
+   "source": "run-log:408, 417, 421",
+   "falls": "1 / 20",
+   "recorded_falls": {
+    "952": 17
+   }
+  },
+  "T32_U_r2": {
+   "parent": "T32_U_r1",
+   "source": "run-log:486",
+   "falls": "1, 0, 4 / 0, 2, 2"
+  },
+  "T32_C_r2": {
+   "parent": "T32_U_r1",
+   "source": "run-log:486",
+   "falls": "5 / 2 in total"
+  },
+  "T32_F_r2": {
+   "parent": "T32_F_r1",
+   "source": "run-log:486",
+   "falls": "5, 20, 9 / 5 in total"
+  }
+ },
+ "models": {
+  "G0_wm": {
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      101
+     ]
+    }
+   ],
+   "source": "run-log:178"
+  },
+  "D2": {
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      101,
+      102,
+      914
+     ]
+    }
+   ],
+   "source": "v6_dev_go2_d2.sh:15-18, run-log:215"
+  },
+  "D6b": {
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      101,
+      102,
+      914
+     ]
+    }
+   ],
+   "source": "v6_dev_go2_d6.sh:23-26, run-log:236"
+  },
+  "D8_U8_wm": {
+   "parent": "D6b",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      104
+     ]
+    }
+   ],
+   "source": "run-log:276"
+  },
+  "T16": {
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      501,
+      502,
+      503,
+      504,
+      505,
+      506,
+      601,
+      602,
+      603,
+      604,
+      605,
+      606,
+      914
+     ]
+    }
+   ],
+   "source": "go2_t16_launch.py:24-34, run-log:327"
+  },
+  "H8": {
+   "parent": "T16",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": []
+    }
+   ],
+   "source": "run-log:332, 342"
+  },
+  "H24": {
+   "parent": "T16",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": []
+    }
+   ],
+   "source": "run-log:332, 342"
+  },
+  "T18_U": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      105
+     ]
+    }
+   ],
+   "source": "go2_t18_launch.py:32, run-log:352"
+  },
+  "T19_r1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      106,
+      921
+     ]
+    }
+   ],
+   "source": "go2_t19_launch.py:56-57"
+  },
+  "T23_r1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      111,
+      934
+     ]
+    }
+   ],
+   "source": "go2_t23_launch.py:42-43"
+  },
+  "T28_S1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      141,
+      964
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T28_M1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      141,
+      144,
+      964
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T32_r1_M1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3111,
+      3121,
+      3131
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T32_r2_M1": {
+   "parent": "T32_r1_M1",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3211,
+      3221,
+      3231
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T19_r2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      107,
+      922
+     ]
+    }
+   ],
+   "source": "go2_t19_launch.py:56-57"
+  },
+  "T23_r2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      112,
+      935
+     ]
+    }
+   ],
+   "source": "go2_t23_launch.py:42-43"
+  },
+  "T28_S2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      142,
+      965
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T28_M2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      142,
+      145,
+      965
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T32_r1_M2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3112,
+      3122,
+      3132
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T32_r2_M2": {
+   "parent": "T32_r1_M2",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3212,
+      3222,
+      3232
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T19_r3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      108,
+      923
+     ]
+    }
+   ],
+   "source": "go2_t19_launch.py:56-57"
+  },
+  "T23_r3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      113,
+      936
+     ]
+    }
+   ],
+   "source": "go2_t23_launch.py:42-43"
+  },
+  "T28_S3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      143,
+      966
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T28_M3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      143,
+      146,
+      966
+     ]
+    }
+   ],
+   "source": "go2_t28_launch.py:59-60"
+  },
+  "T32_r1_M3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3113,
+      3123,
+      3133
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T32_r2_M3": {
+   "parent": "T32_r1_M3",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      3213,
+      3223,
+      3233
+     ]
+    }
+   ],
+   "source": "go2_t32_launch.py:138-144"
+  },
+  "T34_B1": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T34_B2": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T34_B3": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T34_B4": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T34_B5": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T34_B6": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      914
+     ]
+    }
+   ],
+   "source": "go2_t34_score.py RULE"
+  },
+  "T25_A11": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      111
+     ]
+    }
+   ],
+   "source": "run-log:427, 433"
+  },
+  "T25_A12": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      111
+     ]
+    }
+   ],
+   "source": "run-log:427, 433"
+  },
+  "T25_B11": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      111
+     ]
+    }
+   ],
+   "source": "run-log:427, 433"
+  },
+  "T25_B12": {
+   "parent": "H24",
+   "trained_on": [
+    {
+     "family": "s2",
+     "seeds": [
+      111
+     ]
+    }
+   ],
+   "source": "run-log:427, 433"
+  }
+ }
+}
