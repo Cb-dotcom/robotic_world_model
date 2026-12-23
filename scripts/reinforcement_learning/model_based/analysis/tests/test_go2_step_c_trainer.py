@@ -4,6 +4,7 @@ predicted spread can be sampled in imagination (CPU, synthetic data)."""
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -29,9 +30,15 @@ from test_offline_contract import _experiment  # noqa: E402
 H, OLD = 32, "e69441f"                                    # the commit before the step C options
 LENGTHS = [(200, "walk"), (120, "fall"), (90, "fall"), (47, "fall"), (20, "fall"), (150, "rec@100"), (300, "walk")]
 IDENT = (torch.zeros(1, 1, 45), torch.ones(1, 1, 45), torch.zeros(1, 1, 12), torch.ones(1, 1, 12))
-TODAY = ["--forecast-groups", "24", "--startup-forecast", "8"]
-MIXED = ["--forecast-groups", "1,4,8,24", "--startup-forecast", "8"]
-CLOSED = ["--forecast-groups", "1,4,8,24", "--startup-forecast", "24", "--reach-fall"]
+FITS = MB / "step_c_fits.sh"
+
+
+def options(arm, **env):
+    """The options the launcher really gives to an arm."""
+    return subprocess.run(["bash", str(FITS), "options", arm], capture_output=True, text=True, check=True, env=dict(os.environ, **env)).stdout.split()
+
+
+TODAY, MIXED, CLOSED = (options(a) for a in ("today", "mixed", "closed"))
 
 
 @pytest.fixture(scope="module")
@@ -46,13 +53,13 @@ def pool(tmp_path_factory):
     return d
 
 
-def fit(pool, out, extra=(), module=hp, its=2, mbs=3, batch=16):
+def fit(pool, out, extra=(), module=hp, its=2, mbs=3, batch=16, load=True):
     sys.argv = ["x", "--data", str(pool / "segments"), "--startup-segments", str(pool / "startup.json"), "--norm",
                 str(pool / "norm.npz"), "--init", str(pool / "init.pt"), "--output", str(out / "wm.pt"), "--forecast", "24",
                 "--iterations", str(its), "--num-mini-batches", str(mbs), "--mini-batch-size", str(batch), "--lr", "1e-3",
                 "--seed", "7", "--device", "cpu", "--log-interval", "1", *extra]
     module.main()
-    return (torch.load(out / "wm.pt", map_location="cpu", weights_only=False)["system_dynamics_state_dict"],
+    return (torch.load(out / "wm.pt", map_location="cpu", weights_only=False)["system_dynamics_state_dict"] if load else None,
             json.loads((out / "wm.pt.pilot.json").read_text()))
 
 
@@ -107,9 +114,72 @@ def reach(n, groups, startup_forecast):
 
 def test_both_holes_close_for_every_length():
     lengths = range(3, 90)
-    today = {n: reach(n, [24], 8) for n in lengths}
+    cfg = lambda arm: ([int(x) for x in arm[1].split(",")], int(arm[3]))
+    today = {n: reach(n, *cfg(TODAY)) for n in lengths}
     assert [n for n in lengths if not today[n][0]] == list(range(40, 56)) and today[89][1] == 24
-    assert all(reach(n, [1, 4, 8, 24], 24) == (True, 1) for n in lengths)
+    assert "--reach-fall" in CLOSED and cfg(CLOSED) == ([1, 4, 8, 24], 8)
+    assert all(reach(n, *cfg(CLOSED)) == (True, 1) for n in lengths)
+
+
+def test_launcher_models_2_and_3_differ_only_in_reach_fall(tmp_path):
+    assert CLOSED == MIXED + ["--reach-fall"] and options("3w") == CLOSED + ["--event-weight", "24"]
+    assert options("4", SHARE="0.05") == options("5", SHARE="0.05") == CLOSED + ["--fall-share", "0.05"]
+    text = FITS.read_text()
+    assert "ARMS=${ARMS:-today mixed closed 3w}" in text                                # the extra arms never run by default
+    bad = tmp_path / "bad.sh"
+    bad.write_text(text.replace('echo "$mixed --reach-fall";;', 'echo "--forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall";;'))
+    r = subprocess.run(["bash", str(bad), "fit"], capture_output=True, text=True)
+    assert r.returncode == 1 and "differ only in --reach-fall" in r.stdout
+
+
+def test_counts_equal_a_recount_and_draws_only_draws_the_same(pool, tmp_path, monkeypatch):
+    """Falls per group: the recorded numbers against the rows that the loss gets; --draws-only gives the same record."""
+    seen, real = [], F.LazyWindows.__getitem__
+    monkeypatch.setattr(F.LazyWindows, "__getitem__", lambda self, ids: (lambda b: (seen.append(b), b)[1])(real(self, ids)))
+    extra = CLOSED + ["--event-weight", "5"]
+    _, a = fit(pool, tmp_path / "a", extra, its=3, mbs=10, batch=16)
+    rows = torch.cat([b[:, -1] for b in seen])
+    falls = rows[rows[:, -1] > 0.5]
+    assert sum(t["fall_rows"] for t in a["groups"].values()) == len(falls) > 0
+    assert a["different_falls"] == len(torch.unique(falls[:, 10])) and a["pool_falls"] == 4
+    csv = pd.read_csv(tmp_path / "a/wm.pt.falls.csv").set_index("name")
+    assert csv["rows"].to_dict() == {f"s{k}": n for k, (n, kind) in enumerate(LENGTHS) if kind == "fall"}
+    for k, t in a["groups"].items():
+        assert csv[f"drawn_{k}"].sum() == t["fall_rows"] and (csv[f"drawn_{k}"] > 0).sum() == t["different_falls"]
+        assert t["target_rows"] == t["rows"] - 32 * t["windows"] or k == "startup"
+    assert (csv[[f"windows_{f}" for f in (1, 4, 8, 24)]].values == [[n >= 32 + f for f in (1, 4, 8, 24)] for n in csv["rows"]]).all()
+    n = csv["rows"].values
+    assert (csv["windows_startup"].values == np.clip(np.minimum(n - 1, 31) - np.maximum(n - 8, 1) + 1, 0, None)).all()
+    (tmp_path / "b").mkdir()
+    sys.argv = [*sys.argv[:sys.argv.index("--output")], "--output", str(tmp_path / "b/wm.pt"), *sys.argv[sys.argv.index("--output") + 2:], "--draws-only"]
+    hp.main()
+    b = json.loads((tmp_path / "b/wm.pt.pilot.json").read_text())
+    assert not (tmp_path / "b/wm.pt").exists() and b["draws_sha256"] == a["draws_sha256"]
+    assert (tmp_path / "b/wm.pt.falls.csv").read_text() == (tmp_path / "a/wm.pt.falls.csv").read_text()
+    drop = lambda g: {k: v for k, v in g.items() if k not in ("mean_loss", "mean_grad_norm")}
+    assert {k: drop(g) for k, g in a["groups"].items()} == {k: drop(g) for k, g in b["groups"].items()}
+
+
+def test_equal_target_rows_and_equal_fall_share(pool, tmp_path):
+    big = dict(its=20, mbs=20, batch=64)
+    run = lambda name, extra, p=pool: fit(p, tmp_path / name, extra + ["--draws-only"], **big, load=False)[1]
+    mixed, eq, w3 = run("mixed", MIXED), run("eq", options("today_eq")), run("w3", options("3w"))
+    std = lambda j: sum(t["target_rows"] for k, t in j["groups"].items() if k != "startup")
+    assert abs(std(eq) / std(mixed) - 1) < 0.02 and all(
+        eq["groups"]["startup"][k] == mixed["groups"]["startup"][k] for k in ("updates", "rows", "target_rows"))
+    other = tmp_path / "other"                                       # another pool: more walking, other falls
+    other.mkdir()
+    names = write_segments(other / "segments", [(400, "walk"), (150, "fall"), (80, "fall"), (170, "rec@90")], seed=3)
+    (other / "startup.json").write_text(json.dumps({"segments": names}))
+    for f in ("norm.npz", "init.pt"):
+        (other / f).write_bytes((pool / f).read_bytes())
+    w4 = run("w4", options("4", SHARE=repr(w3["fall_share_expected"])), other)
+    assert w4["event_weight"] != 24 and w4["fall_share_expected"] == pytest.approx(w3["fall_share_expected"], rel=1e-9)
+    got = lambda j: sum(t["fall_windows"] for t in j["groups"].values()) / j["standard_draws"]
+    for j in (w3, w4):
+        assert got(j) == pytest.approx(j["fall_share_expected"], rel=0.05)
+    with pytest.raises(SystemExit, match="not reachable"):
+        run("w5", options("4", SHARE="0.999"), other)
 
 
 def test_arms_are_fair_and_the_shares_are_logged(pool, tmp_path):
@@ -205,6 +275,15 @@ def test_sampled_states_use_the_driving_heads_spread(tmp_path, monkeypatch):
         monkeypatch.setattr(exp.env, "_parse_imagination_states", lambda raw: (seen.update(raw=raw.clone()), parse(raw))[1])
         torch.manual_seed(11)
         exp.env.imagination_step(a, ns, na)
+        other = seen["raw"]
+        exp.env.prepare_imagination()
+        exp.env.get_imagination_observation(ns, na)
+        sd.reset()
+        exp.env.system_dynamics_model_ids = ids.clone()
+        torch.manual_seed(12)
+        exp.env.imagination_step(a, ns, na)
+        assert (seen["raw"] != other).any(1).all()                                    # two futures from one start
+        seen["raw"] = other
         torch.manual_seed(11)
         want = (mean + spread * torch.randn(2, 45)) * stats["state_std"] + stats["state_mean"]
     assert float(spread.min()) > 1e-3 and torch.allclose(seen["raw"], want, atol=1e-5)
@@ -273,7 +352,7 @@ def test_every_batch_of_every_arm_holds_the_right_rows(marked, tmp_path, monkeyp
         assert ends == ({120, 90, 47, 20} if arm == "closed" else {120, 90, 20})      # hole 2: the fall of 47 rows
     assert gap["today"] == {24: 24} and gap["mixed"] == {1: 24, 4: 24, 8: 24, 24: 24}
     assert gap["closed"] == {1: 1, 4: 4, 8: 8, 24: 24}                                 # hole 1
-    assert plan["today"] == plan["mixed"] and [x is None for x in plan["mixed"]] == [x is None for x in plan["closed"]]
+    assert plan["today"] == plan["mixed"] == plan["closed"]                            # the same startup updates everywhere
 
 
 def test_targets_and_later_actions_never_reach_a_prediction(tmp_path):
