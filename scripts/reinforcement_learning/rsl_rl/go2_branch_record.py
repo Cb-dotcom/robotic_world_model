@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Record Go2 with its full simulator state, then go back to a saved state in the same robot and run again.
+
+Every run records OUT/trace.npz: the layout of record_pre_reset_transitions.py (its own hooks are used) plus the full
+state (sim_*) at every step. Then the chosen tests run in the same process, on starts before recorded falls:
+  level     nothing more: falls and recoveries of the recording under the chosen condition
+  repeat    same start, same actions, 8 / 16 / 24 / 40 steps before a fall: does the fall come back?
+  ceiling   start + an error as large as the model's one-step error, 32 tries, recorded actions and policy:
+            the best fall score that a model with this error can reach; the same starts without the error as control
+  branches  several endings from the same start -> branches_train.npz and branches_probe.npz (other robots, never fit)
+Conditions: --friction-scale, --side-load-kg, --command-list. go2_branch_lib.py lists what a restore cannot bring back.
+Every other option goes unchanged to record_pre_reset_transitions.py (--checkpoint, --num_envs, --num_steps, --seed,
+--cmd_resample_s, --friction-scale, --headless).
+
+Prepare branches: go2_multistage_prepare.py --source br:br:OUT/branches_train.npz --no-withhold br
+                  --probe OUT/branches_probe.npz ...   (do not also give OUT/trace.npz: it holds the same rows)
+"""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+MB = HERE.parent / "model_based"
+sys.path[:0] = [str(HERE), str(MB / "analysis")]
+import go2_branch_lib as lib  # noqa: E402
+
+TASK = "Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0"
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+parser.add_argument("--mode", nargs="+", choices=("level", "repeat", "ceiling", "branches"), required=True)
+parser.add_argument("--out", type=Path, required=True, help="new folder")
+parser.add_argument("--offsets", type=int, nargs="+", default=[8, 16, 24, 40], help="repeat: steps before the fall")
+parser.add_argument("--before", type=int, default=24, help="ceiling and branches: start this many steps before the fall")
+parser.add_argument("--max-starts", type=int, default=64)
+parser.add_argument("--tries", type=int, default=32, help="ceiling: tries per start")
+parser.add_argument("--error", help="ceiling: the model's one-step error, a JSON file or 'key=value,...' with "
+                                    + ", ".join(lib.ERROR_KEYS) + " (RMS per number; tilt_deg: whole angle)")
+parser.add_argument("--branches", type=int, default=8, help="branches per start")
+parser.add_argument("--branch-steps", type=int, default=64)
+parser.add_argument("--history", type=int, default=48,
+                    help="recorded rows in front of a branch; the model needs 32, 48 keeps falls from step 8 on in a 56-row window")
+parser.add_argument("--action-noise", type=float, default=0.1, help="branches: noise added to the policy action")
+parser.add_argument("--side-load-kg", type=float, default=0.0)
+parser.add_argument("--side-load-offset-m", type=float, default=0.10, help="left of the base")
+parser.add_argument("--command-list", action="store_true",
+                    help="fixed speed commands (forward 0 .30 .45 .60 x turn -.4 0 .4); --cmd_resample_s = time per command")
+opt, rest = parser.parse_known_args()
+sigma = None
+try:
+    # the checkpoint is the only other input file
+    lib.refuse_sealed(opt.out, *[v for a in rest for v in [a.split("=", 1)[-1]] if "/" in v or v.endswith(".pt")])
+    if "ceiling" in opt.mode:
+        if not opt.error:
+            raise ValueError("--mode ceiling needs --error")
+        sigma = lib.parse_error(opt.error)
+    if opt.out.exists():
+        raise ValueError(f"{opt.out} exists")
+    if any(a.split("=")[0] == "--task" for a in rest):
+        raise ValueError(f"--task is fixed: {TASK}")
+    if opt.history < 32 or min(opt.offsets + [opt.before, opt.max_starts, opt.tries, opt.branches, opt.branch_steps]) < 1:
+        raise ValueError("--history must be 32 or more and all counts positive")
+except (ValueError, OSError) as error:
+    parser.error(str(error))
+
+sys.argv = [str(HERE / "record_pre_reset_transitions.py"), "--task", TASK, "--out", str(opt.out / "trace.npz"), *rest]
+import record_pre_reset_transitions as rec  # noqa: E402  (reads these arguments and starts the simulator)
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import cli_args  # noqa: E402
+import friction_shift  # noqa: E402
+sys.path.append(str(MB))     # last and only now: it holds folders named envs, utils and configs
+from go2_t16_horizon_pilot import recovery_row  # noqa: E402
+from pre_reset_transitions import validate_trace  # noqa: E402
+
+args = rec.args
+feet = []                    # [foot indices in the robot's body list, foot indices in the contact sensor's list]
+
+
+class FullStateRecorder(rec.PreResetRecorder):
+    def record_pre_step(self):
+        out = super().record_pre_step()
+        rec.buffer.pending.update({k: rec.array(v) for k, v in lib.snapshot(self._env, feet).items()})
+        return out
+
+
+def write_json(path, value):
+    with path.open("x") as stream:
+        json.dump(value, stream, indent=1)
+
+
+def save_trace(buf, path, meta):
+    """Same files as the normal recorder: npz + json with the hash, read back and validated."""
+    buf.save(path, meta)
+    with np.load(path) as trace:
+        validate_trace(trace)
+    write_json(path.with_suffix(".json"), dict(meta, trace_sha256=rec.sha256(path),
+               falls=int((buf.data["terminated"] & ~buf.data["time_out"]).sum())))
+
+
+@rec.hydra_task_config(TASK, "rsl_rl_cfg_entry_point")
+def main(env_cfg, agent_cfg):
+    env_source_hash = rec.check_hook_order()
+    agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args)
+    env_cfg.seed = agent_cfg.seed
+    env_cfg.scene.num_envs = args.num_envs
+    if args.device is not None:
+        env_cfg.sim.device = args.device
+    env_cfg.events.push_robot = None
+    friction = friction_shift.scale_ground(env_cfg, args.friction_scale) if args.friction_scale != 1.0 else None
+    commands = env_cfg.commands.base_velocity
+    commands.resampling_time_range = (args.cmd_resample_s, args.cmd_resample_s)
+    if opt.command_list:
+        commands.heading_command, commands.rel_standing_envs = False, 0.0
+    recorder_cfg = rec.RecorderManagerBaseCfg(dataset_export_mode=rec.DatasetExportMode.EXPORT_NONE,
+                                              export_in_record_pre_reset=False)
+    recorder_cfg.transitions = rec.RecorderTermCfg(class_type=FullStateRecorder)
+    env_cfg.recorders = recorder_cfg
+    env = rec.gym.make(TASK, cfg=env_cfg, render_mode=None)
+    base = env.unwrapped
+    robot, sensor = base.scene["robot"], base.scene["contact_forces"]
+    if opt.command_list:                               # before the wrapper: it resets the robots once
+        lib.fixed_commands(base.command_manager.get_term("base_velocity"))
+    env = rec.RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    result, lines = dict(complete=False, options={k: str(v) for k, v in vars(opt).items()}), []
+    try:
+        if friction is not None:
+            friction = friction_shift.verify(friction, robot)
+        feet[:] = robot.find_bodies(rec.ROBOT["foot"])[0], sensor.find_bodies(rec.ROBOT["foot"])[0]
+        if [len(f) for f in feet] != [4, 4]:
+            raise RuntimeError(f"expected 4 feet in the robot and in the contact sensor: {feet}")
+        if sensor.cfg.history_length >= base.cfg.decimation or list(base.scene.articulations) != ["robot"]:
+            raise RuntimeError("the contact history outlives one control step, or the scene holds another robot")
+        checkpoint = Path(args.checkpoint).resolve()
+        runner = getattr(rec.rsl_runners, agent_cfg.class_name)(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+        runner.alg.policy.load_state_dict(torch.load(checkpoint, map_location=base.device, weights_only=False)["model_state_dict"])
+        runner.alg.policy.eval()
+        policy = runner.get_inference_policy(device=base.device)
+        fixed = lib.constants(robot)
+
+        def each_step():
+            if opt.side_load_kg:
+                lib.side_load(robot, opt.side_load_kg, opt.side_load_offset_m)
+
+        # 1. the recording
+        obs = env.get_observations()
+        for t in range(args.num_steps):
+            with torch.inference_mode():
+                rec.policy_observation = obs["policy"].clone()
+                actions = policy(obs)
+                each_step()
+                obs, _, _, _ = env.step(actions)
+            if (t + 1) % 500 == 0:
+                print(f"[branch] recorded {t + 1}/{args.num_steps}", flush=True)
+        names = list(base.reward_manager.active_terms)
+        terms = {n: base.reward_manager.get_term_cfg(n) for n in names}
+        meta = dict(task=TASK, robot="go2", seed=agent_cfg.seed, num_envs=args.num_envs, num_steps=args.num_steps,
+                    step_dt=float(base.step_dt), push_enabled=False, friction_shift=friction,
+                    side_load=dict(kg=opt.side_load_kg, left_m=opt.side_load_offset_m) if opt.side_load_kg else None,
+                    command_list=lib.COMMANDS if opt.command_list else None,
+                    command_resampling_s=[args.cmd_resample_s, args.cmd_resample_s], checkpoint=str(checkpoint),
+                    checkpoint_sha256=rec.sha256(checkpoint),
+                    git_commit=subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip(),
+                    isaaclab_env_source_sha256=env_source_hash, recorder_sha256=rec.sha256(rec.__file__),
+                    storage_sha256=rec.sha256(MB / "analysis/pre_reset_transitions.py"),
+                    branch_sha256=[rec.sha256(__file__), rec.sha256(lib.__file__)],
+                    policy_noise=bool(env_cfg.observations.policy.enable_corruption),
+                    termination_names=list(base.termination_manager.active_terms), extra_observation_compute=True,
+                    clip_actions=agent_cfg.clip_actions, reward_names=names,
+                    action_space="ActionManager.action: wrapper-clipped, unscaled policy action; joint target scaling remains in simulator",
+                    reward_weights={n: c.weight for n, c in terms.items()},
+                    reward_units="reward_terms are weighted per-second; reward=sum(terms)*step_dt",
+                    reward_params={n: {k: (v if isinstance(v, (int, float, str, bool, type(None))) else str(v))
+                                       for k, v in (c.params or {}).items()} for n, c in terms.items()},
+                    joint_names=list(robot.joint_names), default_joint_pos=robot.data.default_joint_pos[0].tolist(),
+                    soft_joint_pos_limits=robot.data.soft_joint_pos_limits[0].tolist(),
+                    sensor_body_names=list(sensor.body_names), timer_foot_body_names=sensor.find_bodies(rec.ROBOT["foot"])[1],
+                    terminal_semantics="Physical termination and timeout stored separately; terminal next_state captured before reset")
+        save_trace(rec.buffer, opt.out / "trace.npz", meta)
+        np.savez(opt.out / "constants.npz", **fixed)
+        trace = rec.buffer.data
+        r = result["level"] = lib.level(trace, float(base.step_dt), recovery_row)
+        lines += [f"RECORDING {r['falls']} falls, {r['recoveries']} recoveries in {r['episodes']} episodes, {r['seconds']:.0f} s "
+                 f"({r['falls_per_1000_s']:.1f} falls per 1000 s); level {'OK' if r['level_ok'] else 'NOT OK'} "
+                 "(needs 30 falls and 10 % recoveries among falls + recoveries)"]
+        if opt.command_list:
+            lines.append(f"  falls by forward command: {r['falls_by_forward_command']}")
+
+        # 2. the tests
+        gen = torch.Generator(device=base.device).manual_seed(agent_cfg.seed)
+
+        @torch.inference_mode()
+        def run(**kw):
+            return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, each_step=each_step, **kw)
+        limit = dict(max_len=base.max_episode_length, limit=opt.max_starts)
+        if "repeat" in opt.mode:
+            far = max(opt.offsets)
+            falls, skipped = lib.choose(trace, far, far + lib.LATE, **limit)
+            lines.append(f"REPEAT {len(falls)} falls (skipped {skipped})")
+            if falls:
+                result["repeat"] = lib.repeat_test(run, trace, falls, opt.offsets)
+            for b, x in result.get("repeat", {}).items():
+                tilt = x["tilt_diff_deg"].get(8)
+                ok = "" if b != 24 or not tilt else (
+                    "  PASS" if x["fell_again"] >= 0.9 and tilt["median"] <= 1.0 else "  FAIL")
+                lines.append(f"  {b:3d} steps before: falls again within {lib.LATE} steps {x['fell_again']:.0%}, earlier {x['fell_early']:.0%}; "
+                             + (f"tilt difference after 8 steps median {tilt['median']:.2f}, p90 {tilt['p90']:.2f} deg (n {tilt['n']}); " if tilt else "")
+                             + f"restore error {x['readback_error']:.1e}{ok}")
+        if "ceiling" in opt.mode:
+            falls, skipped = lib.choose(trace, opt.before, opt.before + lib.LATE, resample_dt=float(base.step_dt), **limit)
+            lines.append(f"CEILING {len(falls)} starts {opt.before} steps before a fall (skipped {skipped}), error {sigma}")
+            if falls:
+                scores = lib.ceiling_test(run, falls, opt.before, sigma, opt.tries)
+                result["ceiling"] = dict(before=opt.before, error=sigma, **scores)
+                for arm, x in scores.items():
+                    lines.append(f"  {arm}: {x['fell']:.0%} of {x['starts']} x {x['tries']} tries fall ({x['on_time']:.0%} on time); "
+                                 f"{x['starts_80pct']:.0%} of the starts fall in 80 % or more of the tries")
+        if "branches" in opt.mode:
+            starts, skipped = lib.choose(trace, opt.before, opt.branch_steps, history=opt.history, **limit)
+            lines.append(f"BRANCHES {len(starts)} starts {opt.before} steps before a fall (skipped {skipped})")
+            if starts:
+                columns, info = lib.branch_columns(run, trace, starts, opt.branches, opt.branch_steps, opt.history, opt.action_noise)
+                probe = lib.split_robots(info)
+                x = result["branches"] = dict(lib.branch_summary(info), probe_robots=sorted(probe))
+                for name, keep in (("train", False), ("probe", True)):
+                    pick = [i for i, v in enumerate(info) if (v["robot"] in probe) == keep]
+                    if pick:
+                        save_trace(lib.as_buffer([columns[i] for i in pick]), opt.out / f"branches_{name}.npz", dict(
+                            meta, num_envs=len(pick), num_steps=opt.history + opt.branch_steps, columns=[info[i] for i in pick],
+                            branch=dict(history=opt.history, action_noise=opt.action_noise, base_trace_sha256=rec.sha256(opt.out / "trace.npz"))))
+                lines.append(f"  {x['columns']} branches, {x['fell']:.0%} fall in {opt.branch_steps} steps; both endings in "
+                             f"{x['both_endings']:.0%} of the starts (needs 30 %); robots kept for the probe file: {len(probe)}")
+        same = all(np.array_equal(v, fixed[k]) for k, v in lib.constants(robot).items())
+        lines.append(f"mass and friction unchanged: {same}; files in {opt.out}")
+        result.update(constants_unchanged=same, complete=True)
+    finally:
+        if lines:                                      # an error in a later test must not lose the earlier results
+            write_json(opt.out / "result.json", result)
+            print("\n".join(["==== go2_branch_record", *lines, "==== end"]), flush=True)
+        env.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        rec.simulation_app.close()
