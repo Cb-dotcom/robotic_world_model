@@ -31,13 +31,32 @@ Event windows, from the raw rows of each segment (one episode per segment), fixe
   --event-span rows ending at the event row: [T - span + 1, T] or [R - span + 1, R].
 Event counts, the natural and the realized event share of the standard draws are written to the pilot record for both
 arms.
+
+Step C repair arms (#23, 23 Dec 2026), all off by default (then the sampler, the loss and the numbers are the old ones):
+--forecast-groups 1,4,8,24  one group per standard update, drawn uniformly (one window shape per minibatch, as for startup
+  windows, so the gradient clip gives every group the same step; in one summed loss the 24-step errors dominate).
+  Fair arms: every update of a grouped fit, startup or not, reads the same number of recorded rows (history + forecast),
+  mini-batch-size x (32 + eligible-forecast), rounded down to whole windows; the startup share is the one of the
+  eligible-forecast windows; which updates are startup updates depends only on --seed. So run EVERY arm with this option:
+    today's recipe           --forecast 24 --forecast-groups 24       --startup-forecast 8
+    mixed, holes as today    --forecast 24 --forecast-groups 1,4,8,24 --startup-forecast 8
+    mixed, both holes closed --forecast 24 --forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall
+  Target rows (rows that carry a loss) cannot be equal at the same time; they are logged.
+--reach-fall  every group uses all starts valid for its own length: with group 1 the last recorded input is 1 row before
+  the fall (hole 1). Without it every group reads from the 32 + eligible-forecast starts, so that row stays 24 rows away.
+--startup-forecast 24  makes a fall at rows 39 to 55 after a start a training target (hole 2).
+--backward-per-head  frees each head's graph before the next head: same gradient, about 1/5 of the graph memory.
+--state-loss gaussian_nll, --open-spread STD  the existing predicted spread trained as a spread (see open_spread).
+The record's "groups" gives updates, windows, rows, target rows and drawn fall rows per group.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -110,6 +129,28 @@ def event_mask(starts, ev, rows, H, forecast, span):
     return hit[np.asarray(starts) + H + forecast - 1]
 
 
+def group_starts(store, segs, H, base, forecast):
+    """Starts of the 32 + `forecast` windows on the flat rows of `store` (built by build_segment_windows for the shorter
+    32 + `base`), with its rule: inside one episode block and no termination before the last target row."""
+    steps = torch.tensor([n for _, n, _, envs in segs if n >= H + base for _ in range(envs)])
+    end = torch.repeat_interleave(torch.cumsum(steps, 0), steps).to(store.starts.device)      # row after the block
+    falls = torch.cumsum((store.flat[:, -1] > 0.5).long(), 0)
+    s = store.starts[store.starts + H + forecast <= end[store.starts]]
+    return s[falls[s + H + forecast - 2] == falls[s]]          # a valid start row is never itself a termination
+
+
+def open_spread(sd, std):
+    """Set the upper limit of every state head's predicted spread to `std` (normalized units); the lower limit stays.
+    The squared-error fit squeezes the range to nothing and Adam moves a limit by at most ~lr per update, so a
+    likelihood continuation at lr 1e-4 cannot open it again by itself."""
+    with torch.no_grad():
+        for head in sd.state_heads:
+            gap = math.log(std) - head.state_min_logstd
+            if not (gap > 0).all():
+                raise SystemExit(f"--open-spread {std} is below a head's lower limit")
+            head.state_log_delta_logstd.copy_(gap.log())
+
+
 def draw(gen, sizes, startup_p, n_standard, batch, heads, cdf=None):
     """One minibatch of indices from the dedicated generator: (group or None, row ids, [bootstrap ids per head]).
     cdf: cumulative standard-window weights (float64) for the T25 weighted draw; None = the uniform draw."""
@@ -146,11 +187,27 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--event-weight", type=float, default=None, help="T25: weight of event windows (None = uniform draw)")
     p.add_argument("--event-span", type=int, default=25, help="T25: rows ending at the event row")
+    p.add_argument("--forecast-groups", default=None, help="step C: comma list of forecast lengths, e.g. 1,4,8,24")
+    p.add_argument("--reach-fall", action="store_true", help="step C: each group uses all starts valid for its own length")
+    p.add_argument("--backward-per-head", action="store_true", help="one backward per head: same gradient, less memory")
+    p.add_argument("--state-loss", choices=F.STATE_LOSSES, default="mse")
+    p.add_argument("--open-spread", type=float, default=None, help="upper limit of the predicted spread before the fit")
     a = p.parse_args()
     if a.event_weight is not None and not a.event_weight > 0:
         raise SystemExit("--event-weight must be > 0")
     if not 1 <= a.forecast <= a.eligible_forecast:
         raise SystemExit("--forecast must be in 1 .. --eligible-forecast")
+    if a.forecast_groups is None:
+        if a.reach_fall:
+            raise SystemExit("--reach-fall needs --forecast-groups")
+        lengths = [a.forecast]
+    else:
+        lengths = sorted({int(x) for x in a.forecast_groups.split(",")})
+        if lengths[0] < 1 or lengths[-1] != a.forecast:
+            raise SystemExit("--forecast-groups: lengths >= 1, the longest equal to --forecast")
+    for path in (a.data, a.startup_segments, a.norm, a.init):
+        if re.search(r"(?<![a-z0-9])t15(?![0-9])|holdout|sealed", str(Path(path).resolve()).lower()):
+            raise SystemExit(f"{path}: this path belongs to a sealed holdout; refused")
     out = Path(a.output)
     if out.exists():
         raise SystemExit(f"{out} exists")
@@ -183,14 +240,19 @@ def main():
     train_params = [prm for prm in sd.parameters() if prm.requires_grad]
     n_aux = sum(prm.numel() for n_, prm in sd.named_parameters() if n_.startswith(AUX_PREFIXES))
     print(f"[pilot] init {a.init}; stop branch frozen ({n_aux} parameters); trainable {sum(x.numel() for x in train_params)}")
+    F.set_state_loss(sd, a.state_loss)
+    if a.open_spread is not None:
+        open_spread(sd, a.open_spread)
     optimizer = torch.optim.Adam(train_params, lr=a.lr, weight_decay=0.0)
 
     segs, total_rows, total_terms = F.read_segments(a.data, state_dim, action_dim, ext_dim, contact_dim, term_dim)
     skipped = []
-    elig = F.build_segment_windows(segs, state_dim, action_dim, contact_dim, term_dim, H, a.eligible_forecast, dev,
+    base = lengths[0] if a.reach_fall else a.eligible_forecast
+    elig = F.build_segment_windows(segs, state_dim, action_dim, contact_dim, term_dim, H, base, dev,
                                    s_mean, s_std, a_mean, a_std, normalize=True, lazy=True, skip_short=skipped)
-    windows = F.LazyWindows(elig.flat, elig.starts, H + a.forecast)
-    Nw = int(windows.shape[0])
+    starts = {f: group_starts(elig, segs, H, base, f) if a.reach_fall else elig.starts for f in lengths}
+    std = {f: F.LazyWindows(elig.flat, starts[f], H + f) for f in lengths}
+    Nw = int((group_starts(elig, segs, H, base, a.eligible_forecast) if a.reach_fall else elig.starts).shape[0])
     starts_sha = tensor_digest(elig.flat, elig.starts)
     names = json.loads(Path(a.startup_segments).read_text())["segments"]
     groups = F.build_startup_groups(segs, names, state_dim, action_dim, H, a.startup_forecast, dev,
@@ -202,18 +264,26 @@ def main():
     startup_sha = tensor_digest(*[t for k in shapes for t in (groups[k].flat, groups[k].starts)])
     print(f"[pilot] standard windows {Nw} (eligible for 32 + {a.eligible_forecast}, read 32 + {a.forecast}); "
           f"startup {S} in {len(shapes)} shapes (forecast <= {a.startup_forecast}); p_startup {startup_p:.5f}")
-    ev, ev_rows = event_rows(segs, H + a.eligible_forecast)
-    is_event = event_mask(elig.starts.cpu().numpy(), ev, ev_rows, H, a.forecast, a.event_span)
+    if a.forecast_groups is not None:
+        print(f"[pilot] windows per forecast group {dict((f, w.shape[0]) for f, w in std.items())}, reach fall {a.reach_fall}")
+    ev, ev_rows = event_rows(segs, H + base)
+    masks = {f: event_mask(starts[f].cpu().numpy(), ev, ev_rows, H, f, a.event_span) for f in lengths}
+    is_event = masks[a.forecast]
     n_event = int(is_event.sum())
-    is_event_t = torch.from_numpy(is_event)
-    cdf = None
-    if a.event_weight is not None:
-        cdf = torch.cumsum(torch.where(is_event_t, a.event_weight, 1.0).double(), 0)
+    is_event_t = {f: torch.from_numpy(m) for f, m in masks.items()}
+    cdf = {f: None if a.event_weight is None else torch.cumsum(torch.where(m, a.event_weight, 1.0).double(), 0)
+           for f, m in is_event_t.items()}
     print(f"[pilot] event windows {n_event} of {Nw} (natural share {n_event / max(Nw, 1):.5f}; {len(ev['fall'])} falls, "
           f"{len(ev['recovery'])} recoveries, span {a.event_span}); draw "
-          f"{'uniform' if cdf is None else f'weighted, event weight {a.event_weight:g}'}")
+          f"{'uniform' if a.event_weight is None else f'weighted, event weight {a.event_weight:g}'}")
 
     gen = torch.Generator().manual_seed(a.seed)
+    if a.forecast_groups is not None:              # the whole schedule first: startup updates are the same in every arm
+        schedule = torch.rand(a.iterations, a.num_mini_batches, 3, generator=gen, dtype=torch.float64).tolist()
+        shape_cdf = torch.cumsum(sizes.double(), 0) / S
+        budget = a.mini_batch_size * (H + a.eligible_forecast)
+    tally = {f: dict(updates=0, windows=0, rows=0, target_rows=0, fall_rows=0, loss=0.0, grad_norm=0.0)
+             for f in (*lengths, "startup")}
     draws = hashlib.sha256()
     s0, a0, a1 = 0, state_dim, state_dim + action_dim
     sd.train()
@@ -221,14 +291,23 @@ def main():
     n_std_draws = n_event_draws = 0
     for it in range(a.iterations):
         tot = 0.0
-        for _ in range(a.num_mini_batches):
-            g, ids, boot = draw(gen, sizes, startup_p, Nw, a.mini_batch_size, E, cdf)
+        for mb in range(a.num_mini_batches):
+            f = a.forecast
+            if a.forecast_groups is None:
+                g, ids, boot = draw(gen, sizes, startup_p, Nw, a.mini_batch_size, E, cdf[f])
+            else:
+                u, u_shape, u_group = schedule[it][mb]
+                f = lengths[int(u_group * len(lengths))]
+                g = int(torch.searchsorted(shape_cdf, u_shape, right=True).clamp(max=len(shapes) - 1)) if u < startup_p else None
+                n, seq_len, _ = (std[f] if g is None else groups[shapes[g]]).shape
+                _, ids, boot = draw(gen, None, 0.0, n, budget // seq_len, E, cdf[f] if g is None else None)
             if g is None:
                 n_std_draws += len(ids)
-                n_event_draws += int(is_event_t[ids].sum())
-            for t in (torch.tensor([-1 if g is None else g]), ids, *boot):
+                n_event_draws += int(is_event_t[f][ids].sum())
+            head = [-1 if g is None else g] + ([] if a.forecast_groups is None else [f])
+            for t in (torch.tensor(head), ids, *boot):
                 draws.update(t.numpy().tobytes())
-            store, hist = (windows, H) if g is None else (groups[shapes[g]], shapes[g][0])
+            store, hist = (std[f], H) if g is None else (groups[shapes[g]], shapes[g][0])
             n_startup += g is not None
             batch = store[ids.to(dev)]
             s_b, a_b = batch[:, :, s0:a0], batch[:, :, a0:a1]
@@ -239,13 +318,22 @@ def main():
                 b = boot[i].to(dev)
                 sd.state_base.reset()                                   # B3: zero trunk memory for every head
                 sl, seq, bound, kl = sd.compute_state_loss(sd.state_heads[i], s_b[b], a_b[b])
-                per_head.append(sl + seq + bound + kl)
+                head_loss = sl + seq + bound + kl
+                if a.backward_per_head:
+                    (head_loss / E).backward()
+                    head_loss = head_loss.detach()
+                per_head.append(head_loss)
             loss = torch.stack(per_head).mean()
-            loss.backward()
+            if not a.backward_per_head:
+                loss.backward()
             sd.history_horizon = H
-            nn.utils.clip_grad_norm_(train_params, a.max_grad_norm)
+            grad_norm = nn.utils.clip_grad_norm_(train_params, a.max_grad_norm)
             optimizer.step()
             tot += float(loss.item())
+            n, seq_len, _ = batch.shape
+            for k, v in dict(updates=1, windows=n, rows=n * seq_len, target_rows=n * (seq_len - hist), loss=float(loss),
+                             fall_rows=int((batch[:, hist:, -1] > 0.5).sum()), grad_norm=float(grad_norm)).items():
+                tally[f if g is None else "startup"][k] += v
         if (it + 1) % a.log_interval == 0 or it + 1 == a.iterations:
             spi = (time.time() - t0) / (it + 1)
             log.append(dict(it=it + 1, state_loss=tot / a.num_mini_batches, s_per_it=spi))
@@ -256,6 +344,16 @@ def main():
     aux_after = aux_digest(sd.state_dict())
     if aux_after != aux_before:
         raise SystemExit("stop branch changed during training")
+
+    total = {k: max(sum(t[k] for t in tally.values()), 1) for k in ("updates", "rows", "target_rows", "fall_rows")}
+    for name, t in tally.items():
+        for k in ("loss", "grad_norm"):
+            t[f"mean_{k}"] = t.pop(k) / max(t["updates"], 1)                   # grad_norm: before the clip
+        t.update({f"{k}_share": t[k] / total[k] for k in total}, fall_share_of_targets=t["fall_rows"] / max(t["target_rows"], 1))
+        print(f"[pilot] group {name}: updates {t['updates']} ({t['updates_share']:.3f}), rows/update "
+              f"{t['rows'] / max(t['updates'], 1):.0f}, target rows {t['target_rows']} ({t['target_rows_share']:.3f}), fall rows "
+              f"{t['fall_rows']} ({t['fall_share_of_targets']:.5f} of its targets), loss {t['mean_loss']:.3f}, gradient "
+              f"{t['mean_grad_norm']:.2f}")
 
     pilot = dict(protocol="T16 dynamics pilot (#16), 8 vs 24-step training horizon, stop branch frozen",
                  init=str(a.init), init_sha256=F.sha256_file(a.init), norm_sha256=F.sha256_file(a.norm),
@@ -272,7 +370,10 @@ def main():
                  standard_draws=n_std_draws, event_draws=n_event_draws,
                  event_share_realized=n_event_draws / max(n_std_draws, 1),
                  event_mask_sha256=hashlib.sha256(np.packbits(is_event).tobytes()).hexdigest(),
-                 script_sha256=F.sha256_file(__file__))
+                 forecast_groups=None if a.forecast_groups is None else lengths, reach_fall=a.reach_fall,
+                 backward_per_head=a.backward_per_head, state_loss=a.state_loss, open_spread=a.open_spread,
+                 group_windows={str(f): w.shape[0] for f, w in std.items()}, groups={str(k): t for k, t in tally.items()},
+                 rows_per_update=total["rows"] / max(total["updates"], 1), script_sha256=F.sha256_file(__file__))
     torch.save({"system_dynamics_state_dict": sd.state_dict(), "iter": a.iterations,
                 "state_mean": s_mean.cpu(), "state_std": s_std.cpu(), "action_mean": a_mean.cpu(), "action_std": a_std.cpu(),
                 "normalized": True, "segment_aware": True, "total_rows": total_rows, "total_real_terms": total_terms,

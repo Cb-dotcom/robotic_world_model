@@ -12,6 +12,10 @@ class BaseEnv:
     f1_members = 0
     f1_scale = None          # s(d), d = 0 .. len - 1 (the last value is held beyond, never reached at d <= 255)
     f1_gain = None           # g, fixed by the declared mean-matching rule (A1 §2)
+    # Step C (23 Dec 2026), off by default: the next imagined state is drawn from the driving head's predicted
+    # Gaussian (mean + spread * noise) instead of its mean. Useful only with a model whose spread was trained as one
+    # (go2_t16_horizon_pilot.py --state-loss gaussian_nll --open-spread). Set it before set_system_dynamics.
+    sample_states = False
 
     def __init__(
         self,
@@ -50,7 +54,12 @@ class BaseEnv:
     def set_system_dynamics(self, system_dynamics):
         self.system_dynamics = system_dynamics
         self.system_dynamics.eval()
-        
+        if self.sample_states:
+            # forward() returns only the averaged spread, so keep each head's own
+            self._head_std = [None] * system_dynamics.ensemble_size
+            for i, head in enumerate(system_dynamics.state_heads):
+                head.register_forward_hook(lambda _m, _x, out, i=i: self._head_std.__setitem__(i, out[1]))
+
     def set_dataset(self, dataset):
         self.dataset = dataset
         
@@ -232,6 +241,10 @@ class BaseEnv:
         else:
             imagination_states, aleatoric_uncertainty, self.epistemic_uncertainty, extensions, contacts, terminations = \
                 self.system_dynamics.forward(state_history, action_history, self.system_dynamics_model_ids)
+            if self.sample_states:
+                spread = torch.stack(self._head_std)[
+                    self.system_dynamics_model_ids[0, :, 0], torch.arange(self._num_envs, device=self.device)]
+                imagination_states = imagination_states + spread * torch.randn_like(spread)
         driving_prediction = imagination_states
         imagination_states_denormalized, _ = self.dataset.denormalize(imagination_states, None)
         parsed_imagination_states = self._parse_imagination_states(imagination_states_denormalized)
@@ -312,6 +325,8 @@ class BaseEnv:
         K = int(self.f1_members)
         if K > self.system_dynamics.ensemble_size:
             raise ValueError(f"f1_members {K} > ensemble size {self.system_dynamics.ensemble_size}")
+        if self.sample_states:
+            raise NotImplementedError("F1 with sampled states is not implemented")
         if getattr(self, "warm_start_resets", False):
             raise NotImplementedError("F1 with warm-start resets is not implemented (A1 uses paper mode)")
         rule = getattr(self, "termination_rule", None)
