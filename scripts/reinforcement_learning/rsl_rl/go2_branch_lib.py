@@ -30,11 +30,19 @@ difference after 8 steps is at most 1 deg (falls and walking); at most 1 % of th
 30 falls and 300 walking starts. With fewer it says TOO FEW and never PASS. Intervals are 95 %: Wilson for shares (by start),
 bootstrap for the median. They are printed; the point values decide.
 
+THE START MOMENTS (mode moments) read one file of go2_moments.py `select`, made in another process. The restoring process
+takes robots, seed, floor, load and commands from the file, so that every robot gets the same body again; mass, centre of
+mass and friction of every robot are compared with the recorded ones, and any difference stops the run. Each start then runs
+16 times for 50 steps with the policy acting. The runs differ by the observation noise of the task only (and by the GPU's
+summation order): no start error, no action noise. The result has the format of go2_moments.write_runs().
+
 Open points (the orders give no number or leave the reading open):
   - "a minimum number of falls" = 30 per floor: if only 75 % of the falls really repeat, 30 falls pass in less than 5 % of the tests
   - "almost no new falls" = at most 1 % of at least 300 walking starts: with none in 300 the interval still ends near 1 %
   - "tilt difference after 8 steps" = the median; the 90th percentile is printed beside it
   - recoveries have no limit in the orders: new falls and tilt are printed, they do not decide
+  - pilot: 60 starts = 20 of each group from the given file, drawn by seed; a group with fewer is not filled up by others
+  - go2_moments.load_runs() accepts 16 runs only: with the fallback of 4 runs its RUNS must change too
 """
 from __future__ import annotations
 
@@ -47,7 +55,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "model_based" / "analysis"))
-from pre_reset_transitions import TransitionBuffer, array
+from pre_reset_transitions import TransitionBuffer, array, sha256
 
 LATE = 5                     # a repeated fall counts within +-5 steps of the recorded one
 MODEL_HISTORY = 32           # rows that the world model reads before a start
@@ -431,6 +439,78 @@ def branch_summary(info):
     share = np.array([np.mean(v) for v in by.values()])
     return dict(starts=len(share), columns=len(info), fell=float(share.mean()),
                 both_endings=float(((share > 0) & (share < 1)).mean()))
+
+
+# ---------------------------------------------------------------- start moments of go2_moments.py
+MOMENT_GROUPS = ("fall", "recovery", "walking")
+
+
+def load_moments(path, checkpoint, task):
+    """(arrays, metadata, arguments that rebuild the recorded process). Refuses what cannot be restored faithfully."""
+    refuse_sealed(path)
+    with np.load(path, allow_pickle=False) as z:
+        m, meta = {k: z[k] for k in z.files if k != "metadata"}, json.loads(str(z["metadata"]))
+    if "moments" not in meta or meta["task"] != task or not len(m["moment_id"]):
+        raise ValueError(f"{path} is not a file of go2_moments.py select for {task}")
+    if meta["checkpoint_sha256"] != sha256(checkpoint):
+        raise ValueError(f"{checkpoint} is not the policy of the recording ({meta['checkpoint_sha256'][:12]})")
+    if not meta["policy_noise"] or meta["push_enabled"]:
+        raise ValueError("the recording needs observation noise on and pushes off")
+    load = meta.get("side_load")
+    if load and not load.get("verified"):
+        raise ValueError("the recording has the old side load (a force); never mix the two loads")
+    return m, meta, dict(num_envs=meta["num_envs"], seed=meta["seed"], cmd_resample_s=meta["command_resampling_s"][0],
+                         friction=(meta.get("friction_shift") or {}).get("factor", 1.0), command_list=bool(meta.get("command_list")),
+                         side_load_kg=load["load_kg"] if load else 0.0, side_load_offset_m=load["left_m"] if load else 0.10)
+
+
+def moments_trace(m, num_envs):
+    """The moments as a trace for run_round: row = moment, the same row for every robot (views, no copies)."""
+    return {k: np.broadcast_to(v[:, None], (len(v), num_envs, *v.shape[1:]))
+            for k, v in m.items() if k.startswith("sim_") or k in ("previous_action", "command", "state", *TIMERS)}
+
+
+def compare_constants(now, recorded):
+    for k, v in now.items():
+        if v.shape != recorded[k].shape or not np.array_equal(v, recorded[k]):
+            gap = f"largest difference {np.abs(v - recorded[k]).max():.3g}" if v.shape == recorded[k].shape else f"{v.shape} against {recorded[k].shape}"
+            raise RuntimeError(f"{k} of the robots are not those of the recording ({gap}); nothing was simulated")
+
+
+def pilot_starts(groups, count, seed):
+    rng = np.random.default_rng(seed)
+    return sorted(int(i) for g in MOMENT_GROUPS for ix in [np.flatnonzero(groups == g)]
+                  for i in (rng.choice(ix, min(count // 3, len(ix)), replace=False) if len(ix) else []))
+
+
+def moments_test(run, m, starts, runs, steps):
+    """(fall step [starts, runs], 0 = no fall; largest difference between restored and asked state [starts, runs])."""
+    fall, gap = np.zeros((len(starts), runs), int), np.zeros((len(starts), runs))
+    for part in rounds([dict(env=int(m["env"][i]), start=i, row=k, run=r) for r in range(runs) for k, i in enumerate(starts)]):
+        data = run(jobs=part, steps=steps).data
+        for j in part:
+            fall[j["row"], j["run"]] = fall_step(data, j["env"])
+            gap[j["row"], j["run"]] = np.abs(data["state"][0, j["env"]] - m["state"][j["start"]]).max()
+    return fall, gap
+
+
+def mixed_endings(fall, groups):
+    """{group: starts, starts with mixed endings, 95 % interval of their share, share of runs that fall}."""
+    share, out = (fall > 0).mean(1), {}
+    for g in ("all", *MOMENT_GROUPS):
+        s = share if g == "all" else share[groups == g]
+        k = int(((s > 0) & (s < 1)).sum())
+        out[g] = dict(starts=len(s), mixed=k, ci95=wilson(k, len(s)), fell=float(s.mean()) if len(s) else 0.0)
+    return out
+
+
+def write_runs(path, moments_file, m, meta, fall, gap):
+    """The format of go2_moments.write_runs() (that file hides the GPU when it is imported, so it cannot run in here)."""
+    noise = f"observation noise of the task only; no start error, no action noise; {fall.shape[1]} runs, seed {meta['seed']}"
+    with Path(path).open("xb") as f:
+        np.savez_compressed(f, moment_id=m["moment_id"], fall_step=fall.astype(np.int64), start_gap=gap.astype(np.float64),
+                            metadata=json.dumps(dict(moments_sha256=sha256(moments_file), checkpoint_sha256=meta["checkpoint_sha256"],
+                                                     constants_equal=True, variation=noise)))
 
 
 # ---------------------------------------------------------------- level check

@@ -9,6 +9,9 @@ state (sim_*) at every step. Then the chosen tests run in the same process, on s
   ceiling   start + an error as large as the model's one-step error, 32 tries, recorded actions and policy:
             the best fall score that a model with this error can reach; the same starts without the error as control
   branches  several endings from the same start -> branches_train.npz and branches_probe.npz (other robots, never fit)
+  moments   alone, with --moments FILE of go2_moments.py: no recording; every start of the file runs --runs times for 1 s with
+            the policy acting -> runs_NAME.npz for `go2_moments.py score`. The conditions come from the file; give only
+            --checkpoint. --pilot runs 60 starts and prints the share with mixed endings, without a runs file
 Conditions: --friction-scale, --side-load-kg (side_load.py: real mass, read back), --command-list. go2_branch_lib.py lists what a restore cannot bring back.
 Every other option goes unchanged to record_pre_reset_transitions.py (--checkpoint, --num_envs, --num_steps, --seed,
 --cmd_resample_s, --friction-scale, --headless).
@@ -30,7 +33,7 @@ import side_load  # noqa: E402
 
 TASK = "Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0"
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
-parser.add_argument("--mode", nargs="+", choices=("level", "repeat", "ceiling", "branches"), required=True)
+parser.add_argument("--mode", nargs="+", choices=("level", "repeat", "ceiling", "branches", "moments"), required=True)
 parser.add_argument("--out", type=Path, required=True, help="new folder")
 parser.add_argument("--offsets", type=int, nargs="+", default=[8, 16, 24, 40], help="repeat: steps before the fall")
 parser.add_argument("--before", type=int, default=24, help="ceiling and branches: start this many steps before the fall")
@@ -45,10 +48,13 @@ parser.add_argument("--history", type=int, default=48,
                     help="recorded rows in front of a branch; the model needs 32, 48 keeps falls from step 8 on in a 56-row window")
 parser.add_argument("--action-noise", type=float, default=0.1, help="branches: noise added to the policy action")
 side_load.add_args(parser)
+parser.add_argument("--moments", type=Path, help="moments: file of go2_moments.py select")
+parser.add_argument("--runs", type=int, default=16, help="moments: runs per start (4 is the fallback)")
+parser.add_argument("--pilot", type=int, nargs="?", const=60, default=0, help="moments: only this many starts (60)")
 parser.add_argument("--command-list", action="store_true",
                     help="fixed speed commands (forward 0 .30 .45 .60 x turn -.4 0 .4); --cmd_resample_s = time per command")
 opt, rest = parser.parse_known_args()
-sigma = None
+sigma = moments = None
 try:
     # the checkpoint is the only other input file
     lib.refuse_sealed(opt.out, *[v for a in rest for v in [a.split("=", 1)[-1]] if "/" in v or v.endswith(".pt")])
@@ -62,9 +68,24 @@ try:
         raise ValueError(f"{opt.out} exists")
     if any(a.split("=")[0] == "--task" for a in rest):
         raise ValueError(f"--task is fixed: {TASK}")
+    if ("moments" in opt.mode) != bool(opt.moments) or (opt.moments and len(opt.mode) > 1):
+        raise ValueError("--mode moments runs alone and needs --moments FILE")
+    if opt.moments:
+        given = {a.split("=")[0] for a in sys.argv[1:]} & {"--num_envs", "--num_steps", "--seed", "--friction-scale", "--cmd_resample_s",
+                                                           "--command-list", "--side-load-kg", "--side-load-offset-m"}
+        if given:
+            raise ValueError(f"the moments file sets {', '.join(sorted(given))}")
+        if opt.runs < 2 or opt.pilot and opt.pilot < 3:
+            raise ValueError("--runs needs 2 or more, --pilot 3 or more")
+        own = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        own.add_argument("--checkpoint", required=True)
+        moments, moments_meta, c = lib.load_moments(opt.moments, own.parse_known_args(rest)[0].checkpoint, TASK)
+        opt.side_load_kg, opt.side_load_offset_m, opt.command_list = c["side_load_kg"], c["side_load_offset_m"], c["command_list"]
+        rest += [f"--num_envs={c['num_envs']}", "--num_steps=1", f"--seed={c['seed']}", f"--cmd_resample_s={c['cmd_resample_s']}",
+                 f"--friction-scale={c['friction']}"]
     if opt.history < 32 or min(opt.offsets + [opt.before, opt.max_starts, opt.tries, opt.branches, opt.branch_steps, opt.walking_starts]) < 1:
         raise ValueError("--history must be 32 or more and all counts positive")
-except (ValueError, OSError) as error:
+except (ValueError, OSError, KeyError) as error:
     parser.error(str(error))
 
 sys.argv = [str(HERE / "record_pre_reset_transitions.py"), "--task", TASK, "--out", str(opt.out / "trace.npz"), *rest]
@@ -150,6 +171,35 @@ def main(env_cfg, agent_cfg):
                                    side_load_left_m=opt.side_load_offset_m, command_list=opt.command_list, num_envs=args.num_envs,
                                    num_steps=args.num_steps, cmd_resample_s=args.cmd_resample_s, seed=agent_cfg.seed)
 
+        gen = torch.Generator(device=base.device).manual_seed(agent_cfg.seed)
+
+        @torch.inference_mode()
+        def run(**kw):
+            return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, **kw)
+
+        if moments is not None:
+            lib.compare_constants(fixed, moments)
+            if not env_cfg.observations.policy.enable_corruption:
+                raise RuntimeError("the observation noise is off: all runs of a start would be the same")
+            trace, name = lib.moments_trace(moments, args.num_envs), moments_meta["moments"]["name"]
+            starts = lib.pilot_starts(moments["group"], opt.pilot, agent_cfg.seed) if opt.pilot else list(range(len(moments["env"])))
+            fall, gap = lib.moments_test(run, moments, starts, opt.runs, moments_meta["moments"]["steps"])
+            lib.compare_constants(lib.constants(robot), moments)
+            if opt.side_load_kg:
+                result["side_load"] = side_load.report(base)
+            x = result["moments"] = lib.mixed_endings(fall, moments["group"][starts])
+            opt.out.mkdir(parents=True)
+            if not opt.pilot:
+                lib.write_runs(opt.out / f"runs_{name}.npz", opt.moments, moments, moments_meta, fall, gap)
+            result.update(moment_id=moments["moment_id"][starts].tolist(), fall_step=fall.tolist(), start_gap=float(gap.max()), complete=True)
+            lines.append(f"MOMENTS {name}: {len(starts)} starts x {opt.runs} runs" + (f" (pilot, {opt.pilot} asked)" if opt.pilot else "")
+                         + f"; largest restore error {gap.max():.1e}; mass, centre of mass and friction as recorded")
+            lines += [f"  {g}: mixed endings in {v['mixed']} of {v['starts']} starts = {v['mixed'] / max(1, v['starts']):.0%} "
+                      f"[{v['ci95'][0]:.0%}, {v['ci95'][1]:.0%}]; {v['fell']:.0%} of the runs fall" for g, v in x.items()]
+            if opt.pilot:
+                lines.append("  order: below 1 in 10 over all pilot starts, use --runs 4 and more starts")
+            return
+
         # 1. the recording
         obs = env.get_observations()
         for t in range(args.num_steps):
@@ -194,11 +244,6 @@ def main(env_cfg, agent_cfg):
             lines.append(f"  falls by forward command: {r['falls_by_forward_command']}")
 
         # 2. the tests
-        gen = torch.Generator(device=base.device).manual_seed(agent_cfg.seed)
-
-        @torch.inference_mode()
-        def run(**kw):
-            return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, **kw)
         limit = dict(max_len=base.max_episode_length, limit=opt.max_starts)
         if "repeat" in opt.mode:
             result["repeat"] = {}

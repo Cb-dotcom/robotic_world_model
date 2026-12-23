@@ -21,9 +21,8 @@ ERROR = "lin_vel_m_s=0.05,ang_vel_rad_s=0.1,tilt_deg=0.5,joint_pos_rad=0.02,join
 needs_isaaclab = pytest.mark.skipif(not importlib.util.find_spec("isaaclab"), reason="isaaclab is not installed")
 
 
-def toy(out, *args, **env):
-    cmd = [sys.executable, str(HERE / "go2_branch_toy.py"), "--out", str(out), "--num_envs", "16", "--num_steps", "800",
-           "--seed", "3", "--headless", *args]
+def toy(out, *args, size=("--num_envs", "16", "--num_steps", "800", "--seed", "3"), **env):
+    cmd = [sys.executable, str(HERE / "go2_branch_toy.py"), "--out", str(out), *size, "--headless", *args]
     run = subprocess.run(cmd, capture_output=True, text=True, cwd=out.parent, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", **env))
     return run, json.loads((out / "result.json").read_text()) if (out / "result.json").exists() else None
 
@@ -142,6 +141,7 @@ def test_restore_keeps_the_side_load(tmp_path):
 
 @needs_isaaclab
 @pytest.mark.parametrize("args,text", [
+    (["--mode", "moments"], "needs --moments FILE"),
     (["--mode", "level", "--side-load-kg", "-1"], "side load must be above 0"),
     (["--mode", "ceiling"], "needs --error"), (["--mode", "level", "--task", "x"], "--task is fixed"),
     (["--mode", "level", "--checkpoint", "logs/p2/t15_x/model.pt"], "sealed holdout"),
@@ -257,3 +257,57 @@ def test_split_check_refuses_a_mixed_parent(full, tmp_path):
         buf.save(tmp_path / f"{name}.npz", {k: v for k, v in meta.items() if k not in ("schema", "verified_terminal_rows")})
     with pytest.raises(ValueError, match="held-out rows"):
         mp.prepare_multistage([("br", "br", tmp_path / "mixed.npz")], tmp_path / "data", probes=[tmp_path / "rest.npz"], whole=["br"])
+
+
+def moments_file(run, path, picks, **change):
+    """The layout of go2_moments.py select: [(group, robot, row)] of a recording."""
+    with np.load(run / "trace.npz") as z, np.load(run / "constants.npz") as c:
+        tr, meta, const = {k: z[k] for k in z.files if k != "metadata"}, json.loads(str(z["metadata"])), dict(c)
+    m = {k: np.stack([v[t, n] for _, n, t in picks]) for k, v in tr.items() if k.startswith("sim_") or k in ("previous_action", "command", "state", *lib.TIMERS)}
+    m.update(moment_id=np.array([f"toy/{n}/{t}" for _, n, t in picks]), group=np.array([g for g, _, _ in picks]), env=np.array([n for _, n, _ in picks]))
+    meta["moments"] = dict(name="toy", steps=50, runs=16)
+    np.savez(path, **dict(dict(m, **const), **change), metadata=json.dumps(meta))
+    return m
+
+
+@needs_isaaclab
+def test_start_moments_in_another_process(tmp_path):
+    for d in "abcdef":
+        (tmp_path / d).mkdir()
+    rec, f, go = tmp_path / "a/run", tmp_path / "toy.npz", ("--mode", "moments", "--moments")       # same name = same policy file
+    _, r = toy(rec, "--mode", "repeat", "--offsets", "24", "--friction-scale", "0.3", "--side-load-kg", "2", "--command-list", "--cmd_resample_s", "2")
+    calm = [("walking", x["robot"], x["start"]) for x in r["walking"]]
+    falls = [("fall", x["robot"], x["start"]) for x in r["repeat"]["24"]]
+    picks = [*falls[:12], *calm[:5]]
+    m = moments_file(rec, f, picks)
+    run, r = toy(tmp_path / "b/run", *go, str(f), "--runs", "4", size=())
+    assert r and r["complete"], run.stderr[-3000:]
+    with np.load(tmp_path / "b/run/runs_toy.npz") as z:
+        assert set(z.files) == {"moment_id", "fall_step", "start_gap", "metadata"}
+        fall, meta = z["fall_step"], json.loads(str(z["metadata"]))
+        assert z["moment_id"].tolist() == m["moment_id"].tolist() and fall.shape == z["start_gap"].shape == (len(picks), 4)
+        assert z["start_gap"].max() <= 1e-5 and fall.min() >= 0 and fall.max() <= 50
+    assert meta["constants_equal"] and meta["moments_sha256"] == lib.sha256(f) and "observation noise" in meta["variation"]
+    assert any(len(set(x)) > 1 for x in fall.tolist())                              # the noise makes the runs differ
+    mixed = int(((fall > 0).any(1) & (fall == 0).any(1)).sum())
+    assert r["moments"]["all"]["mixed"] == mixed and r["side_load"]["load_kg"] == 2 and r["condition"]["friction"] == pytest.approx(0.3)
+    run, r = toy(tmp_path / "c/run", *go, str(f), "--runs", "2", "--pilot", "9", size=())
+    assert len(r["moment_id"]) == 6 and "mixed endings in" in run.stdout and not (tmp_path / "c/run/runs_toy.npz").exists()    # 3 + 0 + 3
+
+    with np.load(rec / "constants.npz") as c:
+        masses = c["masses"].copy()
+    masses[2, 0] += 0.01
+    moments_file(rec, tmp_path / "other.npz", picks, masses=masses)
+    run, r = toy(tmp_path / "d/run", *go, str(tmp_path / "other.npz"), size=())
+    assert run.returncode and "masses of the robots are not those of the recording" in run.stderr and r is None
+    for d, args, text in (("e/other_policy", (str(f),), "is not the policy of the recording"), ("f/run", (str(f), "--seed", "4"), "the moments file sets --seed")):
+        run, r = toy(tmp_path / d, *go, *args, size=())
+        assert run.returncode == 2 and text in run.stderr
+
+
+def test_pilot_and_mixed_endings():
+    groups = np.array(["fall"] * 30 + ["recovery"] * 5 + ["walking"] * 40)
+    picked = groups[lib.pilot_starts(groups, 60, 0)]
+    assert [int((picked == g).sum()) for g in lib.MOMENT_GROUPS] == [20, 5, 20]
+    x = lib.mixed_endings(np.array([[0, 0], [3, 9], [0, 50]]), np.array(["walking", "fall", "fall"]))
+    assert (x["all"]["mixed"], x["fall"]["mixed"], x["walking"]["mixed"], x["recovery"]["starts"]) == (1, 1, 0, 0) and x["all"]["fell"] == 0.5
