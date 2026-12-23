@@ -3,7 +3,8 @@
 
 `restore` brings back, in the same robot index of the same process: root pose and velocity, joint position and
 velocity, joint velocity target, last action, command (with heading, time left, counter), episode counter, foot
-timers and the reported motor torque. Mass and friction do not change inside one process.
+timers and the reported motor torque. Mass, side load (side_load.py) and friction do not change inside one process: they
+are compared before and after the tests.
 
 NOT brought back by any restore (IsaacLab 2.3.0 / PhysX):
   - PhysX contact points, contact and joint-limit impulses of the last step (solver warm start), friction anchors
@@ -166,21 +167,6 @@ def fixed_commands(term):
     term._resample_command = resample
 
 
-def side_load(robot, mass_kg, offset_m):
-    """Weight of `mass_kg` on the left side of the base. Call before every step: a robot reset clears it for all.
-    shortcut: weight only, no added inertia, turned once per control step; use a real body if the mass passes 3 kg."""
-    import torch
-    from isaaclab.utils import math as mu
-    q = robot.data.root_quat_w
-    force = torch.zeros(len(q), 3, device=q.device)
-    force[:, 2] = -9.81 * mass_kg
-    arm = torch.zeros_like(force)
-    arm[:, 1] = offset_m
-    torque = torch.cross(mu.quat_apply(q, arm), force, dim=-1)
-    body, _ = robot.find_bodies("base")
-    robot.set_external_force_and_torque(force[:, None], torque[:, None], body_ids=body, is_global=True)
-
-
 # ---------------------------------------------------------------- starts and rounds
 def falls_of(trace):
     """[(robot, first row of the episode, fall row)], the first fall of every robot, then the second, ..."""
@@ -258,8 +244,7 @@ def rounds(jobs):
     return [list(r.values()) for r in out]
 
 
-def run_round(env, rec, policy, trace, jobs, steps, feet, replay=False, sigma=None, action_noise=0.0, gen=None,
-              each_step=lambda: None):
+def run_round(env, rec, policy, trace, jobs, steps, feet, replay=False, sigma=None, action_noise=0.0, gen=None):
     """Restore every job in its own robot and run `steps` steps; the other robots just keep walking. Returns the
     round as a normal transition buffer (rows that the recorder's own hooks checked). Call it in inference mode, as the
     recording loop: tensors made there cannot be changed outside."""
@@ -282,7 +267,6 @@ def run_round(env, rec, policy, trace, jobs, steps, feet, replay=False, sigma=No
                 [trace["action"][min(j["start"] + i, j["fall"]), j["env"]] for j in jobs]), device=dev)
         elif action_noise:
             actions[ids] += action_noise * torch.randn(len(ids), actions.shape[1], generator=gen, device=dev)
-        each_step()
         obs, _, _, _ = env.step(actions)
     if rec.buffer.verified_terminal_rows != int(rec.buffer.data["done"].sum()):
         raise RuntimeError("a reset in a round was not checked")

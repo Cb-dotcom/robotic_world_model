@@ -5,7 +5,7 @@ ManagerBasedRLEnv.step, InteractiveScene.reset_to, Articulation writers and data
 and recorder managers and RslRlVecEnvWrapper. Toy: PhysX (an unstable box on four spring legs, deterministic), the
 observation / reward / termination / event managers and the policy.
 Usage: go2_branch_toy.py <arguments of go2_branch_record.py>;  TOY_BREAK=branches makes the last test fail,
-TOY_BREAK=field:NAME restores a wrong value of that field; TOY_COMPARE=1 writes <out>_fields.json: the largest difference
+TOY_BREAK=load lets a restore change the mass, TOY_BREAK=field:NAME restores a wrong value of that field; TOY_COMPARE=1 writes <out>_fields.json: the largest difference
 per field between every replayed step without a start error and the recorded step.
 """
 import importlib.abc
@@ -78,25 +78,28 @@ class Physics:
         self.root = torch.zeros(n, 7)
         self.root[:, 6] = 1.0
         self.vel, self.q, self.qd = torch.zeros(n, 6), torch.zeros(n, 12), torch.zeros(n, 12)
-        self.tau, self.wrench = torch.zeros(n, 12), torch.zeros(n, 3)
+        self.tau = torch.zeros(n, 12)
+        self.com = torch.tensor([0.0, 0, 0, 0, 0, 0, 1]).repeat(n, 5, 1)
+        self.inertia = torch.diag(torch.tensor([0.1, 0.2, 0.3])).reshape(9).repeat(n, 5, 1)
         self.mass = 6.0 + 0.1 * torch.arange(n)[:, None].repeat(1, 5)
 
     def get_root_transforms(self): return self.root
     def get_root_velocities(self): return self.vel.clone()
     def get_dof_positions(self): return self.q.clone()
     def get_dof_velocities(self): return self.qd.clone()
-    def get_coms(self): return torch.tensor([0.0, 0, 0, 0, 0, 0, 1]).repeat(self.count, 5, 1)
+    def get_coms(self): return self.com.clone()
+    def get_inertias(self): return self.inertia.clone()
+    def set_masses(self, x, indices): self.mass[indices] = x[indices]
+    def set_coms(self, x, indices): self.com[indices] = x[indices]
+    def set_inertias(self, x, indices): self.inertia[indices] = x[indices]
     def get_link_accelerations(self): return torch.zeros(self.count, 5, 6)
-    def get_masses(self): return self.mass
+    def get_masses(self): return self.mass.clone()
     def get_material_properties(self): return torch.ones(self.count, 5, 3)
     def set_root_transforms(self, x, indices): self.root[indices] = x[indices]
     def set_root_velocities(self, x, indices): self.vel[indices] = x[indices]
     def set_dof_positions(self, x, indices): self.q[indices] = x[indices]
     def set_dof_velocities(self, x, indices): self.qd[indices] = x[indices]
     def set_dof_actuation_forces(self, x, indices): self.tau[indices] = x[indices]
-
-    def apply_forces_and_torques_at_position(self, force_data, torque_data, position_data, indices, is_global):
-        self.wrench = torque_data.view(self.count, 5, 3)[:, 0].clone()
 
     def get_link_transforms(self):
         quat = mu.convert_quat(self.root[:, 3:], to="wxyz")
@@ -116,10 +119,13 @@ class Physics:
         quat = mu.convert_quat(self.root[:, 3:], to="wxyz")
         up = mu.quat_apply(quat, torch.tensor([0.0, 0, 1]).repeat(self.count, 1))
         lean = torch.cross(torch.tensor([0.0, 0, 1]).repeat(self.count, 1), up, dim=1)
+        weight = torch.zeros(self.count, 3)       # of the body, at its centre of mass
+        weight[:, 2] = -9.81 * self.mass[:, 0]
+        turn = torch.cross(mu.quat_apply(quat, self.com[:, 0, :3]), weight, dim=1)
         legs = torch.stack([self.q[:, 0] - self.q[:, 1], self.q[:, 4] - self.q[:, 6], 0.1 * self.q[:, 3]], 1)
         self.qd = self.qd + dt * (self.tau - 0.2 * self.qd) / 0.05
         self.q = self.q + dt * self.qd
-        self.vel[:, 3:] += dt * (30 * lean + 8.6 * mu.quat_apply(quat, legs) + self.wrench - 1.0 * self.vel[:, 3:])
+        self.vel[:, 3:] += dt * (30 * lean + 8.6 * mu.quat_apply(quat, legs) + turn - 1.0 * self.vel[:, 3:])
         self.vel[:, :3] = 0.9 * self.vel[:, :3] + 0.01 * self.qd[:, :3]
         w = self.vel[:, 3:]
         angle = w.norm(dim=1)
@@ -223,6 +229,10 @@ class Rewards(Toy):
 class Events(Toy):
     available_modes = ["reset"]
 
+    @property
+    def active_terms(self):
+        return dict(startup=[k for k, t in vars(self.env.cfg.events).items() if getattr(t, "mode", "") == "startup"])
+
     def apply(self, mode, env_ids, global_env_step_count):
         r, n = self.env.scene["robot"], len(env_ids)
         yaw = 6.28 * torch.rand(n) - 3.14
@@ -230,7 +240,6 @@ class Events(Toy):
         r.write_root_pose_to_sim(pose, env_ids=env_ids)
         r.write_root_velocity_to_sim(torch.zeros(n, 6), env_ids=env_ids)
         r.write_joint_state_to_sim(torch.zeros(n, 12), torch.zeros(n, 12), env_ids=env_ids)
-        r.set_external_force_and_torque(torch.zeros(n, 1, 3), torch.zeros(n, 1, 3), env_ids=env_ids, body_ids=[0])
 
 
 class ToyEnv(envs.ManagerBasedRLEnv):
@@ -252,6 +261,9 @@ class ToyEnv(envs.ManagerBasedRLEnv):
         self.action_manager = ActionManager(NS(joint_pos=mdp.JointPositionActionCfg(asset_name="robot", joint_names=[".*"], scale=0.25)), self)
         self.observation_manager, self.termination_manager = Observations(self), Terminations(self)
         self.reward_manager, self.event_manager, self.curriculum_manager = Rewards(self), Events(self), Toy(self)
+        for name in self.event_manager.active_terms["startup"]:
+            term = getattr(cfg.events, name)
+            term.func(self, None, **term.params)
 
     def close(self):
         pass
@@ -310,6 +322,14 @@ if __name__ == "__main__":
         import go2_branch_lib as lib
         full_restore, field = lib.restore, os.environ["TOY_BREAK"][6:]
         lib.restore = lambda base, snap, *a, **k: full_restore(base, dict(snap, **{field: snap[field] + 1}), *a, **k)
+    if os.environ.get("TOY_BREAK") == "load":
+        import go2_branch_lib as lib
+        full_restore = lib.restore
+
+        def restore_and_lose_the_load(base, *a, **k):
+            full_restore(base, *a, **k)
+            base.view.mass[3, 0] = 6.3
+        lib.restore = restore_and_lose_the_load
     if os.environ.get("TOY_BREAK") == "branches":
         import go2_branch_lib as lib
         lib.branch_columns = lambda *a: 1 / 0

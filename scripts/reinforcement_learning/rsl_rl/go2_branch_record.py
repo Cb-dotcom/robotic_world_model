@@ -9,7 +9,7 @@ state (sim_*) at every step. Then the chosen tests run in the same process, on s
   ceiling   start + an error as large as the model's one-step error, 32 tries, recorded actions and policy:
             the best fall score that a model with this error can reach; the same starts without the error as control
   branches  several endings from the same start -> branches_train.npz and branches_probe.npz (other robots, never fit)
-Conditions: --friction-scale, --side-load-kg, --command-list. go2_branch_lib.py lists what a restore cannot bring back.
+Conditions: --friction-scale, --side-load-kg (side_load.py: real mass, read back), --command-list. go2_branch_lib.py lists what a restore cannot bring back.
 Every other option goes unchanged to record_pre_reset_transitions.py (--checkpoint, --num_envs, --num_steps, --seed,
 --cmd_resample_s, --friction-scale, --headless).
 
@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 MB = HERE.parent / "model_based"
 sys.path[:0] = [str(HERE), str(MB / "analysis")]
 import go2_branch_lib as lib  # noqa: E402
+import side_load  # noqa: E402
 
 TASK = "Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0"
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
@@ -43,8 +44,7 @@ parser.add_argument("--branch-steps", type=int, default=64)
 parser.add_argument("--history", type=int, default=48,
                     help="recorded rows in front of a branch; the model needs 32, 48 keeps falls from step 8 on in a 56-row window")
 parser.add_argument("--action-noise", type=float, default=0.1, help="branches: noise added to the policy action")
-parser.add_argument("--side-load-kg", type=float, default=0.0)
-parser.add_argument("--side-load-offset-m", type=float, default=0.10, help="left of the base")
+side_load.add_args(parser)
 parser.add_argument("--command-list", action="store_true",
                     help="fixed speed commands (forward 0 .30 .45 .60 x turn -.4 0 .4); --cmd_resample_s = time per command")
 opt, rest = parser.parse_known_args()
@@ -56,6 +56,8 @@ try:
         if not opt.error:
             raise ValueError("--mode ceiling needs --error")
         sigma = lib.parse_error(opt.error)
+    if opt.side_load_kg:
+        side_load.check_request(opt.side_load_kg, opt.side_load_offset_m)
     if opt.out.exists():
         raise ValueError(f"{opt.out} exists")
     if any(a.split("=")[0] == "--task" for a in rest):
@@ -111,6 +113,8 @@ def main(env_cfg, agent_cfg):
         env_cfg.sim.device = args.device
     env_cfg.events.push_robot = None
     friction = friction_shift.scale_ground(env_cfg, args.friction_scale) if args.friction_scale != 1.0 else None
+    if opt.side_load_kg:
+        side_load.add_to(env_cfg, opt.side_load_kg, opt.side_load_offset_m)
     commands = env_cfg.commands.base_velocity
     commands.resampling_time_range = (args.cmd_resample_s, args.cmd_resample_s)
     if opt.command_list:
@@ -122,7 +126,9 @@ def main(env_cfg, agent_cfg):
     env = rec.gym.make(TASK, cfg=env_cfg, render_mode=None)
     base = env.unwrapped
     robot, sensor = base.scene["robot"], base.scene["contact_forces"]
-    if opt.command_list:                               # before the wrapper: it resets the robots once
+    if opt.side_load_kg:                               # both before the wrapper: it resets the robots once
+        side_load.watch_resets(base)
+    if opt.command_list:
         lib.fixed_commands(base.command_manager.get_term("base_velocity"))
     env = rec.RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     result, lines = dict(complete=False, options={k: str(v) for k, v in vars(opt).items()}), []
@@ -144,17 +150,12 @@ def main(env_cfg, agent_cfg):
                                    side_load_left_m=opt.side_load_offset_m, command_list=opt.command_list, num_envs=args.num_envs,
                                    num_steps=args.num_steps, cmd_resample_s=args.cmd_resample_s, seed=agent_cfg.seed)
 
-        def each_step():
-            if opt.side_load_kg:
-                lib.side_load(robot, opt.side_load_kg, opt.side_load_offset_m)
-
         # 1. the recording
         obs = env.get_observations()
         for t in range(args.num_steps):
             with torch.inference_mode():
                 rec.policy_observation = obs["policy"].clone()
                 actions = policy(obs)
-                each_step()
                 obs, _, _, _ = env.step(actions)
             if (t + 1) % 500 == 0:
                 print(f"[branch] recorded {t + 1}/{args.num_steps}", flush=True)
@@ -162,14 +163,14 @@ def main(env_cfg, agent_cfg):
         terms = {n: base.reward_manager.get_term_cfg(n) for n in names}
         meta = dict(task=TASK, robot="go2", seed=agent_cfg.seed, num_envs=args.num_envs, num_steps=args.num_steps,
                     step_dt=float(base.step_dt), push_enabled=False, friction_shift=friction,
-                    side_load=dict(kg=opt.side_load_kg, left_m=opt.side_load_offset_m) if opt.side_load_kg else None,
+                    side_load=side_load.report(base) if opt.side_load_kg else None,
                     command_list=lib.COMMANDS if opt.command_list else None,
                     command_resampling_s=[args.cmd_resample_s, args.cmd_resample_s], checkpoint=str(checkpoint),
                     checkpoint_sha256=rec.sha256(checkpoint),
                     git_commit=subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip(),
                     isaaclab_env_source_sha256=env_source_hash, recorder_sha256=rec.sha256(rec.__file__),
                     storage_sha256=rec.sha256(MB / "analysis/pre_reset_transitions.py"),
-                    branch_sha256=[rec.sha256(__file__), rec.sha256(lib.__file__)],
+                    branch_sha256=[rec.sha256(f) for f in (__file__, lib.__file__, side_load.__file__)],
                     policy_noise=bool(env_cfg.observations.policy.enable_corruption),
                     termination_names=list(base.termination_manager.active_terms), extra_observation_compute=True,
                     clip_actions=agent_cfg.clip_actions, reward_names=names,
@@ -197,7 +198,7 @@ def main(env_cfg, agent_cfg):
 
         @torch.inference_mode()
         def run(**kw):
-            return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, each_step=each_step, **kw)
+            return lib.run_round(env, rec, policy, trace, feet=feet, gen=gen, **kw)
         limit = dict(max_len=base.max_episode_length, limit=opt.max_starts)
         if "repeat" in opt.mode:
             result["repeat"] = {}
@@ -234,7 +235,9 @@ def main(env_cfg, agent_cfg):
                 lines.append(f"  {x['columns']} branches, {x['fell']:.0%} fall in {opt.branch_steps} steps; both endings in "
                              f"{x['both_endings']:.0%} of the starts (needs 30 %); robots kept for the probe file: {len(probe)}")
         same = all(np.array_equal(v, fixed[k]) for k, v in lib.constants(robot).items())
-        lines.append(f"mass and friction unchanged: {same}; files in {opt.out}")
+        if opt.side_load_kg:                           # the restores must not have changed the load: stops the run if they did
+            result["side_load"] = side_load.report(base)
+        lines.append(f"mass, centre of mass and friction unchanged: {same}; files in {opt.out}")
         result.update(constants_unchanged=same, complete=True)
         if str(lib.REPEAT_AT) in result.get("repeat", {}):
             lines.append(lib.restore_verdict([result])[1][-1])

@@ -117,14 +117,32 @@ def test_existing_preparation_reads_the_branches(full, tmp_path):
 def test_level_with_side_load_and_command_list(tmp_path):
     _, plain = toy(tmp_path / "a", "--mode", "level", "--command-list", "--cmd_resample_s", "2")
     _, loaded = toy(tmp_path / "b", "--mode", "level", "--command-list", "--cmd_resample_s", "2", "--side-load-kg", "2")
-    assert loaded["level"]["falls"] > 2 * plain["level"]["falls"] > 0        # the load stays on after other robots reset
+    assert loaded["level"]["falls"] > 2 * plain["level"]["falls"] > 0
+    assert plain["condition"]["side_load_kg"] == 0 and "side_load" not in plain
     with np.load(tmp_path / "b" / "trace.npz") as z:
         used = {(round(float(v[0]), 2), round(float(v[2]), 2)) for v in z["command"].reshape(-1, 3)}
     assert used == set(lib.COMMANDS)
 
 
 @needs_isaaclab
+def test_restore_keeps_the_side_load(tmp_path):
+    args = ("--mode", "repeat", "--offsets", "24", "--side-load-kg", "2")
+    _, r = toy(tmp_path / "a", *args)
+    load = r["side_load"]
+    assert load["verified"] and load["load_kg"] == 2 and load["startup_order"][-1] == "side_load" and load["robots_reset_during_run"] > 0
+    assert load["base_mass_kg_with_load"] == pytest.approx([8.0, 9.5]) and r["constants_unchanged"]
+    for rows, falls in ((r["repeat"]["24"], True), (r["walking"], False)):
+        x = lib.repeat_summary(rows, falls)
+        assert x["starts"] and x["good"] == x["starts"] and x["readback_error"] == 0.0
+    with np.load(tmp_path / "a" / "trace.npz") as z, np.load(tmp_path / "a" / "constants.npz") as c:
+        assert json.loads(str(z["metadata"]))["side_load"]["load_kg"] == 2 and c["masses"][0, 0] == 8.0
+    run, r = toy(tmp_path / "b", *args, TOY_BREAK="load")
+    assert run.returncode and "[side-load] MISMATCH" in run.stderr and not r["complete"]
+
+
+@needs_isaaclab
 @pytest.mark.parametrize("args,text", [
+    (["--mode", "level", "--side-load-kg", "-1"], "side load must be above 0"),
     (["--mode", "ceiling"], "needs --error"), (["--mode", "level", "--task", "x"], "--task is fixed"),
     (["--mode", "level", "--checkpoint", "logs/p2/t15_x/model.pt"], "sealed holdout"),
     (["--mode", "level", "--checkpoint=logs/anymal/model.pt"], "sealed holdout")])
