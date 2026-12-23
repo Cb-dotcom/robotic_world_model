@@ -16,6 +16,7 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
 --reward-contract s2 --asset-trace NPZ   imagined reward = the s2 contract; default pose and soft joint limits
                                          from the trace's metadata (the E16 trace also checks the contract)
 --start-data DIR                         imagination starts from go2_round0_prepare.py's start-data folder
+--second-start-set DIR                   half of the imagined episodes start from go2_second_start.py's folder instead
 --init-policy-checkpoint PT              PPO starts from this actor/critic (fresh optimizer); later rounds
 --init-policy-optimizer                  T22: also continue that checkpoint's Adam state and learning rate
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
@@ -60,6 +61,8 @@ def main(argv=None):
     pre.add_argument("--reward-contract", choices=("s2",), default=None, help="A3: imagined reward contract (go2_flat)")
     pre.add_argument("--asset-trace", type=Path, default=None, help="A3: trace whose metadata gives the asset constants")
     pre.add_argument("--start-data", type=Path, default=None, help="A3: imagination start-data folder (go2_flat)")
+    pre.add_argument("--second-start-set", type=Path, default=None,
+                     help="E1: folder of go2_second_start.py; half of the imagined episodes start there")
     pre.add_argument("--init-policy-checkpoint", type=Path, default=None,
                      help="A3: initial actor/critic (later rounds); the optimizer is new")
     pre.add_argument("--init-policy-optimizer", action="store_true",
@@ -87,6 +90,8 @@ def main(argv=None):
         raise SystemExit("--init-policy-optimizer needs --init-policy-checkpoint")
     if (known.startup_resets is None) != (known.startup_share is None):
         raise SystemExit("--startup-resets and --startup-share go together")
+    if known.second_start_set is not None and (known.start_data is None or known.startup_resets is None):
+        raise SystemExit("--second-start-set needs --start-data and --startup-resets (the first set)")
     if known.startup_share is not None and not (0.0 < known.startup_share <= 1.0):
         raise SystemExit("--startup-share must be in (0, 1]")
     import train as T
@@ -124,6 +129,17 @@ def main(argv=None):
                 raise SystemExit("--max-iterations must be >= 1")
             cfg.policy_training_config.max_iterations = int(known.max_iterations)
             print(f"[dev] max_iterations = {known.max_iterations} (development check, not the paper recipe)", flush=True)
+        if known.second_start_set is not None:       # absent from run_args.json otherwise, as in earlier runs
+            import go2_second_start
+            from envs.base import BaseEnv
+            second = go2_second_start.load(known.second_start_set)
+            BaseEnv.second_start = second
+            T.args_cli.second_start_set = str(known.second_start_set.resolve())
+            T.args_cli.second_start_sha256 = second["sha256"]
+            T.args_cli.second_start_recording_sha256 = second["recording_sha256"]
+            T.args_cli.second_start_share = BaseEnv.second_start_share
+            print(f"[start2] second start set: share {BaseEnv.second_start_share}, {len(second['starts'])} histories, "
+                  f"{len(second['reset_state'])} reset states, {known.second_start_set} sha256 {second['sha256']}", flush=True)
         if known.startup_resets is not None:
             import numpy as np
             import go2_study

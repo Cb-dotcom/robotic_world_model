@@ -6,6 +6,7 @@ from run_provenance import seed_everything, validate_seed, write_run_args
 from rsl_rl.modules import ActorCritic, SystemDynamicsEnsemble
 from rsl_rl.algorithms import PPO
 from rsl_rl.utils import resolve_obs_groups
+import json
 import os
 import torch
 from torch.utils.data import Dataset
@@ -337,6 +338,15 @@ def run_experiment(config: BaseConfig):
                            for i in range(model_experiment.data_file_idx)],
     )
     model_experiment.train_policy(log_dir, **config.policy_training_config.to_dict())
+    env = model_experiment.env
+    if env.second_start is not None:
+        counts = env.second_start_counts
+        starts, new = (counts["first_fill"][i] + counts["resets"][i] for i in (0, 1))
+        with open(os.path.join(log_dir, "second_start_share.json"), "x") as f:
+            json.dump(dict(planned_share=env.second_start_share, realized_share=new / starts, starts=starts, from_new_set=new,
+                           counts=counts, second_start_sha256=env.second_start["sha256"]), f, indent=1)
+        print(f"[start2] realized share {new / starts:.4f}: {new} of {starts} imagined episodes started from the new set; "
+              f"by kind [all, new] {counts}", flush=True)
     print(f"Training completed. Policy saved to {log_dir}.")
 
 

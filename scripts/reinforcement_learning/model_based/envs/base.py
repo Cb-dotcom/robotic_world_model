@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from tensordict import TensorDict
 
@@ -97,6 +98,7 @@ class BaseEnv:
         state_history_random, action_history_random = self.dataset.sample_batch(num_random_envs, normalized=True)
         state_history = torch.cat([state_history_init, state_history_random], dim=0)
         action_history = torch.cat([action_history_init, action_history_random], dim=0)
+        self._second_start_mix("first_fill", state_history, action_history)
         return state_history, action_history
 
     def _reset_imagination_history(self, env_ids, state_history, action_history):
@@ -107,6 +109,7 @@ class BaseEnv:
         state_history_random, action_history_random = self.dataset.sample_batch(num_random_envs, normalized=True)
         state_new = torch.cat([state_history_init, state_history_random], dim=0)
         action_new = torch.cat([action_history_init, action_history_random], dim=0)
+        second = self._second_start_mix("resets", state_new, action_new)
         if getattr(self, "warm_start_resets", False) and self.common_step_counter > 0:
             startup = self._startup_mask(len(env_ids))
             if startup is not None and bool(startup.any()):
@@ -118,6 +121,9 @@ class BaseEnv:
                 action_new = action_new.clone()
                 state_new[startup, -1] = rs
                 action_new[startup, -1] = ra
+                if second is not None:
+                    both = startup & second
+                    state_new[both, -1], action_new[both, -1] = self._second_start_resets(both, startup)
             keep = slice(None) if startup is None else ~startup
             # B7 fix (opt-in): the next step feeds only the last state, so rebuild the GRU memory of the
             # reset envs from the full sampled history. Then the first prediction after a reset sees the
@@ -157,6 +163,42 @@ class BaseEnv:
         st, pa = self._startup_norm
         idx = torch.randint(0, st.shape[0], (k,), device=self.device)
         return st[idx], pa[idx]
+
+    # E1: second start set (go2_second_start.load, raw arrays). None = every imagined episode starts from the T16 set-up,
+    # with the same random draws as before. Set = each start is from the new set with probability second_start_share,
+    # independently of startup_reset_share. Counts are [starts, starts from the new set].
+    second_start = None
+    second_start_share = 0.5
+    second_start_counts = None
+
+    def _second_start_mix(self, when, state, action):
+        """Overwrite the sampled histories of the chosen starts, in place; returns the mask of the chosen starts."""
+        if self.second_start is None:
+            return None
+        if self.second_start_counts is None:
+            self.second_start_counts = {k: [0, 0] for k in ("first_fill", "resets", "resets_at_a_reset_state")}
+            raw = {k: torch.as_tensor(v, device=self.device) for k, v in self.second_start.items() if isinstance(v, np.ndarray)}
+            norm = lambda s, a: tuple(x.reshape(len(s), -1) for x in self.dataset.normalize(s, a))
+            self._second_rows = norm(raw["state"], raw["action"])
+            self._second_resets = norm(raw["reset_state"], raw["reset_previous_action"])
+            self._second_starts = raw["starts"]
+        if state.shape[1] != self.second_start["history"]:
+            raise ValueError(f"second start set has {self.second_start['history']}-step histories, not {state.shape[1]}")
+        chosen = torch.rand(len(state), device=self.device) < self.second_start_share
+        pick = torch.randint(0, len(self._second_starts), (int(chosen.sum()),), device=self.device)
+        rows = self._second_starts[pick][:, None] + torch.arange(state.shape[1], device=self.device)
+        state[chosen], action[chosen] = (x[rows] for x in self._second_rows)
+        self._second_start_count(when, chosen)
+        return chosen
+
+    def _second_start_resets(self, both, startup):
+        idx = torch.randint(0, len(self._second_resets[0]), (int(both.sum()),), device=self.device)
+        self._second_start_count("resets_at_a_reset_state", both[startup])
+        return tuple(x[idx] for x in self._second_resets)
+
+    def _second_start_count(self, when, chosen):
+        self.second_start_counts[when][0] += len(chosen)
+        self.second_start_counts[when][1] += int(chosen.sum())
 
     def _warm_memory(self, env_ids, state_new, action_new):
         """Set the GRU memory of env_ids to what a zero-start pass over the sampled history leaves.
