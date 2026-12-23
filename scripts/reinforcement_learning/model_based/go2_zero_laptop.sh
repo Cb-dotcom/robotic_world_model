@@ -5,14 +5,14 @@
 #   APPROVAL='<the approval, word for word>' COMMIT=<commit of this worktree> nohup bash go2_zero_laptop.sh > go2_zero.out 2>&1 &
 # Order: input check, memory check (3 updates with the real size), arm 1, arm 2, simulator tests, model test, report.
 # After the first 50 updates of arm 1 the length of BOTH arms is chosen: the longest of 2500, 1500 and 1000 updates that fits in
-# 5 hours (and before 08:00) with all tests. Arm 1 runs on to that length without a restart (--stop-file); arm 2 reads the same
+# 5 hours (and before 10:00) with all tests. Arm 1 runs on to that length without a restart (--stop-file); arm 2 reads the same
 # file. If 1000 does not fit it stops: a timing test, not the approved night; a new try then needs a new approval.
-# Guards as in the other laptop nights: 23:00 to 08:00, charger, 87 C, one GPU job at a time, 6144 MiB free (it waits up to 45 minutes), new output folder, report.txt. Nothing to resume: a new try starts from zero.
+# Only the night of 23 December (orders 16.2): start from 23:00 to 07:00, end at 10:00 at the latest. Guards as in the other laptop nights: charger, 87 C, one GPU job at a time, 6144 MiB free (it waits up to 45 minutes), new output folder, report.txt. Nothing to resume: a new try starts from zero.
 # One night only: refused if an earlier run already started its training and was not such a timing test.
 # Exit: 0 done (read the report), 1 error, 2 refused, 3 stopped by a limit.
 set -uo pipefail
 ROOT=${ROOT:-/mnt/UbuntuData/go2_sprint} CONDA=${CONDA:-$HOME/miniforge3}
-WT=${WT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)} FIRST_NIGHT=2026-12-24
+WT=${WT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)} NIGHT=2026-12-23
 UP=${UP:-$HOME/Desktop/Robotics_Masters_UniGe/Sem2/CoGaR/Uncertainty-Aware-Robotic-World-Model-Go2/upstream}
 AC=${AC:-$(ls -d /sys/class/power_supply/A* | head -1)/online} TICK=${TICK:-10} MAX=${MAX:-18000}
 MB=$WT/scripts/reinforcement_learning/model_based RL=$WT/scripts/reinforcement_learning/rsl_rl
@@ -29,9 +29,9 @@ ASSET=${ASSET:-$ROOT/asset/e16_s2_check.npz}      # its sha256 is pinned in go2_
 [ -f "$ASSET" ] || refuse "the asset trace e16_s2_check.npz is missing (ASSET)"
 ASSET=$(readlink -f "$ASSET")
 for f in "$H24" "$T16/manifest.json" "$T16/reset_states.npz" "$START/start_data.json" "$P2/a4_d1_cal3/probe.npz"; do [ -f "$f" ] || refuse "missing $f"; done
-night() { local H=$((10#${HOUR:-$(date +%H)})); [ $H -ge 23 ] || [ $H -lt 8 ] || refuse "it is $H h; the laptop GPU is allowed from 23:00 to 08:00"; }
+night() { local H=$((10#${HOUR:-$(date +%H)})); [ $H -ge 23 ] || [ $H -lt 7 ] || refuse "it is $H h; this job may start from 23:00 to 07:00"; }
 night
-[[ ! ${NIGHT_OF:-$(date -d '8 hours ago' +%F)} < $FIRST_NIGHT ]] || refuse "the first allowed night is $FIRST_NIGHT"
+[ "${NIGHT_OF:-$(date -d '8 hours ago' +%F)}" = $NIGHT ] || refuse "only the night of $NIGHT is allowed"
 exec 9> "$ROOT/laptop_gpu.lock"; flock -n 9 || refuse "another night job holds the lock"
 for r in "$ROOT"/go2_zero_run_*/report.txt; do
   grep -qs "^GO2ZERO TRAINING STARTED" "$r" || continue
@@ -52,7 +52,7 @@ done
 night
 O=$ROOT/go2_zero_run_$(date +%m%d_%H%M%S); mkdir "$O" || refuse "$O exists"
 cd "$O" || exit 1; exec > >(tee -a "$O/report.txt") 2>&1
-END=$(( $(date +%s) + MAX )); E8=$(date -d "08:00" +%s); [ "$E8" -gt "$(date +%s)" ] || E8=$(date -d "tomorrow 08:00" +%s); [ "$END" -lt "$E8" ] || END=$E8
+END=$(( $(date +%s) + MAX )); LATEST=$(date -d "10:00" +%s); [ "$LATEST" -gt "$(date +%s)" ] || LATEST=$(date -d "tomorrow 10:00" +%s); [ "$END" -lt "$LATEST" ] || END=$LATEST
 set +u; source "$CONDA/etc/profile.d/conda.sh"; conda activate env_isaaclab_src; set -u
 export PYTHONPATH="$WT/source/mbrl:$UP/rsl_rl_rwm" PYTHONUNBUFFERED=1 WANDB_MODE=offline ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES PRIVACY_CONSENT=Y CUDA_VISIBLE_DEVICES=0
 [[ "$(python -c 'import importlib.util as u; print(u.find_spec("mbrl").origin)')" == "$WT"/* ]] || { echo "GO2ZERO ERROR: mbrl is not the one of $WT"; exit 1; }

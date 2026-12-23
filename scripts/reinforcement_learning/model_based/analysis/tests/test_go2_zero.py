@@ -395,7 +395,7 @@ def night(tmp_path):
 
     def run(**env):
         e = dict(PATH=f"{b}:/usr/bin:/bin", HOME=str(tmp_path), ROOT=str(root), P2=str(p2), START=str(p2 / "start"), WT=str(wt), UP=str(up),
-                 CONDA=str(tmp_path / "conda"), AC=str(root / "ac"), HOUR="23", NIGHT_OF="2026-12-24", MEM="7000", MEM_TRIES="1",
+                 CONDA=str(tmp_path / "conda"), AC=str(root / "ac"), HOUR="23", NIGHT_OF="2026-12-23", MEM="7000", MEM_TRIES="1",
                  WAIT="0.1", TICK="0.2", APPROVAL="stand-in text", COMMIT="abcdef0", ASSET=str(root / "asset.npz"))
         e.update({k: str(v) for k, v in env.items()})
         r = subprocess.run(["bash", str(MB / "go2_zero_laptop.sh")], capture_output=True, text=True, timeout=60, env=e)
@@ -424,8 +424,8 @@ def test_launcher_runs_the_planned_jobs(night):
 
 @pytest.mark.parametrize("env,code,text", [
     (dict(APPROVAL=""), 2, "no approval text"), (dict(ASSET="/none.npz"), 2, "e16_s2_check.npz is missing"),
-    (dict(COMMIT="1234567"), 2, "is not a clean"), (dict(DIRTY="M x"), 2, "is not a clean"), (dict(HOUR="22"), 2, "it is 22 h"),
-    (dict(NIGHT_OF="2026-12-23"), 2, "first allowed night"), (dict(GPU_FREE=6000), 2, "6144 needed"), (dict(MEM=5000), 2, "6144 needed"),
+    (dict(COMMIT="1234567"), 2, "is not a clean"), (dict(DIRTY="M x"), 2, "is not a clean"), (dict(HOUR="22"), 2, "it is 22 h"), (dict(HOUR="07"), 2, "it is 7 h"),
+    (dict(NIGHT_OF="2026-12-24"), 2, "only the night of 2026-12-23"), (dict(NIGHT_OF="2026-12-22"), 2, "only the night of"), (dict(GPU_FREE=6000), 2, "6144 needed"), (dict(MEM=5000), 2, "6144 needed"),
     (dict(AC="off"), 2, "charger is not connected"), (dict(BAD_INPUT=1), 1, "inputs are not the planned ones"),
     (dict(PEAK=6800), 3, "less than 1024 MiB"), (dict(PER=9), 3, "no length fits in the time"),
     (dict(SLOW=1, TEMP_IS=90), 3, "above 87 C"), (dict(MAX=3), 3, "no length fits"), (dict(SLOW=1, MAX=3, PER=0, REST=0), 3, "time limit"),
@@ -450,6 +450,11 @@ def test_launcher_chooses_one_length_for_both(night, per, length):
     assert sum("e1_train.py" in c for c in calls) == 3                                 # no restart
     model = next(c for c in calls if "eval.py model" in c)
     assert all(f"--walker={a}_{length - k}=" in model for a in ev.ARMS for k in (100, 50, 1))
+
+
+def test_launcher_ends_at_ten_at_the_latest(night):
+    rc, out, _ = night.run(HOUR="06", MAX=90000)                                       # 25 hours would pass 10:00 at any time of the day
+    assert rc == 0 and "stops at 10:00" in out, out
 
 
 def test_a_timing_test_does_not_use_the_night(night):
