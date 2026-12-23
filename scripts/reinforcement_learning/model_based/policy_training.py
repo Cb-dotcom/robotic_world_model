@@ -22,6 +22,7 @@ class PolicyTraining:
         save_interval=200,
         max_iterations=1000,
         export_dir=None,
+        recorder=None,
         ):
         self.env = env
         self.alg = alg
@@ -43,6 +44,7 @@ class PolicyTraining:
         self.tot_timesteps = 0
         self.tot_time = 0
         self.current_learning_iteration = 0
+        self.recorder = recorder          # imagination_recorder.ImaginationRecorder, opt-in
 
     def learn(self):
         state_history, action_history = self.env.prepare_imagination()
@@ -106,6 +108,8 @@ class PolicyTraining:
             stop = time.time()
             learn_time = stop - start
             self.current_learning_iteration = it
+            if self.recorder is not None:
+                self.recorder.write(it)
 
             # Logging info and save checkpoint
             if self.log_dir is not None:

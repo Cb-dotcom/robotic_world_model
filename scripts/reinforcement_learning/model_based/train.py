@@ -317,6 +317,10 @@ class ModelBasedExperiment:
     
     def train_policy(self, log_dir, num_steps_per_env, save_interval, max_iterations, export_dir):
         print(f"[Train Policy] Training policy for {max_iterations} iterations.")
+        recorder = None
+        if getattr(args_cli, "record_imagination", False):
+            from imagination_recorder import ImaginationRecorder
+            recorder = ImaginationRecorder(self.env, os.path.join(log_dir, "imagination_log.jsonl"))
         policy_training = PolicyTraining(
             log_dir,
             env=self.env,
@@ -326,6 +330,7 @@ class ModelBasedExperiment:
             save_interval=save_interval,
             max_iterations=max_iterations,
             export_dir=export_dir,
+            recorder=recorder,
             )
         policy_training.current_learning_iteration = self.policy_learning_iteration
         policy_training.learn()

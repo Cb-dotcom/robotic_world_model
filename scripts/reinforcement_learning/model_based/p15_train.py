@@ -42,6 +42,9 @@ def parse_args(argv=None):
                         help="Constant reward added to every imagined step (dt-scaled units, as summed per step).")
     parser.add_argument("--termination-uncertainty", dest="termination_uncertainty", type=float, default=None,
                         help="Also end an imagined episode when ensemble disagreement exceeds this value.")
+    parser.add_argument("--record-imagination", dest="record_imagination", action="store_true",
+                        help="Write imagination_log.jsonl into the run folder: imagined falls by kind of start, tracking and "
+                             "uncertainty per PPO update (imagination_recorder.py). Training is unchanged.")
     args = parser.parse_args(argv)
     if args.positional_seed is not None and args.seed is not None:
         parser.error("provide a seed once, as positional SEED or --seed SEED")
@@ -73,6 +76,8 @@ def main(argv=None):
         termination_uncertainty=args.termination_uncertainty, only_positive_rewards=args.only_positive_rewards,
         alive_bonus=args.alive_bonus,
     )
+    if args.record_imagination:           # absent from run_args.json otherwise, as in earlier runs
+        T.args_cli.record_imagination = True
     cfg = T.resolve_task_config(args.task)
     cfg.environment_config.uncertainty_penalty_weight = -1.0
     if args.mode.startswith("paper"):

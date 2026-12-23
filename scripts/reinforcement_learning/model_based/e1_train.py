@@ -20,6 +20,7 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
 --init-policy-optimizer                  T22: also continue that checkpoint's Adam state and learning rate
 --lazy-start-data                        gather the start windows on demand: same batches, far less GPU memory
 --sample-states                          draw each imagined state from the driving head's predicted spread (envs/base.py)
+--record-imagination (p15_train.py)      imagined falls by kind of start, tracking and uncertainty of every update
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
 """
 from __future__ import annotations
