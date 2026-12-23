@@ -58,10 +58,12 @@ def test_first_check_warns_when_45_degrees_do_not_separate_the_real_endings():
     eps = [episode(np.r_[np.zeros(80), 50.0, 60.0], "fall"), episode(path(30, (20, 30)), "fall", 1), episode(path(400, (60, 70)), "time_out", 2)]
     tag = dict(floor="x0.30", trained=p3.NEW)
     good = dict(p3.pick(eps, ID, L.q.tilt_deg)[2], **tag)
-    assert good["falls_below_45"] == good["recoveries_to_45"] == 0 and p3.first_check(dict(a=good)) == []   # the early fall is not in the check
+    assert good["falls_below_45"] == good["recoveries_to_45"] == 0 and p3.first_check(dict(a=good))[0].startswith("45 deg check")   # the early fall is not in the check
     bad = dict(p3.pick([*eps, episode(path(120, (100, 120)), "fall", 3), episode(high, "time_out", 4)], ID, L.q.tilt_deg)[2], **tag)
     t, = p3.first_check(dict(a=good, b=bad))
-    assert t.startswith("WARNING") and "1 of 3 real falls" in t and "1 of 3 real recoveries" in t and p3.NEW in t
+    assert t.startswith("WARNING") and "2 of 3 real falls" in t and "1 of 3 real recoveries" in t and p3.NEW in t
+    c = lambda falls, low, rec, up: p3.first_check(dict(a=dict(tag, falls=falls, first_second=0, falls_below_45=low, recoveries=rec, recoveries_to_45=up)))[0]
+    assert c(10, 1, 10, 1).startswith("45 deg check") and c(10, 2, 10, 1).startswith("WARNING") and c(10, 1, 10, 2).startswith("WARNING")      # 90 % and 10 % pass
 
 
 class Tip(PerfectModel):
@@ -167,6 +169,9 @@ def test_reading_of_kept_pools_the_two_new_walkers_and_nobody_else():
     x = lambda c, n=20: dict(n=n, **{"8": dict(c=c)})
     assert [p3.kept_reading(x(c)) for c in (0.649, 0.65, 0.799, 0.80)] == [
         "LOSES UNKNOWN WALKERS", "NOT DECIDED", "NOT DECIDED", "CARRIES OVER, LOSS BELONGS TO WALKERS TRAINED IN THE MODEL"]
+    two = lambda a, b: p3.kept_reading(x(0.6), [x(a, 5), x(b, 30)])
+    assert two(0.64, 0.80) == two(0.9, 0.5) == "NOT DECIDED (the two floors disagree)" and two(0.64, 0.79) == two(0.65, 0.9) == "LOSES UNKNOWN WALKERS"
+    assert p3.kept_reading(x(0.6), [x(0.6), dict(n=0)]) == "LOSES UNKNOWN WALKERS"
     assert p3.kept_reading(x(0.1, 19)).startswith("NOT DECIDED (too few: 19") and p3.kept_reading(dict(n=0)).startswith("NOT DECIDED")
     w, f, g = np.repeat(["7101", "7102", "s2", "UR6001"], 12), np.repeat(["x0.30", "nominal", "x0.30", "nominal"], 12), np.repeat([p3.NEW, p3.NEW, p3.KNOWN, p3.MOD], 12)
     k = dict(walker=w, group=f, trained=g, D8=np.full(48, 10.0), D40=np.full(48, 20.0), speed=np.ones(48), tilt=np.ones(48))

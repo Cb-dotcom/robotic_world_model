@@ -40,8 +40,8 @@ echo "== 1. files ($(date -u +%FT%TZ))"
 [ -x "$PY" ] || stop "no $PY"
 for d in ${LIB//:/ } "${NEEDS[@]}"; do [ -d "$d" ] || stop "no folder $d"; done
 (cd "$CODE/$AN" && printf '%s  %s\n' \
-  72b0c03b5a0cce43fb7ed7ff987cf435646b6b10d2b89c62a74d851414dca179 go2_p3_endings.py \
-  da5d17596dd37f57e591585184191fd71601c2ff7f87dff1000112e7844092d9 tests/test_go2_p3_endings.py \
+  ba52807dd387caa5cb013a4c02a79f74ad56a1da1af90c866bb618ef88bd643e go2_p3_endings.py \
+  dff43ad6e11f7c73e8bad722c6b0c7c1974aa2467c5863f54d8f3148372e7030 tests/test_go2_p3_endings.py \
   46fc1d09e46437006eb97ba8588a4cdf655f4b90a44302eba4cf31ac465b86d7 go2_signal_tests.py \
   0fc90211bdf8e89b6cd8eab457f842af95f3a8e3f536d8fb979b5e3f901e6c0d tests/test_go2_signal_tests.py \
   249f2db8b8b2bbf12ff407275189cc4069ec051efbb1d57fc8a60b0d29efe035 go2_t33_causal_ranking.py \

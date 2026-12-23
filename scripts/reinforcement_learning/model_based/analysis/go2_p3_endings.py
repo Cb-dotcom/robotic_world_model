@@ -21,8 +21,8 @@ MODELS  H24 (main) and the three Mixed models of T28 (after their stop retrainin
 POLICY  the one that made the recording, bound by the sha256 in the recording's metadata. No hash, another file or a policy that does
         not repeat the recorded actions: the recording is left out of "alone" (and of goal 2) and is listed as a problem.
 WALKING one start in the middle of each time-out episode, if the tilt is below 20 deg for 50 rows on both sides.
-FIRST CHECK, on the recordings alone: real falls (after the first 50 steps) reach 45 deg and recoveries do not. One exception on either
-        side puts a WARNING with the counts at the top of the text.
+FIRST CHECK, on the recordings alone, each floor and group: under 90 % of the real falls (after the first 50 steps) or over 10 % of the
+        real recoveries reach 45 deg: a WARNING with the counts stands at the top of the text. The counts are printed in any case.
 
 GOAL 1  measures, for each group and each floor alone. An event counts with the share of the model's 5 copies:
           Tips        the imagined body reaches 45 deg at some step. The stop output is ignored
@@ -47,6 +47,7 @@ KEPT    share of the real tipping that the model still shows 10 rows before a fa
           under 0.65                     LOSES UNKNOWN WALKERS
           0.80 or more                   CARRIES OVER, LOSS BELONGS TO WALKERS TRAINED IN THE MODEL
           between, or under 20 falls     NOT DECIDED
+          one floor under 0.65 and the other 0.80 or more   NOT DECIDED (point value of each floor, whatever its number of falls)
         Speed and tilt before the fall: mean over the rows 2 s to 1 s before it, median over the falls.
 GOAL 2  does uncertainty separate the two endings better than motion? Falls (all) against recoveries, each floor alone, "alone" arm.
           uncertainty  PPO's disagreement, mean over the 50 steps and 5 copies. High = fall (fixed direction)
@@ -82,6 +83,8 @@ OPEN POINTS (simplest reading taken)
   floors: both floors together, each floor and each walker printed beside it. i. x0.30 is recorded with 7101 only, so BLIND / HEALS LITTLE
   rest on one walker. j. Walker and recording are the same thing for "unknown walker": a difference between two recordings of
   one walker would look the same.
+KNOWN BEFORE THE RUN: the advisor had seen Kept and "walker alone" numbers of the known group (s2) and of START. The reading comes only from
+7101 and 7102 and was not changed by them.
 
 Usage (the wrapper go2_p3_endings.sh sets the paths):
   go2_p3_endings.py --tools D --out NEW --run T23RUN --fits T25FITS --nominal T24NOMINAL --t28 T28RUN      (workstation, /workspace/wt/t23)
@@ -103,6 +106,7 @@ t33, need = st.t33, st.need
 ST_SHA = "46fc1d09e46437006eb97ba8588a4cdf655f4b90a44302eba4cf31ac465b86d7"   # go2_signal_tests.py, as run
 TILT, DOWN, CALM, STEPS, BACK, BEFORE = 20.0, 45.0, 50, 50, 4, 10
 BLIND, BLIND_LOW, LITTLE, NO_GAIN = 0.50, 0.25, 0.25, 0.05
+REAL_FALLS, REAL_RECOVERIES = 0.90, 0.10                                       # limits of the 45 deg warning, as in go2_fresh_data.py
 KEEP, OWN, LAST, LOSES, CARRIES = 82, 8, 11, 0.65, 0.80                       # Kept: a1's numbers (T24's window, H8, LEAD, BAD, GOOD)
 KNOWN, NEW, MOD = GROUPS = ("known, simulator only", "unknown, simulator only", "unknown, trained in the model")
 WALKERS = {"6841f69c52c7": ("s2 it 50", KNOWN), "80cad978191b": ("s2 it 250", KNOWN), "0e139d2c1b7a": ("s2 it 500", KNOWN),
@@ -326,10 +330,12 @@ def kept(k, m, q):
     return dict(out, **{c: float(k[f"{m}|{c}"][q].mean()) for c in ("no stop", *ERRORS)})
 
 
-def kept_reading(x):
+def kept_reading(x, floors=()):
     if x["n"] < st.MIN_POS:
         return f"NOT DECIDED (too few: {x['n']} falls < {st.MIN_POS})"
-    c = x["8"]["c"]
+    c, by = x["8"]["c"], [f["8"]["c"] for f in floors if f["n"] and f["8"]["c"] is not None]
+    if by and min(by) < LOSES and max(by) >= CARRIES:
+        return "NOT DECIDED (the two floors disagree)"
     return ("NOT DECIDED" if c is None or LOSES <= c < CARRIES else "LOSES UNKNOWN WALKERS" if c < LOSES
             else "CARRIES OVER, LOSS BELONGS TO WALKERS TRAINED IN THE MODEL")
 
@@ -487,16 +493,18 @@ def goal2(d, m):
 # ----------------------------------------------------------------------------- text
 
 def first_check(counts):
-    """On the recordings alone: later falls reach 45 deg, recoveries do not. [warning lines]"""
-    out = []
+    """On the recordings alone: how many later falls and recoveries reach 45 deg. [warning lines first, then the plain counts]"""
+    out, plain = [], []
     for f in ("x0.30", "nominal"):
         for g in GROUPS:
             c = [x for x in counts.values() if (x["floor"], x["trained"]) == (f, g)]
             t = {k: sum(x[k] for x in c) for k in ("falls", "first_second", "falls_below_45", "recoveries", "recoveries_to_45")}
-            if t["falls_below_45"] or t["recoveries_to_45"]:
-                out.append(f"WARNING, 45 deg does not separate the real endings ({f}, {g}): {t['falls_below_45']} of {t['falls'] - t['first_second']} real falls "
-                           f"never reach 45 deg; {t['recoveries_to_45']} of {t['recoveries']} real recoveries do. Read Tips with care.")
-    return out
+            later, low, up = t["falls"] - t["first_second"], t["falls_below_45"], t["recoveries_to_45"]
+            if later or t["recoveries"]:
+                bad = later - low < REAL_FALLS * later or up > REAL_RECOVERIES * t["recoveries"]
+                (out if bad else plain).append(("WARNING, 45 deg does not separate the real endings" if bad else "45 deg check") +
+                    f" ({f}, {g}): {later - low} of {later} real falls reach 45 deg, {up} of {t['recoveries']} real recoveries do." + (" Read Tips with care." if bad else ""))
+    return out + plain
 
 
 def lines_goal1(m, v, main):
@@ -562,7 +570,7 @@ def lines_unknown(m, v):
 
 
 def text(res, counts, main="H24"):
-    T = first_check(counts) or ["45 deg check on the recordings: every real fall after the first 50 steps reaches 45 deg, no real recovery does."]
+    T = first_check(counts)
     T += ["P3 SAME EVENT, TWO ENDINGS (descriptive; rules fixed before the run: docstring). It says nothing about averaging.",
           "event = tilt passes 20 deg after 50 calm rows; 50 steps in the model from that row; each event counts with the share of its 5 copies",
           "TIPS = imagined body reaches 45 deg; HEALED / upright = tilt under 20 deg at the end; both ignore the stop output"]
@@ -708,7 +716,7 @@ def score_all(starts, falls, models):
     res = {f: score({k: v[starts["group"] == f] for k, v in starts.items()}, models, f) for f in ("x0.30", "nominal") if (starts["group"] == f).any()}
     k = kept_table(falls, models) if falls else {}
     return dict(floors=res, kept=k, before_fall=before_fall(falls) if falls else {},
-                kept_reading=kept_reading(k["H24"][f"{NEW}, both floors"] if k else dict(n=0)))
+                kept_reading=kept_reading(k["H24"][f"{NEW}, both floors"], [k["H24"][f"{NEW}, {f}"] for f in ("x0.30", "nominal")]) if k else kept_reading(dict(n=0)))
 
 
 def main(argv=None):
