@@ -12,6 +12,24 @@ detection = share of (fall, head) pairs with a stop (logit > 0) in the last 11 r
 with the highest detection among those with false stops <= 0.10 (tie: the smaller w). None -> option 1 fails.
 The chosen layers are written into a copy of the D2 checkpoint; Q1-Q3 then run ONCE on the fresh probe (seed 913)
 with the unchanged qualifier.
+
+--label-lookahead N (model 3a of job 4, 23 Dec 2026; default 1 = the label, draws and numbers above)
+  The fall label is spread: each of the last N rows of an episode that ends in a fall gets target 1/N, every other row 0, so
+  the targets of one long fall still add up to 1. An episode with n < N rows has n targets of 1/N (row 0 is never a target).
+  Why here and not in the trainer: go2_t16_horizon_pilot.py freezes the stop branch and does not run it, so a label option
+  there would change nothing. This script is the only place of the pipeline where a stop label reaches a weight.
+  With N > 1 the only candidate is w = 1: a weight w multiplies the predicted odds by w, and the expected number of drawn
+  stops would no longer be the number of falls. A stop above 0.5 is then practically impossible (the target is 1/N), so
+  such a model is only useful with drawn stops (go2_drawn_stops.py).
+  Source of the rule (read, reimplemented, no code copied):
+    github.com/leggedrobotics/robotic_world_model, tag v2.0 (1a603a12451e), read at 7def2036ef1a:
+      tasks/velocity/rwm.py label_targets; label_lookahead=64 in the ANYmal D config, 1 in the G1 config
+    github.com/leggedrobotics/rsl_rl_rwm, tag rwm-v2.0, read at 611be01fd379: recurrent_dynamics.py compute_loss (labels after
+      an episode end count as 0), mbpo_ppo.py _imagine (the stop is drawn from the probability)
+    Licence: robotic_world_model BSD-3-Clause, (c) 2026 Chenhao Li; rsl_rl_rwm (c) 2026 ETH Zurich and NVIDIA, see its LICENSE.
+  Difference that stays: they train memory and label layers together on 8-step forecasts; here the memory is frozen and only
+  the last layers learn, on recorded states.
+Open point: w = 1 for N > 1 is the simplest reading of their rule, not part of the order.
 """
 from __future__ import annotations
 
@@ -49,17 +67,30 @@ def features(sd, S, A, device):
     return out[0]
 
 
-def training_set(sd, seg_root, norm, device):
+def spread_label(y, n):
+    """Fall label of one episode (0/1 per row) spread over the last n rows, the fall row included: 1/n each."""
+    if (y[:-1] > 0.5).any():
+        raise ValueError("a fall before the last row: the segment is not one episode")
+    out = np.zeros(len(y), np.float32)
+    if y[-1] > 0.5:
+        out[-n:] = 1.0 / n
+    return out
+
+
+def training_set(sd, seg_root, norm, device, lookahead=1):
     from fit_world_model_go2_pilot_segments import read_segments
     segs, _, _ = read_segments(seg_root, 45, 12, 0, 8, 1)
     F, Y = [], []
-    for _, _, data, _ in segs:
+    for name, _, data, envs in segs:
         if len(data) < 2:
             continue
         S = ((data[:, :45] - norm["state_mean"]) / norm["state_std"]).astype(np.float32)
         A = ((data[:, 45:57] - norm["action_mean"]) / norm["action_std"]).astype(np.float32)
         F.append(features(sd, S, A, device))
-        Y.append(torch.from_numpy((data[1:, -1] > 0.5).astype(np.float32)).to(device))
+        if lookahead > 1 and envs != 1:
+            raise ValueError(f"{name}: a spread label needs one episode per segment")
+        y = data[:, -1] > 0.5 if lookahead == 1 else spread_label(data[:, -1], lookahead)
+        Y.append(torch.from_numpy(y[1:].astype(np.float32)).to(device))
     return torch.cat(F), torch.cat(Y)
 
 
@@ -116,7 +147,12 @@ def write_checkpoint(wm, out, layer_sets, w, provenance):
         torch.save(ck, f)
 
 
-def run(wm, norm_path, seg_root, calibration, out, device="cpu", steps=STEPS, weights=WEIGHTS, model_name="d2s_wm_seed2.pt"):
+def run(wm, norm_path, seg_root, calibration, out, device="cpu", steps=STEPS, weights=WEIGHTS, model_name="d2s_wm_seed2.pt",
+        lookahead=1):
+    if lookahead < 1:
+        raise ValueError("lookahead must be at least 1")
+    if lookahead > 1:
+        weights = (1.0,)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     t0 = time.time()
@@ -124,7 +160,7 @@ def run(wm, norm_path, seg_root, calibration, out, device="cpu", steps=STEPS, we
     sd, H, norm, _ = rp.load_model(wm, norm_path, device)
     for p in sd.parameters():
         p.requires_grad_(False)
-    F, Y = training_set(sd, seg_root, norm, device)
+    F, Y = training_set(sd, seg_root, norm, device, lookahead)
     with np.load(calibration, allow_pickle=False) as z:
         meta = validate_trace(z)
         tr = {k: z[k] for k in z.files if k != "metadata"}
@@ -142,14 +178,17 @@ def run(wm, norm_path, seg_root, calibration, out, device="cpu", steps=STEPS, we
     best = choose(results)
     rec = dict(protocol="A4 option 1: stop-layer retraining on the frozen auxiliary trunk", wm_sha256=sha256(wm),
                calibration_sha256=sha256(calibration), calibration_friction=(meta.get("friction_shift") or {}).get("factor"),
-               training_rows=int(len(Y)), training_positive_rows=int(Y.sum().item()), steps=steps, batch=BATCH, lr=LR,
+               training_rows=int(len(Y)), training_positive_rows=int((Y > 0).sum().item()), steps=steps, batch=BATCH, lr=LR,
                unchanged_model_on_calibration=base, candidates=results, chosen_w=None if best is None else best["w"],
                analysis_sha256=sha256(__file__))
+    if lookahead > 1:
+        rec["label_lookahead"] = lookahead
     if best is not None:
         path = out / model_name
         write_checkpoint(wm, path, trained[best["w"]], best["w"],
                          dict(stop_retrain="A4 option 1 (22 Nov 2026)", stop_retrain_from_sha256=sha256(wm),
-                              stop_retrain_calibration_sha256=sha256(calibration)))
+                              stop_retrain_calibration_sha256=sha256(calibration),
+                              **({"stop_retrain_label_lookahead": lookahead} if lookahead > 1 else {})))
         rec["model"], rec["model_sha256"] = str(path), sha256(path)
     rec["wall_s"] = time.time() - t0
     (out / "option1.json").write_text(json.dumps(rec, indent=1, default=float))
@@ -169,8 +208,9 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cpu")
     p.add_argument("--model-name", default="d2s_wm_seed2.pt", help="file name of the retrained model in --out")
+    p.add_argument("--label-lookahead", type=int, default=1, help="spread each fall label over this many rows (3a: 64)")
     a = p.parse_args(argv)
-    rec = run(a.wm, a.norm, a.segments, a.calibration, a.out, a.device, model_name=a.model_name)
+    rec = run(a.wm, a.norm, a.segments, a.calibration, a.out, a.device, model_name=a.model_name, lookahead=a.label_lookahead)
     return 0 if rec["chosen_w"] is not None else 6
 
 

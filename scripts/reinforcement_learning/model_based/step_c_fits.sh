@@ -8,6 +8,9 @@
 #           windows is the one of 3w with the same seed; they need that 3w fit in the folder. 4 and 5 must hold equal falls and
 #           recoveries, the same falls per walker and floor, and rows within 1 %.
 # Extra arms, only when named in ARMS:
+#   3a          closed, but the stop calibration spreads each fall label over 64 rows (go2_stop_retrain.py --label-lookahead 64).
+#               The fit never runs the stop layers, so the fit of 3a IS the fit of closed: it is copied from closed with the same
+#               seed, which must come before 3a in ARMS. Needs STOP_LAYERS=1; without it 3a would be closed.
 #   today_eq    today with as many target rows as mixed (run it if mixed or closed loses against today)
 #   startup24   closed with startup forecast 24
 # Run it in the container, from the worktree that holds this file (committed, clean):
@@ -19,6 +22,7 @@
 # SEEDS: new fit seeds from the approval row. ARMS (default "today mixed closed 3w"). OUT=<folder> resumes that folder.
 # POOL: prepared recordings (segments/, startup.json, manifest.json); default T23 block 1, the pool of T25.
 # STOP_LAYERS=1: after each fit also the stop calibration (go2_stop_retrain.py, calibration 914) and a reload of the result.
+#   It then prints for every arm the stops above 50 % and the drawn stops (go2_drawn_stops.py), on that calibration recording.
 # Another machine: BASE (default /workspace, the folder that holds the project), RSL, PY, LOCK, FREE_MIB.
 # NIGHT=1: laptop rules. Only 23:00 to 08:00, charger, 6 GB of free memory; it ends the job at 08:00, without the charger, or
 #   when the GPU is above 87 C three times in a row. A finished fit is kept; an unfinished one starts again.
@@ -31,7 +35,7 @@ arm() {   # $1 arm -> its options
   case "$1" in
     today)     echo "--forecast-groups 24 --startup-forecast 8";;
     mixed)     echo "$mixed";;
-    closed)    echo "$mixed --reach-fall";;
+    closed|3a) echo "$mixed --reach-fall";;
     3w)        echo "$mixed --reach-fall --event-weight 24";;
     4|5)       echo "$mixed --reach-fall --fall-share ${SHARE:-0}";;      # SHARE: read from 3w's record before the fit
     today_eq)  echo "--forecast-groups 24 --startup-forecast 8 --match-target-rows 1,4,8,24";;
@@ -140,7 +144,13 @@ fi
 echo "ok code ${HEAD:0:12}, H24 $H24_SHA, normalizer $NORM_SHA"
 
 run() {   # $1 arm, $2 seed, $3 output folder, rest: extra options
-  local a=$1 s=$2 d=$3 q SHARE=""; shift 3; q=$(readlink -f "$(pool_of "$a")")
+  local a=$1 s=$2 d=$3 q c SHARE=""; shift 3
+  if [ "$a" = 3a ]; then
+    c=$(dirname "$d")/closed_s$s
+    [ -f "$c/wm.pt.pilot.json" ] || { echo "model 3a needs the finished fit of closed with seed $s in the same folder"; return 1; }
+    cp "$c/fit.log" "$c"/wm.pt* "$d/"; return
+  fi
+  q=$(readlink -f "$(pool_of "$a")")
   case "$a" in 4|5) SHARE=$(record "$(dirname "$d")/3w_s$s" fall_share_expected) || { echo "model $a needs the 3w fit with seed $s in the same folder"; return 1; };; esac
   # shellcheck disable=SC2046
   "$PY" "$HERE/go2_t16_horizon_pilot.py" --data "$q/segments" --startup-segments "$q/startup.json" --norm "$NORM" \
@@ -160,7 +170,7 @@ SAME = ("script_sha256", "init_sha256", "norm_sha256", "aux_sha256", "lr", "max_
         "forecast", "eligible_forecast", "startup_forecast", "forecast_groups", "reach_fall", "event_weight", "event_span", "fall_share",
         "match_target_rows", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
 OTHER_POOL = {"startup_minibatches", "startup_sha256", "startup_segments_sha256", "event_weight", "fall_share", "reach_fall"}
-MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
+MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3a": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
        "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
 print("per step length 1 / 4 / 8 / 24 / startup")
 for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
@@ -178,6 +188,11 @@ for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
         same &= p["reach_fall"] or p["device"] == "cpu" or p["starts_sha256"] == t23["starts_sha256"]     # GPU against GPU
         assert same, f"{tag}: the rows are not those of T23's block 1 refit"
     by[seed][arm] = p
+    stop = f"{os.path.dirname(f)}/stop/option1.json"
+    if os.path.exists(stop):
+        n = json.load(open(stop)).get("label_lookahead", 1)
+        assert n == (64 if arm == "3a" else 1), f"{tag}: the stop label is spread over {n} rows"
+        print(f"   stop label spread over {n} row(s)")
 assert len({p["script_sha256"] for a in by.values() for p in a.values()}) <= 1, "the fits come from different trainer versions"
 for seed, arms in by.items():
     for a, p in arms.items():
@@ -186,6 +201,8 @@ for seed, arms in by.items():
             assert not bad, f"seed {seed}: {a} and {b} also differ in {bad}"
             if not {a, b} & {"4", "5", "today_eq"}:
                 assert abs(p["rows_per_update"] - q["rows_per_update"]) < 56, f"seed {seed}: {a} and {b} read different numbers of rows"
+            if {a, b} == {"3a", "closed"}:
+                assert p == q, f"seed {seed}: 3a does not hold the fit of closed"
             if {a, b} == {"4", "5"}:
                 assert (p["pool_falls"], p["event_recoveries"]) == (q["pool_falls"], q["event_recoveries"]), f"seed {seed}: the pools of 4 and 5 are not equal"
             if {a, b} <= {"3w", "4", "5"}:
@@ -200,10 +217,11 @@ for seed, arms in by.items():
 PYT
 }
 stop_layers() {   # $1 arm, $2 fit folder: stop calibration of the fitted model, then a reload of the written file
-  local q; q=$(readlink -f "$(pool_of "$1")")
+  local q spread=""; q=$(readlink -f "$(pool_of "$1")")
+  [ "$1" != 3a ] || spread="--label-lookahead 64"
   "$PY" "$HERE/analysis/go2_stop_retrain.py" --wm "$2/wm.pt" --norm "$NORM" --segments "$q/segments" --calibration "$CAL" --out "$2/stop" \
-    --device "$DEVICE" --model-name wm_stop.pt > "$2/stop.log" 2>&1 || { tail -4 "$2/stop.log"; return 1; }
-  CUDA_VISIBLE_DEVICES="" "$PY" - "$2" "$NORM" "$CAL" "$HERE" <<'PYR'
+    --device "$DEVICE" --model-name wm_stop.pt $spread > "$2/stop.log" 2>&1 || { tail -4 "$2/stop.log"; return 1; }
+  CUDA_VISIBLE_DEVICES="" "$PY" - "$2" "$NORM" "$CAL" "$HERE" <<'PYR' || return 1
 import json, sys
 import numpy as np
 d, norm_path, cal, here = sys.argv[1:5]
@@ -224,20 +242,22 @@ gap = max(abs(got[k] - want[k]) for k in ("detection", "false_stop"))
 assert gap <= 0.01, f"the reloaded model scores {got['detection']:.3f} / {got['false_stop']:.3f}, the calibration had {want['detection']:.3f} / {want['false_stop']:.3f}"
 print(f"RELOAD OK {d}/stop/wm_stop.pt: w {rec['chosen_w']:g}, detection {got['detection']:.3f}, false stops {got['false_stop']:.3f}, sha256 {rec['model_sha256'][:12]}")
 PYR
+  CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/analysis/go2_drawn_stops.py" --wm "$2/stop/wm_stop.pt" --norm "$NORM" --recording "$CAL"
 }
 
 if [ "$MODE" = check ]; then
   export CUDA_VISIBLE_DEVICES=""
   OUT=$WT/logs/step_c/check_$(date -u +%m%d_%H%M%S); mkdir -p "$OUT"
   "$PY" -m pytest -q -p no:cacheprovider "$HERE/analysis/tests/test_go2_step_c_trainer.py" \
-    "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" > "$OUT/tests.log" 2>&1 \
+    "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" \
+    "$HERE/analysis/tests/test_go2_stop_retrain.py" "$HERE/analysis/tests/test_go2_model_3a.py" > "$OUT/tests.log" 2>&1 \
     || { tail -5 "$OUT/tests.log"; die "tests failed ($OUT/tests.log)"; }
   tail -1 "$OUT/tests.log"
   ! tail -1 "$OUT/tests.log" | grep -q skipped || die "a test was skipped (is commit e69441f in this repository?)"
   for x in $ARMS; do                 # two tiny CPU updates on the real pool: counts the windows, writes a throw-away model
     d=$OUT/${x}_s0; mkdir -p "$d"
     run "$x" 0 "$d" --iterations 1 --num-mini-batches 2 --mini-batch-size 16 --device cpu || die "$x ($d/fit.log)"
-    rm "$d/wm.pt"
+    rm -f "$d/wm.pt"
     echo "$x: $(grep -h 'windows per forecast group' "$d/fit.log" | sed 's/^\[pilot\] //'); $(grep -h -o '[0-9]* falls, [0-9]* recoveries' "$d/fit.log")"
   done
   table "$OUT" || die "the arms or the recordings are not as planned"
@@ -245,6 +265,7 @@ if [ "$MODE" = check ]; then
 fi
 
 # ---- fit (GPU)
+[[ " $ARMS " != *" 3a "* ]] || [ "$STOP_LAYERS" = 1 ] || die "model 3a differs from closed only in its stop layers: give STOP_LAYERS=1"
 [ -n "${SEEDS:-}" ] || die "give SEEDS (new fit seeds, from the approval row)"
 [ "${APPROVED:-}" = "$HEAD" ] || die "APPROVED must be the approved commit; this worktree is at $HEAD"
 export CUDA_VISIBLE_DEVICES=0; DEVICE=cuda:0
