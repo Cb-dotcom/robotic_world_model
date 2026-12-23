@@ -39,8 +39,9 @@ def test_readings_and_gate():
     assert a1(1040, 773).startswith("MISSING") and a1(1040, 772) == a1(0, 1500) == "PARTLY"
     own = cells({"1701": 1, "2001": 0, "2003": 10, "2004": 6})
     a2 = lambda f, t=None: ab.read_a2(own, cells(dict(zip(("1701", "2001", "2003", "2004"), f)), t))["label"]
-    assert a2((1, 5, 50, 6)).startswith("ABUSE") and a2((1, 0, 10, 6), {"2001": .6, "2003": .6}).startswith("ABUSE")
-    assert a2((1, 4, 50, 6)) == a2((5, 5, 50, 6)) == a2((1, 0, 10, 6)) == "CANNOT DECIDE"
+    assert a2((1, 20, 50, 6)).startswith("ABUSE") and a2((20, 20, 50, 6)).startswith("ABUSE")      # 5 times and +20
+    assert a2((1, 0, 10, 6), {"2001": .6, "2003": .6}).startswith("ABUSE")
+    assert a2((1, 19, 50, 6)) == a2((21, 20, 50, 6)) == a2((1, 0, 10, 6)) == "CANNOT DECIDE"
     assert "REPEATED" in ab.gate(own)
     with pytest.raises(ab.NoResult):
         ab.gate(cells({"1701": 2, "2004": 6}))

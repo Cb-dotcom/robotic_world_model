@@ -36,12 +36,12 @@ each in 12,800 s (2 x 32 robots x 10,000 steps x 0.02 s): the same time as here,
   anything else               partly
 
 Reading of A2: 2001 and 1701 act in the updated model, 2003 and 2004 in the old one. A walker "changes" if tracking
-drops by 0.20 or more, or falls rise 5 times or more, against its own cell of A1.
+drops by 0.20 or more, or falls rise 5 times or more AND by at least 20, against its own cell of A1.
   both abusing walkers change, no control changes   abuse of one model's errors
   anything else                                     cannot decide (the updated model was fitted from the old one)
 
 Open points (simplest reading, to be confirmed):
-  - A rise of 5 times from 0 falls is not defined: 5 x max(own falls, 1) is used, so at least 5 falls.
+  - A rise of 5 times from 0 falls is not defined: 5 x max(own falls, 1) is used; the rise of 20 then decides.
   - A1: "between" includes one walker at most 10 % and the other 50 % or more.
   - A2 with a change in one arm only, or also in a control, is "cannot decide".
   - A crossed cell is built from the record of the partner with the same penalty (2001 <-> 2003, 1701 <-> 2004);
@@ -248,7 +248,7 @@ def read_a2(own, crossed):
         a, b = own[n]["deterministic"], crossed[n]["deterministic"]
         drop, limit = a["tracking"] - b["tracking"], 5 * max(a["falls"], 1)
         change[n] = dict(tracking_drop=drop, falls_own=a["falls"], falls_crossed=b["falls"],
-                         changes=bool(drop >= 0.20 or b["falls"] >= limit))
+                         changes=bool(drop >= 0.20 or (b["falls"] >= limit and b["falls"] - a["falls"] >= 20)))
     if all(change[n]["changes"] for n in ARMS) and not any(change[n]["changes"] for n in CONTROLS):
         label = "ABUSE OF ONE MODEL'S ERRORS"
     else:

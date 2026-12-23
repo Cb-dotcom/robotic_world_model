@@ -23,8 +23,8 @@ echo "== 1. files ($(date -u +%FT%TZ)), mode $MODE"
 [ -x "$PY" ] || stop "no $PY"
 for d in "$PYTHONPATH" "$ROOT"; do [ -d "$d" ] || stop "no folder $d"; done
 (cd "$CODE/$AN" && sha256sum --quiet -c) <<'F' || stop "$CODE/$AN: wrong files"
-041bc20c987439d6af09bb0801d6b4b709973b69ff30facdc0bee083ebb916a6  c10_abuse_a1a2.py
-6950c03e6989460295b3ceaa95da26bdb4a7d94ed08705fa659aba693d459ca3  tests/test_c10_abuse_a1a2.py
+5eab0462fca1b38d3424b1fb50b05d97235cfe01ffa02524bf6db54a5964e21c  c10_abuse_a1a2.py
+10568e29f1507c9a357cb0eb9621b9b0e20d4cc7aff040be1bfe82f314b3daac  tests/test_c10_abuse_a1a2.py
 a99ca180c9cba58256eb78912f7c37d8cde2c4aaa1999f761bb1913964e9562f  c10_optimism_gap.py
 988944840258dccdb45500fc1a17f8bf01d3622504ef2e29b9fc46541aba3316  tests/test_c10.py
 F
