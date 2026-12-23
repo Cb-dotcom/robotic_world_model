@@ -10,6 +10,7 @@ imagined robot-steps of that update; an episode is counted in the update in whic
     _seconds   imagined robot-seconds in episodes of this kind
     _episodes  ended episodes = falls + time-outs
     _falls     imagined falls: the stop output ended the episode (a stop on the time-out step counts as a time-out)
+    _falls_early   those of them in the first second after the start
     _tilt45    episodes in which the predicted body passed 45 degrees (counted when it first does)
     _tilt45_falls  falls in whose episode the body had passed 45 degrees
   tracking     mean of exp(-|command - speed|^2 / 0.25), forward and sideways; null if the task has no such term
@@ -25,7 +26,7 @@ import time
 import torch
 
 KINDS = ("history", "reset", "cold")
-COUNTS = ("steps", "episodes", "falls", "tilt45", "tilt45_falls")
+COUNTS = ("steps", "episodes", "falls", "falls_early", "tilt45", "tilt45_falls")
 SUMS = ("tracking", "speed", "command", "uncertainty", "penalty")
 COS45 = math.cos(math.radians(45.0))
 
@@ -59,7 +60,8 @@ class ImaginationRecorder:
             return reward(states, *args)
 
         def _step(*args):
-            kind = self.kind.clone()                                        # the kinds before this step's resets
+            kind = self.kind.clone()                                        # kinds and ages before this step's resets
+            self._early = (env.episode_length_buf + 1) * env._step_dt <= 1.0 + 1e-6
             out = step(*args)
             self._row(kind, out[2].bool(), out[3]["time_outs"].bool())
             return out
@@ -75,7 +77,7 @@ class ImaginationRecorder:
         env = self.env
         fall, first = done & ~time_out, self._tilt & ~self.tilted
         self.tilted = self.tilted | self._tilt
-        for i, x in enumerate((torch.ones_like(done), done, fall, first, fall & self.tilted)):
+        for i, x in enumerate((torch.ones_like(done), done, fall, fall & self._early, first, fall & self.tilted)):
             self.counts[i] += (x[:, None] & (kind[:, None] == self.kinds)).sum(0)
         self.tilted = self.tilted & ~done
         track = env.imagination_reward_per_step.get("track_lin_vel_xy_exp")

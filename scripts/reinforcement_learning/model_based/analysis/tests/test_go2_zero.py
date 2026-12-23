@@ -62,12 +62,14 @@ class ScriptedEnv:
         if len(ids):
             self._reset_imagination_history(ids)
         self.t += 1
+        self.episode_length_buf = torch.where(fall | out, 0, self.episode_length_buf + 1)
         return None, None, (fall | out).long(), {"time_outs": out}
 
 
 def test_recorder_counts_by_hand(tmp_path):
     env = ScriptedEnv([dict(tilt=[0, 1]), dict(tilt=[0], fall=[0], out=[2], reset=[True, False]),
                        dict(tilt=[1]), dict(fall=[0, 1, 3], out=[3], reset=[False, True, True])])
+    env._step_dt, env.episode_length_buf = 0.02, torch.tensor([49, 49, 0, 49])       # robot 1 falls in step 53, robots 0 and 3 early or not
     rec = ImaginationRecorder(env, tmp_path / "log.jsonl")
     for update in range(2):
         with torch.inference_mode():
@@ -78,6 +80,9 @@ def test_recorder_counts_by_hand(tmp_path):
     get = lambda r, k: tuple(r[f"{k}_{c}"] for c in ("seconds", "episodes", "falls", "tilt45", "tilt45_falls"))
     assert get(a, "history") == (0.16, 2, 1, 2, 1) and get(a, "reset") == get(a, "cold") == (0, 0, 0, 0, 0)
     # robot 0 now runs from a recorded reset; robot 1 tilted in update 0 already: not counted again, but its fall is
+    # ages at the falls: robot 0 step 51 (later), then 2 (first second); robot 1 step 53; robot 3 step 53
+    early = lambda r: [r[f"{k}_falls_early"] for k in ("history", "reset", "cold")]
+    assert early(a) == [0, 0, 0] and early(b) == [0, 1, 0]
     assert get(b, "reset") == (0.04, 1, 1, 0, 0) and get(b, "history") == (0.12, 2, 1, 0, 1)
     assert (a["tracking"], a["speed_ratio"], a["uncertainty"], b["uncertainty"]) == (0.5, 0.25, 0.5, 2.5)
     assert b["penalty_per_step"] == pytest.approx(-0.05) and "gpu_peak_mib" not in a
@@ -124,8 +129,10 @@ def test_training_is_the_same_with_and_without_the_recorder_and_as_before(data, 
         pytest.skip(f"commit {BASE} is not in this repository")
     subprocess.run(["tar", "-x", "-C", str(old)], input=tar.stdout, check=True)
     (tmp_path / "driver.py").write_text(DRIVER)
+    (tmp_path / "updates").write_text("3\n")               # planned for 9 updates, ended after 3: must equal a run planned for 3
     jobs = {}
-    for name, mb, extra in (("before", old, []), ("off", MB, []), ("on", MB, ["--record-imagination"])):
+    for name, mb, extra in (("before", old, []), ("off", MB, []), ("on", MB, ["--record-imagination"]),
+                            ("stopped", MB, ["--max-iterations", "9", "--stop-file", str(tmp_path / "updates")])):
         (tmp_path / name).mkdir()
         jobs[name] = subprocess.Popen(
             [sys.executable, str(tmp_path / "driver.py"), str(mb), str(data / "e16.npz"), str(data / "wm.pt"), str(data / "t16/start_data"),
@@ -138,12 +145,14 @@ def test_training_is_the_same_with_and_without_the_recorder_and_as_before(data, 
         run = next((tmp_path / name).glob("logs/offline/go2_flat/*_7"))
         args = json.loads((run / "run_args.json").read_text())["args"]
         got[name] = run, [torch.load(run / f"policy_{i}.pt", weights_only=False) for i in (0, 2)], args
-    for name in ("off", "on"):
+    for name in ("off", "on", "stopped"):
         for a, b in zip(got["before"][1], got[name][1]):
             assert all(torch.equal(a["model_state_dict"][k], b["model_state_dict"][k]) for k in a["model_state_dict"])
+            assert a["optimizer_state_dict"]["param_groups"] == b["optimizer_state_dict"]["param_groups"]          # the learning rate too
             for i, s in a["optimizer_state_dict"]["state"].items():
                 assert all(torch.equal(torch.as_tensor(v), torch.as_tensor(b["optimizer_state_dict"]["state"][i][k])) for k, v in s.items())
     assert got["off"][2] == got["before"][2] and got["on"][2] == dict(got["off"][2], record_imagination=True)
+    assert {p.name for p in got["stopped"][0].glob("policy_*")} == {p.name for p in got["off"][0].glob("policy_*")} == {"policy_0.pt", "policy_2.pt"}
     assert sorted(p.name for p in got["off"][0].iterdir()) == sorted(p.name for p in got["before"][0].iterdir())
     log = [json.loads(x) for x in (got["on"][0] / "imagination_log.jsonl").read_text().splitlines()]
     assert [r["iteration"] for r in log] == [0, 1, 2] and all(0 <= r["tracking"] <= 1 for r in log)
@@ -192,10 +201,13 @@ def test_inputs_are_checked(data, tmp_path):
     sha = sd.sha256(data / "wm.pt")
     sd.rebuild(data / "t16", data / "t16/segments", tmp_path / "in")
     start = tmp_path / "in/start_data"
-    check = lambda asset=data / "e16.npz", h24=sha[:12]: ev.check_inputs(data / "wm.pt", data / "t16", start, asset, data / "e16.npz", h24)
+    check = lambda asset=data / "e16.npz", h24=sha[:12], pin=None: ev.check_inputs(
+        data / "wm.pt", data / "t16", start, asset, data / "e16.npz", h24, pin or sd.sha256(asset))
     assert check().startswith("INPUTS OK")
     with pytest.raises(ValueError, match="is not H24"):
         check(h24="0" * 12)
+    with pytest.raises(ValueError, match="not the pinned asset"):
+        check(pin=ev.ASSET_SHA)
     with np.load(data / "e16.npz") as z:
         meta = json.loads(str(z["metadata"]))
 
@@ -253,6 +265,7 @@ def test_model_test_starts_on_the_normal_floor(data, tmp_path, kind):
     res = ev.test_in_model({"pen0_2499": tmp_path / "p.pt"}, tmp_path / "model.json", data / "wm.pt", data / "t16",
                            start, data / "e16.npz", envs=4, steps=20, device="cpu")
     assert json.loads((tmp_path / "model.json").read_text())["walkers"].keys() == res.keys() and res["pen0_2499"]["history"] != res["pen0_2499"]["reset"]
+    assert all(r["falls_early"] + r["falls_late"] == r["terminations"] for r in (res["pen0_2499"][k] for k in ("history", "reset")))
 
 
 # -------------------------------------------------------------------------------------------------- report
@@ -260,9 +273,9 @@ def walker(ts=0.9, tm=0.9, fs=40, fm=5, vs=0.9):
     return dict(track_sim=ts, track_model=tm, falls_sim=fs, falls_model=fm, speed_sim=vs, speed_model=0.9, uncertainty=1.0, seconds=20971.52)
 
 
-def answers(pen1=(), pen0=()):
+def answers(pen1=(), pen0=(), updates=2500, s2=(True, "")):
     fill = lambda x: [walker(**k) for k in x] + [walker()] * (3 - len(x))
-    return [a for _, a in ev.readings(dict(pen1=fill(pen1), pen0=fill(pen0)))]
+    return [a for _, a in ev.readings(dict(pen1=fill(pen1), pen0=fill(pen0)), updates, s2)]
 
 
 def test_readings_follow_the_limits():
@@ -276,34 +289,59 @@ def test_readings_follow_the_limits():
     assert answers(pen1=[dict(ts=0.8, tm=0.86)] * 3)[1] == answers(pen1=[dict(ts=0.86, tm=0.8)] * 3)[1] == "NO"
     assert answers(pen0=[dict(vs=0.29)] * 3)[2:] == ["NO", "YES"] and answers(pen0=[dict(vs=0.30)] * 3)[3] == "NO"
     assert answers(pen1=[dict(vs=0.79)] * 3)[-1].startswith("today's model did not teach")
+    for n in (1000, 1500):
+        assert answers(pen1=[dict(vs=0.79)] * 3, updates=n)[-1] == f"NOT DECIDED, MAYBE TOO SHORT ({n} of 2500 updates)"
+    assert len(answers(updates=1000)) == 4                                                   # it walks: no such line
     with pytest.raises(ValueError, match="three are needed"):
-        ev.readings(dict(pen1=[walker()] * 3, pen0=[walker()] * 2))
+        ev.readings(dict(pen1=[walker()] * 3, pen0=[walker()] * 2), 2500)
 
 
-def write_results(folder, **change):
+def test_s2_decides_whether_reading_2_is_allowed():
+    assert ev.s2_check((18, 16785.0), (3, 12160.0))[0] and not ev.s2_check((18, 16785.0), (2, 12160.0))[0]
+    assert not ev.s2_check((1, 100.0), (0, 100.0))[0] and not ev.s2_check((1, 100.0), None)[0]
+    assert answers(s2=(False, "why"))[1] == "NOT DECIDED for every walker (why)" and answers(s2=None)[1].startswith("NOT DECIDED for every")
+    assert answers(s2=(False, "why"))[::2] == answers()[::2]                                # the other readings stay
+
+
+def test_falls_of_the_first_second_are_split():
+    rows = [dict(fall="True", length="50"), dict(fall="True", length="51"), dict(fall="False", length="256"), dict(fall="False", length="10")]
+    want = dict(falls_early=1, falls_late=1, seconds_late=pytest.approx((1 + 206) * 0.02))
+    assert ev.split_falls(rows) == ev.split_falls([dict(fall=r["fall"] == "True", length=int(r["length"])) for r in rows]) == want
+
+
+def write_results(folder, updates=2500, **change):
     """What the training, the simulator test and the model test leave in the run folder."""
     model = {}
     for arm in ev.ARMS:
-        for it in (2400, 2450, 2499):
+        for it in (updates - 100, updates - 50, updates - 1):
             ck = str(folder / f"{arm}/policy_{it}.pt")
             model[f"{arm}_{it}"] = dict(
-                policy=ck, reset=dict(track_per_step=0.1, terminations=99, speed_ratio=0.1),
-                history=dict(track_per_step=0.9, terminations=2, speed_ratio=0.95, mean_disagreement=0.7, seconds=20971.52))
+                policy=ck, reset=dict(track_per_step=0.1, terminations=99, falls_early=90, falls_late=9, seconds_late=9e3, speed_ratio=0.1),
+                history=dict(track_per_step=0.9, terminations=22, falls_early=20, falls_late=2, seconds_late=1e4, speed_ratio=0.95, mean_disagreement=0.7, seconds=20971.52))
             sim = dict(checkpoint=ck, seed=180, episode_length_s=5.12, command_resampling_time_range_s=[10.0, 10.0], friction_shift=None,
                        push_robot=dict(enabled=False),
                        summary=dict(track_per_step=0.88, falls=30, speed_ratio=0.9, exposure_s=20971.52))
+            (folder / f"sim_{arm}_{it}.csv").write_text("fall,length\n" + "True,20\n" * 5 + "True,200\n" * 25 + "False,256\n" * 9)
             (folder / f"sim_{arm}_{it}_summary.json").write_text(json.dumps(dict(sim, **change)))
-        kinds = {f"{k}_{c}": 1 for k in ("history", "reset", "cold") for c in ("episodes", "falls", "tilt45", "tilt45_falls", "seconds")}
+        kinds = {f"{k}_{c}": 1 for k in ("history", "reset", "cold") for c in ("episodes", "falls", "falls_early", "tilt45", "tilt45_falls", "seconds")}
         (folder / f"{arm}_imagination.jsonl").write_text("".join(
-            json.dumps(dict(iteration=i, tracking=0.5, speed_ratio=None, uncertainty=i / 10, **kinds)) + "\n" for i in range(25)))
+            json.dumps(dict(iteration=i, tracking=0.5, speed_ratio=None, uncertainty=i / 10, **kinds)) + "\n" for i in range(updates)))
     (folder / "model.json").write_text(json.dumps(dict(walkers=model)))
 
 
-def test_report(tmp_path):
+def test_report(tmp_path, monkeypatch):
     write_results(tmp_path)
     text = "\n".join(ev.report(tmp_path))
-    assert "2. Do falls stay missing with the penalty? YES" in text and "SEEN ONCE" in text and text.count("1000.00 /  1000.00") == 18
-    assert json.loads((tmp_path / "result.json").read_text())["rows"]["pen0"][0]["falls_sim"] == 30
+    assert "2. Do falls stay missing with the penalty? NOT DECIDED for every walker (the real later falls of s2" in text and "SEEN ONCE" in text
+    r = json.loads((tmp_path / "result.json").read_text())
+    assert r["updates"] == 2500 and [r["rows"]["pen0"][0][k] for k in ("early_sim", "falls_sim", "early_model", "falls_model")] == [5, 25, 20, 2]
+    monkeypatch.setattr(ev, "S2_REAL", (3, 12160.0))
+    write_results(tmp_path, 1500)                               # 25 later real falls: decided; the short length is in the report
+    text = "\n".join(ev.report(tmp_path))
+    assert "1500 updates per arm" in text and "2. Do falls stay missing with the penalty? " in text
+    (tmp_path / "pen0_imagination.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="different lengths"):
+        ev.report(tmp_path)
     for change in (dict(episode_length_s=20.0), dict(push_robot=dict(enabled=True)), dict(friction_shift=dict(factor=0.3)),
                    dict(command_resampling_time_range_s=[2.0, 2.0]), dict(checkpoint="/other.pt"), dict(seed=181)):
         write_results(tmp_path, **change)
@@ -320,10 +358,13 @@ case "$*" in
  *"eval.py inputs"*) [ -n "${BAD_INPUT:-}" ] && exit 1; echo "INPUTS OK";;
  *e1_train.py*) run=$(echo "$*" | sed 's/.*paper_warm \\([0-9]*\\).*/\\1/'); d=logs/offline/go2_flat/x_$run; mkdir -p $d
    n=2500; [ $run != 7500 ] || n=3
-   awk -v n=$n -v s=${PER:-1} -v g=${PEAK:-2000} 'BEGIN{for (i = 0; i < n; i++) printf "{\\"iteration\\": %d, \\"time\\": %.2f, \\"gpu_peak_mib\\": %d}\\n", i, i * s, g}' > $d/imagination_log.jsonl
-   [ -z "${SLOW:-}" ] || [ $run = 7500 ] || sleep 60
-   for i in 2400 2450 2499; do echo $run $i > $d/policy_$i.pt; done; echo "Training completed. Policy saved to $d.";;
- *eval_episode*) while [ "$1" != --out_csv ]; do shift; done; [ -n "${NOSIM:-}" ] || echo "{}" > "${2%.csv}_summary.json";;
+   log() { awk -v a=$1 -v n=$2 -v s=${PER:-1} -v g=${PEAK:-2000} 'BEGIN{for (i = a; i < n; i++) printf "{\\"iteration\\": %d, \\"time\\": %.2f, \\"gpu_peak_mib\\": %d}\\n", i, i * s, g}' >> $d/imagination_log.jsonl; }
+   if [ $run = 7500 ]; then log 0 3; else
+     log 0 ${FIRST:-60}; f=$(echo "$*" | sed 's/.*--stop-file \\([^ ]*\\).*/\\1/')
+     for i in $(seq 100); do [ -f $f ] && break; sleep 0.1; done; n=$(cat $f) || exit 1
+     [ -z "${SLOW:-}" ] || sleep 60; log 60 $n; fi
+   for i in $((n - 100)) $((n - 50)) $((n - 1)); do echo $run $i > $d/policy_$i.pt; done; echo "Training completed. Policy saved to $d.";;
+ *eval_episode*) while [ "$1" != --out_csv ]; do shift; done; [ -n "${NOSIM:-}" ] || { echo "{}" > "${2%.csv}_summary.json"; echo x > "$2"; };;
  *"eval.py model"*) echo "{}" > model.json;;
  *"eval.py report"*) echo "THE REPORT";;
 esac
@@ -386,8 +427,8 @@ def test_launcher_runs_the_planned_jobs(night):
     (dict(COMMIT="1234567"), 2, "is not a clean"), (dict(DIRTY="M x"), 2, "is not a clean"), (dict(HOUR="22"), 2, "it is 22 h"),
     (dict(NIGHT_OF="2026-12-23"), 2, "first allowed night"), (dict(GPU_FREE=6000), 2, "6144 needed"), (dict(MEM=5000), 2, "6144 needed"),
     (dict(AC="off"), 2, "charger is not connected"), (dict(BAD_INPUT=1), 1, "inputs are not the planned ones"),
-    (dict(PEAK=6800), 3, "less than 1024 MiB"), (dict(SLOW=1, PER=4), 3, "do not fit in the time"),
-    (dict(SLOW=1, TEMP_IS=90), 3, "above 87 C"), (dict(SLOW=1, MAX=3), 3, "do not fit"), (dict(SLOW=1, MAX=3, PER=0, REST=0), 3, "time limit"),
+    (dict(PEAK=6800), 3, "less than 1024 MiB"), (dict(PER=9), 3, "no length fits in the time"),
+    (dict(SLOW=1, TEMP_IS=90), 3, "above 87 C"), (dict(MAX=3), 3, "no length fits"), (dict(SLOW=1, MAX=3, PER=0, REST=0), 3, "time limit"),
     (dict(NOSIM=1), 1, "no result for sim_pen1_2400")], ids=lambda x: "-".join(x) if isinstance(x, dict) else "")
 def test_launcher_stops(night, env, code, text):
     if env.get("AC") == "off":
@@ -398,3 +439,24 @@ def test_launcher_stops(night, env, code, text):
     if code == 2:
         assert not any("e1_train.py" in c for c in calls) and not list(night.root.glob("go2_zero_run_*"))
     assert "THE REPORT" not in out
+
+
+@pytest.mark.parametrize("per,length", [(1, 2500), (4.5, 1500), (6, 1000)])      # 15,300 s for training
+def test_launcher_chooses_one_length_for_both(night, per, length):
+    rc, out, calls = night.run(PER=per)
+    assert rc == 0 and f"GO2ZERO LENGTH {length} updates for both arms" in out, out
+    run = next(night.root.glob("go2_zero_run_*"))
+    assert [len((run / f"{a}_imagination.jsonl").read_text().splitlines()) for a in ev.ARMS] == [length] * 2
+    assert sum("e1_train.py" in c for c in calls) == 3                                 # no restart
+    model = next(c for c in calls if "eval.py model" in c)
+    assert all(f"--walker={a}_{length - k}=" in model for a in ev.ARMS for k in (100, 50, 1))
+
+
+def test_a_timing_test_does_not_use_the_night(night):
+    rc, out, _ = night.run(PER=9)
+    assert rc == 3 and "GO2ZERO TIMING TEST ONLY" in out and "LENGTH" not in out
+    rc, out, _ = night.run()
+    assert rc == 2 and "a new approval is needed" in out
+    rc, out, _ = night.run(APPROVAL="second stand-in")
+    assert rc == 0, out
+    assert night.run(APPROVAL="third stand-in")[0] == 2                                # the night is used now

@@ -331,6 +331,7 @@ class ModelBasedExperiment:
             max_iterations=max_iterations,
             export_dir=export_dir,
             recorder=recorder,
+            stop_file=getattr(args_cli, "stop_file", None),
             )
         policy_training.current_learning_iteration = self.policy_learning_iteration
         policy_training.learn()
