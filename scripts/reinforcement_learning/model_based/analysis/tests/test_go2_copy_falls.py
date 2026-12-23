@@ -88,6 +88,12 @@ def world(run, tmp_path):  # noqa: F811
         outs[rel] = sha(mixed / rel)
     for st in ("retrain", "prepare"):
         write(mixed / f"status/{st}.json", dict(state="done", outputs=outs))
+    old_argv, sys.argv = sys.argv, ["x", "--data", str(pool / "segments"), "--startup-segments", str(pool / "startup.json"), "--norm", man["inputs"]["t16_norm"]["path"],
+                                    "--init", man["inputs"]["h24_model"]["path"], "--output", str(tmp_path / "ref/wm.pt"), "--forecast", "24", "--iterations", "5",
+                                    "--num-mini-batches", "4", "--mini-batch-size", "64", "--lr", "1e-4", "--seed", "3", "--device", "cpu", "--draws-only"]
+    hp.main()
+    sys.argv = old_argv
+    write(run / "refit/r1/wm.pt.pilot.json", (tmp_path / "ref/wm.pt.pilot.json").read_text())
     return dict(run=run, pool=pool, tmp=tmp_path, man=man, mixed=mixed,
                 old={n: (str(fake_go2_wm(tmp_path / f"{n}.pt", ID, seed=30 + i)), sha(tmp_path / f"{n}.pt")) for i, n in enumerate(("T16", "H8"))})
 
@@ -134,7 +140,25 @@ def test_a3_counts_and_total_check(world, tmp_path, monkeypatch, capsys):
     man = json.loads((world["pool"] / "manifest.json").read_text())
     assert t["falls"] == man["sources"]["f100k1"]["counts"]["training_falls"] and t[">=82"] == want["nominal"][1]
     assert n[2] + x[2] > 0 and j["share_40_55"] == pytest.approx((n[2] + x[2]) / (n[0] + x[0]))
-    assert f"hole 2 is {'IMPORTANT' if j['share_40_55'] >= 0.05 else 'small'}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"hole 2 is {'IMPORTANT' if j['share_40_55'] >= 0.05 else 'small'}" in out and "came back" in out and "model_50" not in out.split("B2 falls")[1]
+    # B2 against the recordings: steps after the start of every fall = the fall row + 1 (env 9 starts at step 40)
+    steps = {}
+    for x in cf.pool_sources(world["pool"]):
+        ends = ENDS if x["tag"] != "o1" else {(k + 1) % 9 if k < 9 else 9: r for k, r in ENDS.items()}
+        steps[x["tag"]] = sorted(r + 1 if k < 9 else 40 + r for k, r in ends.items())
+    for f, tags in (("nominal", ["f100k1"]), ("x0.30", ["f030k1", "o1"])):
+        c = j["steps"][f"{f}, ALL"]
+        assert {b: c[b]["recorded"] + c[b]["withheld"] for b in c} == {b[2]: sum(b[0] <= v <= b[1] for t in tags for v in steps[t]) for b in cf.STEP_BINS}
+        assert sum(v["recorded"] for v in c.values()) == want[f][0]
+        for v in c.values():
+            assert v["today"][:1] == v["T23 refit 1"][:1] and v["closed"][0] == v["3w"][0] >= v["today"][0] and all(v[k][1] <= v[k][0] for k in j["fits"])
+        assert all(c[b]["closed"][0] == c[b]["recorded"] for b in ("39-50", "51-54"))
+    hole = [c[b] for c in (j["steps"]["nominal, ALL"], j["steps"]["x0.30, ALL"]) for b in ("39-50", "51-54")]
+    assert sum(c["recorded"] for c in hole) > 0 == sum(c["today"][0] for c in hole)
+    ref = world["run"] / "refit/r1/wm.pt.pilot.json"
+    write(ref, dict(json.loads(ref.read_text()), draws_sha256="0"))
+    assert cf.main(args + [str(tmp_path / "o2")]) == 3 and "do not come back" in capsys.readouterr().out
 
 
 def test_paths_of_the_kept_back_data_are_refused(tmp_path, capsys):
@@ -161,10 +185,14 @@ def test_readings():
     assert cf.reading(c(0.7), c(0.2)) == "UNCLEAR" and cf.reading(none, none) == "NO FALLS"
     for wrong in (c(1.5), c(1.0, err=0.9)):                                  # tips too much; tips on average but on the wrong falls
         assert cf.reading(wrong, c(0.5)) == "TIPS, BUT NOT LIKE THE RECORDING"
-        assert cf.memory_reading(wrong, [dict(state_loss=2.0)] * 4) == "UNCLEAR"
-    flat, fall = [dict(state_loss=v) for v in (9, 3, 2, 2)], [dict(state_loss=v) for v in (9, 6, 4, 3)]
-    assert cf.memory_reading(c(0.8), fall).startswith("MODEL TYPE CAN") and cf.memory_reading(c(0.7), flat) == "UNCLEAR"
-    assert cf.memory_reading(c(0.3), flat).startswith("TRAINING RULE FIRST") and cf.memory_reading(c(0.3), fall).startswith("NOT FINISHED")
+        assert not cf.copies(wrong)
+    pair = lambda t, k: dict(today=t, closed=k)
+    read = lambda t, k, ot=0.1, ok=0.1: cf.b1_reading(pair(c(t), c(k)), pair(c(ot), c(ok)))[0]
+    assert read(0.5, 0.64) == "1" and read(0.5, 0.85) == "2" and read(0.79, 0.8) == "2" and read(0.8, 0.9, 0.79, 0.1) == "3"
+    assert read(0.8, 0.9, 0.85, 0.1) == read(0.9, 0.5) == read(0.7, 0.7) == read(0.5, 0.7) == "4"
+    assert cf.b1_reading(pair(c(0.5), c(0.9, err=0.9)), pair(c(0.1), c(0.1)))[0] == "4" and cf.b1_reading(pair(none, none), pair(none, none))[0] == "4"
+    assert cf.b1_reading(pair(c(0.9), c(0.9)), pair(none, none))[0] == "4"
+    assert cf.still_falling([dict(state_loss=v) for v in (9, 6, 4, 3)]) and not cf.still_falling([dict(state_loss=v) for v in (9, 3, 2, 2)])
     assert cf.worst_gap({"a": [1.0, None]}, {"a": [1.0, None]})[0] == 0 and cf.worst_gap({"a": 2.0}, {"a": 2.2})[0] == pytest.approx(0.2 / 2.2)
     with pytest.raises(cf.Gate, match="other entries"):
         cf.worst_gap({"a": 1.0}, {"b": 1.0})
@@ -182,7 +210,9 @@ def tools(world, monkeypatch):
     return hr, sc, t24, t25
 
 
-def test_a1_self_check_and_table(world, tools, tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def old_t26(world, tools, tmp_path, monkeypatch):
+    """T25's score and T26's result for the fake models, written by T26's own main; the arguments that read them."""
     hr, sc, t24, t25 = tools
     nom = tmp_path / "nom"
     for k, (_, p) in enumerate(sc.NOMINAL):
@@ -207,7 +237,13 @@ def test_a1_self_check_and_table(world, tools, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cf, "OLD", world["old"])
     monkeypatch.setattr(cf, "MIXED", [("Mixed 1", str(world["mixed"]), 1)])
     monkeypatch.setattr(cf, "FALLS", {"nominal": counts(world["pool"], ["f100k1"])[:2], "x0.30": counts(world["pool"], ["f030k1", "o1"])[:2]})
-    args = ["a1", "--run", str(world["run"]), "--fits", str(tmp_path), "--score", str(sp), "--nominal", str(nom), "--tools", str(TOOLS)]
+    return SimpleNamespace(args=["--run", str(world["run"]), "--fits", str(tmp_path), "--score", str(sp), "--nominal", str(nom), "--tools", str(TOOLS)],
+                           t26=t26, sp=sp, score=score, M=M, norm=norm)
+
+
+def test_a1_self_check_and_table(world, tools, old_t26, tmp_path, capsys):
+    hr, sc, t24, t25 = tools
+    args, t26, sp, score, M, norm = ["a1", *old_t26.args], old_t26.t26, old_t26.sp, old_t26.score, old_t26.M, old_t26.norm
     capsys.readouterr()
     assert cf.main(args + ["--t26", str(t26), "--out", str(tmp_path / "o")]) == 0
     screen = capsys.readouterr().out
@@ -232,6 +268,12 @@ def test_a1_self_check_and_table(world, tools, tmp_path, monkeypatch, capsys):
             assert c["missed"] == pytest.approx(np.mean(st["missed_last11"]))
             assert c["err8"] == pytest.approx(s[40]["h"][8]["rmse"] / s[40]["h"][8]["pers"])
     assert sum(j["results"]["H24"]["nominal"][s]["all"]["n"] for s in ("training", "withheld")) == 4       # env 6: 82 recorded rows
+    # B3: the short falls are the ones that the old replay leaves out, and a fall is in one bin only
+    assert "B3 short episodes, nominal floor, training falls" in screen
+    for split, held in (("training", False), ("withheld", True)):
+        b = j["short"]["H24"]["nominal"][split]
+        assert b["all"]["n"] + b["too_short"] == sum(ep.kind == "fall" and ep.held == held and ep.L < 82 for ep in eps)
+        assert sum(c["n"] for c in b["steps"].values()) == b["all"]["n"]
     # the block-1 batch: only A11 was trained on it, and it never enters the pooled row
     b = {n: j["results"][n]["x0.30"]["training"]["walkers"]["policy_9 policy"] for n in j["models"]}
     assert {n for n, c in b.items() if c["trained_on"]} == {"A11"} and b["A11"]["n"] > 0
@@ -260,32 +302,101 @@ def test_a1_self_check_and_table(world, tools, tmp_path, monkeypatch, capsys):
     assert "same withheld episodes: ['Mixed 1']" in capsys.readouterr().out
 
 
-def test_memory_pool_fit_and_score(world, tools, tmp_path, monkeypatch, capsys):
-    base = ["--run", str(world["run"]), "--fits", str(tmp_path), "--tools", str(TOOLS)]
-    m = tmp_path / "mem"
-    assert cf.main(["pool", *base, "--falls", "99", "--out", str(m)]) == 1 and not m.exists()
-    assert cf.main(["pool", *base, "--falls", "3", "--out", str(m)]) == 0
+@pytest.mark.parametrize("kind", ["long", "short"])
+def test_copy_pool_fits_and_score(world, tools, old_t26, tmp_path, monkeypatch, capsys, kind):
+    base, m = old_t26.args, tmp_path / "mem"
+    pool = ["pool", *base, "--t26", str(old_t26.t26), "--kind", kind, "--out", str(m)]
+    assert cf.main([*pool, "--falls", "99"]) == 1 and not m.exists()
+    if kind == "long":
+        bad = json.loads(old_t26.t26.read_text())
+        bad["results"]["A11"]["x0.30"]["fall"]["40"]["h"]["8"]["e"] += 0.01
+        b26 = str(write(tmp_path / "bad26.json", bad))
+        assert cf.main([*(b26 if x == str(old_t26.t26) else x for x in pool), "--falls", "2"]) == 3 and not m.exists()
+    else:
+        monkeypatch.setattr(cf, "self_check", lambda *a: dict(ok=True, worst_gap=0.0))
+    assert cf.main([*pool, "--falls", "2", "--other", "1"]) == 0                    # the old T26 numbers came back first
     rec = json.loads((m / "pool.json").read_text())
-    assert len(rec["names"]) == 3 and rec["walkers"] == {"model_50 model_": 3}
+    assert len(rec["names"]) == 2 and len(rec["other"]) == 1 and not set(rec["other"]) & set(rec["names"]) and rec["kind"] == kind
     for n in rec["names"]:
         a, b = ((d / "segments" / f"{n}.csv").read_text().splitlines() for d in (world["pool"], m))
-        assert b == (a if n == rec["whole"] else a[-82:]) and float(b[-1].split(",")[-1]) == 1
-    assert json.loads((m / "startup.json").read_text())["segments"] == [rec["whole"]]
-    monkeypatch.setattr(sys, "argv", ["x", "--data", str(m / "segments"), "--startup-segments", str(m / "startup.json"), "--norm", rec["norm"], "--init",
-                                     rec["h24"], "--output", str(m / "wm.pt"), "--forecast", "24", "--iterations", "2", "--num-mini-batches", "1",
-                                     "--mini-batch-size", "4", "--lr", "1e-3", "--seed", "5", "--log-interval", "1", "--device", "cpu"])
-    hp.main()
-    score = ["memory", *base, "--memory", str(m), "--wm", str(m / "wm.pt"), "--out"]
+        assert b == (a if n == rec["whole"] or kind == "short" else a[-82:]) and float(b[-1].split(",")[-1]) == 1
+    if kind == "short":
+        assert all(len((m / "segments" / f"{n}.csv").read_text().splitlines()) < 83 for n in rec["names"])
+    wms = []
+    for arm in ("today", "closed"):
+        monkeypatch.setattr(sys, "argv", ["x", "--data", str(m / "segments"), "--startup-segments", str(m / "startup.json"), "--norm", rec["norm"], "--init",
+                                         rec["h24"], "--output", str(tmp_path / arm / "wm.pt"), "--forecast", "24", "--iterations", "2" if kind == "long" else "8", "--num-mini-batches", "2",      # most short windows are startup windows, equal in both
+                                        
+                                         "--mini-batch-size", "4", "--lr", "1e-3", "--seed", "5", "--log-interval", "1", "--device", "cpu", *cf.options(arm)])
+        hp.main()
+        wms.append(f"{arm}={tmp_path / arm / 'wm.pt'}")
+    score = ["copy", *base, "--copy-pool", str(m), "--wm", *wms, "--out"]
     capsys.readouterr()
     assert cf.main(score + [str(tmp_path / "s")]) == 0
-    j = json.loads((tmp_path / "s/memory.json").read_text())
-    n = {g: c["n"] for g, c in j["results"]["memory"].items()}
-    assert n["same falls"] == 3 and sum(n.values()) == 4
-    assert j["results"]["H24"]["same falls"]["kept"] != j["results"]["memory"]["same falls"]["kept"]
-    assert "MEMORY READING" in capsys.readouterr().out
-    p = json.loads((m / "wm.pt.pilot.json").read_text())
-    write(m / "wm.pt.pilot.json", dict(p, init_sha256="0" * 64))
+    out = capsys.readouterr().out
+    assert cf.RULE in out and ("B1 READING: " if kind == "long" else "description only") in out
+    r = json.loads((tmp_path / "s/copy.json").read_text())["results"]
+    assert {g: c["today"]["n"] for g, c in r.items()}["same falls"] == 2 and r["other falls"]["closed"]["n"] == 1
+    k = {n: c["kept"]["40"]["8"] for n, c in r["same falls"].items()}
+    assert len(set(k.values())) == 3                                               # H24, today and closed are three models
+    swapped = [*score[:-3], f"today={tmp_path / 'closed/wm.pt'}", f"closed={tmp_path / 'today/wm.pt'}", "--out", str(tmp_path / "s2")]
+    assert cf.main(swapped) == 1 and "not the two versions" in capsys.readouterr().out
+    f = tmp_path / "today/wm.pt.pilot.json"
+    write(f, dict(json.loads(f.read_text()), init_sha256="0" * 64))
     assert cf.main(score + [str(tmp_path / "s2")]) == 1 and "was not trained from H24" in capsys.readouterr().out
+
+
+def test_drawn_states_give_different_futures_from_one_start(world, tools):
+    """Order A6: with the average fed back, one start has one future per head; with drawn states it has many. T26's gate still holds."""
+    hr, sc, t24, t25 = tools
+    path = world["man"]["inputs"]["t16_norm"]["path"]
+    sds, norm = cf.load_models({"a": t25["H24"], "b": t25["H24"]}, path, t24)
+    hp.open_spread(sds["b"], 0.5)
+    eps = cf.load_source(cf.pool_sources(world["pool"])[0], norm)[0]
+    i = max(range(len(eps)), key=lambda k: eps[k].L)
+    one = [(i, 60)] * 4                                                             # four times the same start
+    mean = hr.rollout(sds["a"], eps, one, 0, 8, t24.H)
+    assert np.allclose(mean, mean[:1], atol=1e-5)
+    drawn = hr.rollout(cf.draw_states(sds["b"]), eps, one, 0, 8, t24.H)
+    tilt = lambda X: np.unique(np.round(X[:, 0, 7, 6:9], 5), axis=0)
+    assert len(tilt(mean)) == 1 and len(tilt(drawn)) == 4
+    assert np.array_equal(drawn, hr.rollout(sds["b"], eps, one, 0, 8, t24.H))
+    hr.rollouts(sds["b"], eps, one, t24.H, t24.W)                                   # raises Gate if the recorded prefix differs
+
+
+def test_short_falls_known_shares_and_rows(world, tools, monkeypatch):
+    """Exact stand-in model: all of the tipping is kept, from the right history (the reset row included), for every short fall."""
+    hr, sc, t24, _ = tools
+    import go2_g0_replay as rp
+    norm = cf.raw_norm(world["man"]["inputs"]["t16_norm"]["path"])
+    x = cf.pool_sources(world["pool"])[0]
+    eps = cf.load_source(x, norm)[0]
+    short = [ep for held in (False, True) for ep in cf.short_ends(eps, held)[0]]
+    lost = sum(cf.short_ends(eps, held)[1] for held in (False, True))
+    assert sorted(ep.step for ep in short) == [29, 44, 51, 70] and lost == 1          # env 9 starts at step 40 with 36 rows: 18 before the forecast
+    segs = {n: d for n, _, d, _ in F.read_segments(world["pool"] / "segments", 45, 12, 0, 8, 1)[0]}
+    for ep in short:
+        if not ep.held:                                                             # identity normalizer: the training segment, bit for bit
+            d = segs[cf.segment_name(x["tag"], ep)]
+            assert np.array_equal(ep.full.S, d[:, :45]) and np.array_equal(ep.full.A, d[:, 45:57])
+    rest = [c for c in range(45) if not 6 <= c < 9]
+    row = {ep.full.S[r][rest].tobytes(): (ep, r) for ep in short for r in range(ep.rows)}
+    for exact, kept in ((True, 1), (False, 0)):
+        def all_heads(sd, xs, xa):
+            xs, xa = xs.numpy(), xa.numpy()
+            mean = xs[:, -1].copy()
+            for b in range(len(xs)):
+                ep, r = row[xs[b, -1][rest].tobytes()]
+                assert np.array_equal(xa[b], ep.full.A[r + 2 - len(xa[b]):r + 2]) and (len(xs[b]) == 1 or len(xs[b]) == r + 1)
+                mean[b, rest] = ep.full.S[r + 1][rest]
+                if exact:
+                    mean[b, 6:9] = ep.full.S[r + 1][6:9]
+            return torch.from_numpy(mean).expand(5, -1, -1), None
+        monkeypatch.setattr(rp, "all_heads", all_heads)
+        parts = [cf.short_arrays(SimpleNamespace(state_heads=range(5), reset=lambda: None), short, norm, hr)]
+        c = cf.short_cell(parts)
+        assert c["n"] == 4 and all(c["kept"][t][h] == pytest.approx(kept, abs=1e-5) for t in (40, 50) for h in cf.SHORT_HS)
+        assert [cf.short_cell(parts, *b[:2])["n"] for b in cf.STEP_BINS] == [0, 1, 1, 1, 1, 0]
 
 
 def test_known_models_give_known_shares(world, tools, monkeypatch):
@@ -326,19 +437,20 @@ def test_known_models_give_known_shares(world, tools, monkeypatch):
         assert c["kept8_ci"] == pytest.approx([kept] * 2, abs=1e-6)
 
 
-def test_memory_pool_is_the_tested_rows_and_holds_no_withheld_row(world, tools, tmp_path):
+def test_memory_pool_is_the_tested_rows_and_holds_no_withheld_row(world, tools, tmp_path, monkeypatch):
     hr, sc, t24, _ = tools
     m = tmp_path / "mem"
-    assert cf.main(["pool", "--run", str(world["run"]), "--fits", str(tmp_path), "--tools", str(TOOLS), "--falls", "3", "--out", str(m)]) == 0
+    monkeypatch.setattr(cf, "self_check", lambda *a: dict(ok=True, worst_gap=0.0))
+    assert cf.main(["pool", "--run", str(world["run"]), "--fits", str(tmp_path), "--tools", str(TOOLS), "--t26", "x", "--falls", "3", "--other", "1", "--out", str(m)]) == 0
     norm = cf.raw_norm(world["man"]["inputs"]["t16_norm"]["path"])             # identity: recorded rows come back bit for bit
-    falls = {x["name"]: x for x in cf.nominal_falls(SimpleNamespace(pool=world["pool"]), norm, t24)}
+    falls = {x["name"]: x for x in cf.nominal_falls(SimpleNamespace(pool=world["pool"]), norm, t24, "long")}
     segs = F.read_segments(m / "segments", 45, 12, 0, 8, 1)[0]
     assert len(segs) == 3
     for name, _, data, _ in segs:
         x = falls[name]
-        i, last = x["end"]
+        last = x["ep"].L - 1
         first = last - t24.W + 1 - t24.H                                    # the replay's first history row
-        assert not x["held"] and np.array_equal(data[-82:, :45], x["eps"][i].S[first:last + 1])
-        assert np.array_equal(data[-82:, 45:57], x["eps"][i].A[first:last + 1]) and data[-1, -1] == 1 and not data[:-1, -1].any()
+        assert not x["held"] and np.array_equal(data[-82:, :45], x["ep"].S[first:last + 1])
+        assert np.array_equal(data[-82:, 45:57], x["ep"].A[first:last + 1]) and data[-1, -1] == 1 and not data[:-1, -1].any()
     held = {r.tobytes() for s in cf.pool_sources(world["pool"]) for ep in cf.load_source(s, norm)[0] if ep.held for r in ep.S}
     assert held and not held & {r.tobytes() for _, _, data, _ in segs for r in np.ascontiguousarray(data[:, :45])}
