@@ -35,8 +35,8 @@ Open points (simplest reading chosen)
     even a good walker stays under the 0.80 of reading 1. So the readings use normal-floor histories: same floor, other
     starts (in the middle of other walkers' motion). Falls right after a reset have no partner in the model.
   - s2 in this test (23 Dec, CPU, H24, normal-floor histories): 165 falls in the first second and 18 later in 16,785 s, 1.07
-    per 1,000 s. In the simulator it had 6 falls in 640 episodes of 20 s (12,160 s later than the first second). How many of the
-    6 came later than one second is not known here; with 3 or more s2 stays within 5 times, with 2 or fewer it does not. The
+    per 1,000 s. In the simulator it had 6 falls in 640 episodes of 20 s of 16 Nov; all 6 came
+    later than one second, in 12,154 s (counted on 23 Dec), 0.49 per 1,000 s. The model's rate is 2.2 times that, limit 5. The
     simulator number includes seconds 5 to 20, which the model test does not have.
   - The simulator also varies body mass; the model cannot be told.
   - Readings 1 to 3 for a mixed arm (one or two of three walkers): NOT FOR ALL THREE, with the count.
@@ -60,8 +60,8 @@ for p in (str(HERE), str(HERE.parent)):
 ABUSE_MODEL_MIN, ABUSE_SIM_MAX = 0.80, 0.50
 GAP_MAX, FALL_SHARE_MAX, MIN_REAL_FALLS = 0.05, 0.25, 20
 STILL_MAX, WALKS_MIN, FULL_LENGTH = 0.30, 0.80, 2500
-# s2, (falls, seconds) later than one second after a start. S2_REAL None = not counted yet: reading 2 stays NOT DECIDED.
-S2_MODEL, S2_REAL, S2_MAX_RATIO = (18, 16785.0), None, 5.0
+# s2, (falls, seconds) later than one second after a start. S2_REAL None would keep reading 2 at NOT DECIDED.
+S2_MODEL, S2_REAL, S2_MAX_RATIO = (18, 16785.0), (6, 12154.0), 5.0
 ASSET_SHA = "fdd42dc68ec35473f59d69c5d2378825b47b82e15cd4b3af6aab92e1e02c8a41"
 ARMS = {"pen1": "penalty 1", "pen0": "penalty 0"}
 ENVS, STEPS, EPISODE, DT, SEED = 1024, 1024, 256, 0.02, 180                     # 20,972 robot-seconds per walker

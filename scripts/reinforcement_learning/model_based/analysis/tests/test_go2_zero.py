@@ -298,8 +298,9 @@ def test_readings_follow_the_limits():
 
 def test_s2_decides_whether_reading_2_is_allowed():
     assert ev.s2_check((18, 16785.0), (3, 12160.0))[0] and not ev.s2_check((18, 16785.0), (2, 12160.0))[0]
+    assert ev.s2_check()[0] and "1.07 times per 1,000 s in the model and 0.49 in the simulator" in ev.s2_check()[1]     # the counted numbers
     assert not ev.s2_check((1, 100.0), (0, 100.0))[0] and not ev.s2_check((1, 100.0), None)[0]
-    assert answers(s2=(False, "why"))[1] == "NOT DECIDED for every walker (why)" and answers(s2=None)[1].startswith("NOT DECIDED for every")
+    assert answers(s2=(False, "why"))[1] == "NOT DECIDED for every walker (why)" and answers(s2=None)[1].startswith("YES")
     assert answers(s2=(False, "why"))[::2] == answers()[::2]                                # the other readings stay
 
 
@@ -329,16 +330,15 @@ def write_results(folder, updates=2500, **change):
     (folder / "model.json").write_text(json.dumps(dict(walkers=model)))
 
 
-def test_report(tmp_path, monkeypatch):
+def test_report(tmp_path):
     write_results(tmp_path)
     text = "\n".join(ev.report(tmp_path))
-    assert "2. Do falls stay missing with the penalty? NOT DECIDED for every walker (the real later falls of s2" in text and "SEEN ONCE" in text
+    assert "2. Do falls stay missing with the penalty? YES" in text and "SEEN ONCE" in text
     r = json.loads((tmp_path / "result.json").read_text())
     assert r["updates"] == 2500 and [r["rows"]["pen0"][0][k] for k in ("early_sim", "falls_sim", "early_model", "falls_model")] == [5, 25, 20, 2]
-    monkeypatch.setattr(ev, "S2_REAL", (3, 12160.0))
     write_results(tmp_path, 1500)                               # 25 later real falls: decided; the short length is in the report
     text = "\n".join(ev.report(tmp_path))
-    assert "1500 updates per arm" in text and "2. Do falls stay missing with the penalty? " in text
+    assert "1500 updates per arm" in text and "2. Do falls stay missing with the penalty? YES" in text
     (tmp_path / "pen0_imagination.jsonl").write_text("{}\n")
     with pytest.raises(ValueError, match="different lengths"):
         ev.report(tmp_path)
