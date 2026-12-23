@@ -1,5 +1,5 @@
 {
- "doc": "Go2 walkers by training lineage and the recordings that each world model was fitted or stop-calibrated on. parent = the walker whose weights PPO started from; null = from scratch. Family = the last ancestor. run-log:N and every-attempt:N are line numbers of 23 Dec 2026 in the project records. recorded_falls = falls in pre-reset recordings by recording seed (null: not counted in the records); a walker without it has no such recording listed. falls = evaluation counts (x0.30 / nominal, 12,800 s per policy) unless stated. candidate: from-scratch walker that walks and could give a new family (its checkpoint file was not checked). Add every new walker (with checkpoint_sha256) and every new model here before building the sets.",
+ "doc": "Go2 walkers by training lineage and the recordings that each world model was fitted or stop-calibrated on. parent = the walker whose weights PPO started from; null = from scratch. Family = the last ancestor. run-log:N and every-attempt:N are line numbers of 23 Dec 2026 in the project records. recorded_falls = falls in pre-reset recordings by recording seed (null: not counted in the records); a walker without it has no such recording listed. falls = evaluation counts (x0.30 / nominal, 12,800 s per policy) unless stated. candidate: from-scratch walker that walks and could give a new family (files with a checkpoint_sha256 were found on the workstation on 23 Dec 2026). Add every new walker (with checkpoint_sha256) and every new model here before building the sets.",
  "walkers": {
   "s2": {
    "checkpoint_sha256": "bb9d12414f46",
@@ -16,11 +16,13 @@
    "note": "start of every Go2 walker trained in imagination"
   },
   "unitree_s1": {
+   "checkpoint_sha256": "0d834e20f825",
    "source": "run-log:141",
    "falls": "3 in 640 episodes, nominal",
    "candidate": true
   },
   "start_vel": {
+   "checkpoint_sha256": "82dad4a8f0e5",
    "source": "run-log:117",
    "falls": "29 in 642 episodes, nominal",
    "candidate": true
@@ -32,11 +34,13 @@
    "note": "policy has no speed input; stands still at 0.1-0.3 m/s"
   },
   "gait_s1": {
+   "checkpoint_sha256": "5547e5ff01c4",
    "source": "run-log:126",
    "falls": "1 in 640 episodes, nominal",
    "candidate": true
   },
   "gait_s2": {
+   "checkpoint_sha256": "f70669a98b71",
    "source": "run-log:126",
    "falls": "6 in 640 episodes, nominal",
    "candidate": true
