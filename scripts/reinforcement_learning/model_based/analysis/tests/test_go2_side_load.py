@@ -21,24 +21,57 @@ def cloud(points, mass):
     return mass.sum(), c, (mass[:, None, None] * ((d ** 2).sum(1)[:, None, None] * np.eye(3) - d[:, :, None] * d[:, None])).sum(0)
 
 
-class View:
-    """PhysX stand-in: keeps principal inertias and the pose of the principal axes, answers in `frame` axes."""
+def px_diagonalize(m):
+    """PxDiagonalize of PhysX 5.6.1 (PxMathUtils.cpp): Jacobi from the identity. A diagonal input keeps its order."""
+    from scipy.spatial.transform import Rotation
+    q = Rotation.identity()
+    for _ in range(24):
+        axes = q.as_matrix()
+        d = axes.T @ m @ axes
+        d0, d1, d2 = abs(d[1, 2]), abs(d[0, 2]), abs(d[0, 1])
+        a = 0 if d0 > d1 and d0 > d2 else 1 if d1 > d2 else 2
+        a1, a2 = (a + 1) % 3, (a + 2) % 3
+        if abs(d[a1, a1] - d[a2, a2]) >= 2e6 * abs(2 * d[a1, a2]):
+            break
+        w = (d[a1, a1] - d[a2, a2]) / (2 * d[a1, a2])
+        h = 1 / np.sqrt((1 / (abs(w) + np.sqrt(w * w + 1))) ** 2 + 1)
+        r = np.zeros(4)
+        r[a], r[3] = np.sqrt((1 - h) / 2) * (1 if w >= 0 else -1), np.sqrt((1 + h) / 2)
+        q = q * Rotation.from_quat(r)
+    return np.diag(d), q.as_quat()
 
-    def __init__(self, n, frame, bodies=3, seed=0):
+
+class View:
+    """PhysX stand-in: keeps principal inertias and the pose of the principal axes, answers in `frame` axes.
+
+    keeps_axes=False: `set_inertias` throws the axes away, as the installed omni.physx.tensors 107.3.18 does.
+    stale=True: the engine turns the body when the axes change (what a lost GPU update would do)."""
+
+    def __init__(self, n, frame, bodies=3, seed=0, keeps_axes=False, stale=False):
         rng, self.frame = np.random.default_rng(seed), frame
         self.m = rng.uniform(1, 8, (n, bodies))
         self.c = rng.uniform(-.03, .03, (n, bodies, 3))
-        self.d = np.zeros((n, bodies, 3))
-        self.q = np.zeros((n, bodies, 4))
+        self.d, self.q = np.zeros((n, bodies, 3)), np.zeros((n, bodies, 4))
         self._store(np.array([[cloud(rng.uniform(-.2, .2, (6, 3)), rng.uniform(.5, 1, 6))[2] for _ in range(bodies)]
-                              for _ in range(n)]))
-        self.drop_offdiagonal = False
+                              for _ in range(n)]), True)
+        self.keeps_axes, self.stale, self.root = keeps_axes, stale, np.tile([0., 0, 0, 1], (n, 1))
 
-    def _store(self, inertia):
-        from scipy.spatial.transform import Rotation
-        self.d, axes = np.linalg.eigh(inertia)
-        axes = axes * np.linalg.det(axes)[..., None, None]
-        self.q = Rotation.from_matrix(axes.reshape(-1, 3, 3)).as_quat().reshape(self.q.shape)
+    def _store(self, inertia, axes):
+        for k in np.ndindex(*self.m.shape):
+            self.d[k], q = px_diagonalize(inertia[k])
+            if axes:
+                self.q[k] = q
+
+    def get_root_transforms(self):
+        return self._t(np.concatenate([np.zeros((len(self.m), 3)), self.root], -1))
+
+    def get_root_velocities(self):
+        return torch.zeros(len(self.m), 6)
+
+    def step(self, render):
+        assert not render
+        if self.stale:
+            self.root = self.q[:, 0].copy()
 
     def _axes(self):
         return sl.rotation(self.q.reshape(-1, 4)).reshape(*self.m.shape, 3, 3)
@@ -67,17 +100,17 @@ class View:
 
     def set_inertias(self, v, ids):
         inertia = v.double().numpy().reshape(*self.m.shape, 3, 3)
-        if self.drop_offdiagonal:
-            inertia = inertia * np.eye(3)
-        if self.frame == "com":
-            R = self._axes()
-            inertia = R @ inertia @ R.swapaxes(-1, -2)
-        self._store(inertia)
+        old = self.q.copy()
+        self._store(inertia, self.keeps_axes)
+        if self.frame == "com" and self.keeps_axes:                            # new axes inside the old ones
+            from scipy.spatial.transform import Rotation
+            self.q = (Rotation.from_quat(old.reshape(-1, 4)) * Rotation.from_quat(self.q.reshape(-1, 4))).as_quat().reshape(old.shape)
 
 
-def environment(frame="body", n=40, startup=("add_base_mass", "side_load")):
-    robot = NS(root_physx_view=View(n, frame), find_bodies=lambda name: ([0], ["base"]))
-    env = NS(scene=dict(robot=robot), event_manager=NS(active_terms={"startup": list(startup)}), common_step_counter=0)
+def environment(frame="body", n=40, startup=("add_base_mass", "side_load"), **view):
+    robot = NS(root_physx_view=View(n, frame, **view), find_bodies=lambda name: ([0], ["base"]))
+    env = NS(scene=dict(robot=robot), event_manager=NS(active_terms={"startup": list(startup)}), common_step_counter=0,
+             sim=NS(step=robot.root_physx_view.step), physics_dt=0.005)
     env._reset_idx = lambda ids: None
     return env, robot
 
@@ -92,19 +125,22 @@ def test_point_load_equals_a_cloud_with_one_more_point():
         np.testing.assert_allclose(g[0], w, atol=1e-12)
 
 
+@pytest.mark.parametrize("load", [3.0, 6.0])
+@pytest.mark.parametrize("keeps_axes", [False, True])
 @pytest.mark.parametrize("frame", ["body", "com"])
-def test_load_is_added_to_the_mass_of_each_robot_and_read_back(frame):
-    env, robot = environment(frame)
+def test_load_is_added_to_the_mass_of_each_robot_and_read_back(frame, keeps_axes, load):
+    env, robot = environment(frame, keeps_axes=keeps_axes)
     view = robot.root_physx_view
-    m, c, I = view.m.copy(), view.c.copy(), sl.read(robot, 0)["base_inertia"]
-    sl.apply_event(env, None, 2.0, 0.10)
+    m, c, I, others = view.m.copy(), view.c.copy(), sl.read(robot, 0)["base_inertia"], view.get_inertias()[:, 1:]
+    sl.apply_event(env, None, load, 0.10)
     assert env.side_load["frame"] == frame
-    want = sl.with_load(m[:, 0], c[:, 0], I, 2.0, (0, .1, 0))
+    want = sl.with_load(m[:, 0], c[:, 0], I, load, (0, .1, 0))
     now = sl.read(robot, 0)
-    np.testing.assert_allclose(view.m[:, 0], m[:, 0] + 2, atol=1e-5)
+    np.testing.assert_allclose(view.m[:, 0], m[:, 0] + load, atol=1e-5)
     np.testing.assert_allclose(now["coms"][:, 0, :3], want[1], atol=1e-6)
     np.testing.assert_allclose(now["base_inertia"], want[2], atol=1e-6)
     np.testing.assert_allclose(view.m[:, 1:], m[:, 1:], atol=1e-6)
+    np.testing.assert_allclose(view.get_inertias()[:, 1:], others, atol=1e-6)
 
 
 @pytest.mark.parametrize("change", ["mass", "com", "inertia", "other mass", "other inertia", "nan"])
@@ -128,10 +164,53 @@ def test_one_wrong_robot_stops_the_run(change):
         sl.verify(env.side_load, robot, "now")
 
 
-def test_engine_that_ignores_part_of_the_inertia_is_found():
-    env, robot = environment()
-    robot.root_physx_view.drop_offdiagonal = True
-    with pytest.raises(RuntimeError, match="MISMATCH after the load was applied: base_inertia"):
+def go2_base(n=256):
+    """Mass, centre of mass and inertia of the Go2 base as in Unitree's URDF, with the task's random mass of -1 to +3 kg."""
+    m = 6.921 + np.linspace(-1, 3, n)
+    I = np.array([[0.02448, 0.00012166, 0.0014849], [0.00012166, 0.098077, -3.12e-05], [0.0014849, -3.12e-05, 0.107]])
+    return m, np.tile([0.021112, 0, -0.005366], (n, 1)), I * (m / 6.921)[:, None, None]
+
+
+def test_engine_that_loses_the_axes_gives_the_error_of_the_first_night_and_the_new_way_does_not():
+    m, c, I = go2_base()
+    env, robot = environment(n=256, bodies=2)
+    v = robot.root_physx_view
+    v.m[:, 0], v.c[:, 0] = m, c
+    v.d[:, 0], v.q[:, 0] = px_diagonalize(I[0])
+    v.d[:, 0] *= (m / m[0])[:, None]
+    _, _, wanted = sl.with_load(m, c, I, 3.0, (0, .1, 0))
+    raw = v.get_inertias()
+    raw[:, 0] = torch.from_numpy(wanted.reshape(-1, 9))
+    kept = v.d.copy()
+    v.set_inertias(raw, None)                                                  # the old way: the full matrix
+    got = v.get_inertias()[:, 0].double().numpy().reshape(-1, 3, 3)
+    error = np.abs(got - wanted).max((1, 2)) / np.trace(wanted, axis1=1, axis2=2)
+    assert error.max() == pytest.approx(0.0177749, rel=0.002) and error.min() > 0.01
+    v.d = kept
+    sl.apply_event(env, None, 3.0, 0.10)                                       # raises on any difference
+    assert env.side_load["largest_error"]["base_inertia_share"] < 1e-5
+
+
+def test_axes_are_a_proper_rotation_near_the_old_ones_also_with_equal_values():
+    m, c, I = go2_base(9)
+    old = np.array([px_diagonalize(a)[1] for a in I])
+    for kg in (3.0, 6.0):
+        wanted = sl.with_load(m, c, I, kg, (0, .1, 0))[2]
+        values, q = sl.principal(wanted, old)
+        R = sl.rotation(q)
+        np.testing.assert_allclose(np.linalg.det(R), 1)
+        np.testing.assert_allclose(R @ (values[:, :, None] * R.transpose(0, 2, 1)), wanted, atol=1e-9)
+        turned = np.einsum("nji,nji->n", sl.rotation(old), R)
+        assert np.degrees(np.arccos((turned - 1) / 2)).max() < 15
+    ball = np.tile(np.eye(3), (2, 1, 1))
+    values, q = sl.principal(ball, np.tile([0., 0, 0, 1], (2, 1)))
+    np.testing.assert_allclose(values, 1)
+    np.testing.assert_allclose(np.linalg.det(sl.rotation(q)), 1)
+
+
+def test_new_axes_that_turn_the_body_stop_the_run():
+    env, _ = environment(stale=True)
+    with pytest.raises(RuntimeError, match="turned the body"):
         sl.apply_event(env, None, 2.0, 0.10)
 
 

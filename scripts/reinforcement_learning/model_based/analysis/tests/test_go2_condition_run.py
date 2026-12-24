@@ -40,9 +40,12 @@ def runs(tmp_path_factory):
         eval_load=(wrap, "eval", *LOAD, *ev, "--out_csv"), eval_broken=(wrap, "eval", *LOAD, *ev, "--out_csv"),
         eval_curriculum=(wrap, "eval", *ev, "--out_csv"),
         rec_direct=("record_pre_reset_transitions.py", *rec, "--out"), rec_load=(wrap, "record", *LOAD, *rec, "--out"),
-        rec_broken=(wrap, "record", *LOAD, *rec, "--out"))
+        rec_broken=(wrap, "record", *LOAD, *rec, "--out"), rec_reference=(wrap, "record", *rec, "--out"),
+        rec_raise=(wrap, "record", *LOAD, *rec, "--out"), rec_raise_hang=(wrap, "record", *rec, "--out"),
+        eval_raise_hang=(wrap, "eval", *LOAD, *ev, "--out_csv"), rec_reset_hang=(wrap, "record", *LOAD, *rec, "--out"))
     jobs = {k: start(top / k, *v, top / k / ("x.npz" if k.startswith("rec") else "x.csv"),
-                     broken={"broken": "reset", "curriculum": "curriculum"}.get(k.split("_")[1], ""))
+                     broken={"broken": "reset", "curriculum": "curriculum", "raise": "raise", "raise_hang": "raise hang",
+                             "reset_hang": "reset hang"}.get(k.split("_", 1)[1], ""))
             for k, v in plan.items()}
     out = {}
     for k, job in jobs.items():
@@ -90,9 +93,21 @@ def test_recorder_with_a_load_keeps_the_rows_and_adds_the_record(runs):
     assert json.loads((b[0] / "x.json").read_text())["side_load"] == load
 
 
+def test_reference_without_a_load_has_the_same_rows(runs):
+    a, b = runs["rec_direct"], runs["rec_reference"]
+    assert b[2] == 0 and "[condition] EXIT 0" in b[1], b[1][-2000:]
+    with np.load(a[0] / "x.npz") as x, np.load(b[0] / "x.npz") as y:
+        for k in set(x.files) - {"metadata"}:
+            np.testing.assert_array_equal(x[k], y[k])
+        assert json.loads(str(y["metadata"]))["side_load"] is None
+
+
 @pytest.mark.parametrize("name,words", [("eval_broken", "MISMATCH after a reset at step"),
                                         ("rec_broken", "MISMATCH after a reset at step"),
-                                        ("eval_curriculum", "active curriculum")])
+                                        ("eval_curriculum", "active curriculum"),
+                                        ("rec_raise", "made-up failure"), ("rec_raise_hang", "made-up failure"),
+                                        ("eval_raise_hang", "made-up failure"),
+                                        ("rec_reset_hang", "MISMATCH after a reset at step")])
 def test_a_wrong_run_leaves_no_result_and_exits_1(runs, name, words):
     folder, text, code = runs[name]
     assert code == 1 and words in text and "[condition] EXIT 1" in text, text[-2000:]

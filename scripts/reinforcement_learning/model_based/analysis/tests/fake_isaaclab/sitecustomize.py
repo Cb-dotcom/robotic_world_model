@@ -2,6 +2,7 @@
 
 The real recorder and the real fall test then run on a toy environment. Nothing here says anything about physics.
 FAKE_BREAK=reset lets a reset overwrite the mass; FAKE_BREAK=curriculum switches a command curriculum on.
+FAKE_BREAK=raise lets step 50 fail; with `hang` in FAKE_BREAK every close() hangs, as Isaac's did.
 """
 import os
 import sys
@@ -9,7 +10,11 @@ import types
 from types import SimpleNamespace as NS
 
 if os.environ.get("FAKE_ISAACLAB"):
-    BREAK = os.environ.get("FAKE_BREAK")
+    BREAK = os.environ.get("FAKE_BREAK") or ""
+
+    def hang_or(end):
+        import time
+        return (lambda: time.sleep(1000)) if "hang" in BREAK else end
 
     def module(name, **content):
         m = sys.modules[name] = types.ModuleType(name)
@@ -19,7 +24,7 @@ if os.environ.get("FAKE_ISAACLAB"):
 
     class AppLauncher:
         def __init__(self, args):
-            self.app = NS(close=lambda: os._exit(0))              # as the real one: hides the exit code of a crash
+            self.app = NS(close=hang_or(lambda: os._exit(0)))              # as the real one: hides the exit code of a crash
 
         @staticmethod
         def add_app_launcher_args(parser):
@@ -42,13 +47,14 @@ if os.environ.get("FAKE_ISAACLAB"):
         view.set_masses(m, torch.arange(len(m)))
 
     class View:
-        """Keeps masses, centres of mass and body-axes inertias; the axes in get_coms follow the inertia."""
+        """Keeps masses, centre-of-mass poses and principal inertias; set_inertias ignores what is off the diagonal."""
         def __init__(self, n):
             import torch
             self.m, self.c = torch.ones(n, 3), torch.zeros(n, 3, 3)
             self.m[:, 0], self.c[:, 0, 0] = 6.9, 0.02
-            self.i = torch.diag_embed(torch.tensor([0.1, 0.2, 0.3])).expand(n, 3, 3, 3).clone()
-            self.i[:, 0, 0, 2] = self.i[:, 0, 2, 0] = 0.01
+            self.d = torch.tensor([0.1, 0.2, 0.3]).repeat(n, 3, 1)
+            self.q = torch.tensor([0., 0.05, 0., 1.]).repeat(n, 3, 1)
+            self.q /= self.q.norm(dim=-1, keepdim=True)
 
         def get_masses(self):
             return self.m.clone()
@@ -58,24 +64,39 @@ if os.environ.get("FAKE_ISAACLAB"):
 
         def get_coms(self):
             import torch
-            from scipy.spatial.transform import Rotation
-            axes = torch.linalg.eigh(self.i.double())[1]
-            axes = axes * torch.linalg.det(axes)[..., None, None]
-            q = Rotation.from_matrix(axes.reshape(-1, 3, 3).numpy()).as_quat()
-            return torch.cat([self.c, torch.tensor(q, dtype=torch.float32).reshape(*self.c.shape[:2], 4)], -1)
+            return torch.cat([self.c, self.q], -1)
 
         def set_coms(self, v, ids):
-            self.c[ids] = v[ids][..., :3]
+            self.c[ids], self.q[ids] = v[ids][..., :3], v[ids][..., 3:]
+
+        def _axes(self):
+            from scipy.spatial.transform import Rotation
+            import torch
+            return torch.tensor(Rotation.from_quat(self.q.reshape(-1, 4).numpy()).as_matrix(),
+                                dtype=torch.float32).reshape(*self.m.shape, 3, 3)
 
         def get_inertias(self):
-            return self.i.reshape(*self.m.shape, 9).clone()
+            import torch
+            R = self._axes()
+            return (R @ torch.diag_embed(self.d) @ R.mT).reshape(*self.m.shape, 9)
 
         def set_inertias(self, v, ids):
-            self.i[ids] = v[ids].reshape(-1, *self.i.shape[1:])
+            import torch
+            m = v[ids].reshape(-1, *self.m.shape[1:], 3, 3)
+            self.d[ids] = torch.diagonal(m, dim1=-2, dim2=-1)
+
+        def get_root_transforms(self):
+            import torch
+            return torch.tensor([0., 0, 0, 0, 0, 0, 1]).repeat(len(self.m), 1)
+
+        def get_root_velocities(self):
+            import torch
+            return torch.zeros(len(self.m), 6)
 
     class ManagerBasedRLEnv:
         def __init__(self, cfg):
             import torch
+            self.sim, self.physics_dt = NS(step=lambda render: None), 0.005
             self.cfg, self.num_envs, self.device = cfg, cfg.scene.num_envs, "cpu"
             n = self.num_envs
             torch.manual_seed(cfg.seed)
@@ -134,7 +155,7 @@ if os.environ.get("FAKE_ISAACLAB"):
 
         def _reset_idx(self, env_ids):
             self.episode_length_buf[env_ids] = 0
-            if BREAK == "reset" and self.common_step_counter > 0:
+            if "reset" in BREAK and self.common_step_counter > 0:
                 self.scene["robot"].root_physx_view.m[env_ids, 0] = 6.9
             self.extras["log"] = {"Episode_Reward/track_lin_vel_xy_exp": 0.5}
 
@@ -143,6 +164,8 @@ if os.environ.get("FAKE_ISAACLAB"):
             self._reset_idx(torch.arange(self.num_envs))
 
         def step(self, action):
+            if "raise" in BREAK and self.common_step_counter == 50:
+                raise ValueError("made-up failure at step 50")
             self.action_manager.process_action(action)
             self.recorder_manager.record_pre_step()
             self.episode_length_buf += 1
@@ -160,7 +183,7 @@ if os.environ.get("FAKE_ISAACLAB"):
             return self.obs_buf, self.reward_buf, self.reset_buf, dict(self.extras, time_outs=self.reset_time_outs)
 
         def close(self):
-            pass
+            hang_or(lambda: None)()
 
     class Wrapper:
         def __init__(self, env, clip_actions=None):
@@ -194,7 +217,12 @@ if os.environ.get("FAKE_ISAACLAB"):
                     agent = NS(seed=0, class_name="Runner", clip_actions=None, device="cpu", resume=None, load_run=None,
                                load_checkpoint=None, run_name=None, logger=None, experiment_name=None, to_dict=dict)
                     func(cfg, agent)
-                run()
+                try:
+                    run()
+                except Exception:                                 # as hydra: print the error, then exit 1
+                    import traceback
+                    traceback.print_exc()
+                    sys.exit(1)
             return wrapper
         return decorator
 

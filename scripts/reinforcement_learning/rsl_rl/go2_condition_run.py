@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Run the unchanged recorder or the unchanged fall test with a side load and / or with many robots.
 
-  go2_condition_run.py record --side-load-kg 2 <arguments of record_pre_reset_transitions.py>
+  go2_condition_run.py record [--side-load-kg 2] <arguments of record_pre_reset_transitions.py>
   go2_condition_run.py eval [--side-load-kg 2] <arguments of eval_episode_stats.py>
 
 The original script runs from its own file (its hash stays valid) in a child process. Hooks are set right after the
@@ -9,7 +9,7 @@ simulator has started: the load (side_load.py) goes into the environment config,
   record: `side_load` in the metadata of the .npz and in its .json
   eval:   `summary.side_load` and `summary.run` (time, GPU memory, fewest completed episodes of a robot) in *_summary.json
 The parent process checks the files and prints `[condition] EXIT 0` or `EXIT 1`. The simulator can hide the exit code of
-a crash, so trust only this line.
+a crash, so trust only this line. An error ends the child at once, before the simulator is closed: that close can hang.
 
 Fall test sizes: 32, 1024 or 4096 robots, 20 s episodes. --num_steps must cover two full episodes (2,000 steps of 0.02 s).
 Every episode ends after 1,000 steps at the latest, so each robot then completes at least two episodes.
@@ -42,6 +42,7 @@ import runpy
 import subprocess
 import sys
 import time
+import traceback
 
 START = time.time()
 HERE = Path(__file__).resolve().parent
@@ -80,8 +81,6 @@ def parse(argv):
         p.error("record needs --out, eval needs --out_csv")
     if out.suffix != (".npz" if opt.mode == "record" else ".csv"):
         p.error("record writes a .npz file, eval a .csv file")
-    if opt.mode == "record" and not opt.side_load_kg:
-        p.error("no side load: use record_pre_reset_transitions.py itself")
     if opt.mode == "eval":
         need = round(FULL_EPISODES * EPISODE_S / STEP_DT)
         if opt.num_envs not in SIZES:
@@ -119,6 +118,7 @@ def install(opt, run):
         env = make(task, **kwargs)
         run["build_env_s"] = time.time() - t0
         base = run["base"] = env.unwrapped
+        base.close = end_on_error(base.close)
         if opt.side_load_kg:
             side_load.watch_resets(base)
         if opt.mode == "eval":
@@ -135,7 +135,7 @@ def install(opt, run):
 
         class Buffer(storage.TransitionBuffer):
             def save(self, path, metadata):
-                metadata["side_load"] = side_load.report(run["base"])          # the script writes the same dict to .json
+                metadata["side_load"] = side_load.report(run["base"]) if opt.side_load_kg else None    # also in the .json
                 super().save(path, metadata)
         storage.TransitionBuffer = Buffer
         return
@@ -173,17 +173,40 @@ def install(opt, run):
     episode_stats.EpisodeStats = Stats
 
 
+def end(error):
+    """End this process now. Nothing of the simulator runs any more, so nothing can hang."""
+    if not isinstance(error, SystemExit):
+        traceback.print_exception(error)
+    code = error.code if isinstance(error, SystemExit) else 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code if isinstance(code, int) else int(code is not None))
+
+
+def end_on_error(close):
+    """The scripts call close() in a `finally`: during an exception end the process instead."""
+    def wrapped(*args, **kwargs):
+        if sys.exc_info()[1] is not None:
+            end(sys.exc_info()[1])
+        return close(*args, **kwargs)
+    return wrapped
+
+
 def child(opt, script_args):
     from isaaclab.app import AppLauncher
     init, run = AppLauncher.__init__, {}
 
     def init_then_install(self, *args, **kwargs):
         init(self, *args, **kwargs)
+        self.app.close = end_on_error(self.app.close)
         install(opt, run)
     AppLauncher.__init__ = init_then_install
     script = HERE / SCRIPTS[opt.mode]
     sys.argv = [str(script), *script_args]
-    runpy.run_path(str(script), run_name="__main__")
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except BaseException as error:
+        end(error)
 
 
 # ---------------------------------------------------------------- parent: did it really work?
