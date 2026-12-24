@@ -50,6 +50,11 @@ Step C repair arms (#23, 23 Dec 2026), all off by default (then the sampler, the
 --fall-share X  sets the event weight so that fall windows are the expected share X of the standard draws (one weight for all
   groups; recoveries get the same weight, as in T25). For arms on another pool than the arm that defines X.
 --backward-per-head  frees each head's graph before the next head: same gradient, about 1/5 of the graph memory.
+--new-segments JSON  own-data test (24 Dec 2026): {"calm": [names], "tilted": [names]} marks the new episodes of the pool. In every
+  group 80 % of the standard draws are old windows, 10 % windows of the calm new episodes and 10 % windows of the tilted new episodes
+  with at least one target row of 10 degrees or more (their other windows are never drawn); equal weights inside each kind. The startup
+  updates read old episodes only, and their number depends on the old windows only: the same updates for every new part.
+  Needs --forecast-groups. The record's "new_draws" counts what was drawn.
 --state-loss gaussian_nll, --open-spread STD  the existing predicted spread trained as a spread (see open_spread).
 The record's "groups" gives updates, windows, rows, target rows, drawn fall rows and different falls per group.
 <output>.falls.csv: one row per fall of the pool: rows, and per group the windows that have it as a target and how often it was
@@ -97,6 +102,7 @@ def tensor_digest(*ts):
 
 
 TILT_REC, BELOW, AFTER = 20.0, 50, 25           # T24's recovery rule
+NEW_TILT, NEW_SHARES = 10.0, (0.8, 0.1, 0.1)    # --new-segments: old, calm new, tilted new
 
 
 def recovery_row(tilt):
@@ -172,6 +178,29 @@ def fall_weight(share, counts):
     return math.sqrt(lo * hi), got
 
 
+def new_window_kinds(segs, new, seq_len, starts, H):
+    """{forecast: kind of every standard window}: 0 old, 1 calm new episode, 2 tilted new episode with a target row >= NEW_TILT, 3 its others."""
+    from go2_d2_qualify import tilt_deg
+    of = {n: k for k, part in ((1, "calm"), (2, "tilted")) for n in new[part]}
+    if set(of) - {x[0] for x in segs} or len(of) != len(new["calm"]) + len(new["tilted"]):
+        raise SystemExit("--new-segments: a name is missing in the pool or listed twice")
+    segs = [x for x in segs if x[1] >= seq_len]                                      # the flat rows of build_segment_windows
+    row = np.concatenate([np.full(x[1] * x[3], of.get(x[0], 0)) for x in segs])
+    high = np.r_[0, np.cumsum(np.concatenate([tilt_deg(x[2][:, 6:9]) for x in segs]) >= NEW_TILT)]
+    out = {}
+    for f, s in starts.items():
+        s = s.cpu().numpy()
+        out[f] = np.where((row[s] == 2) & (high[s + H + f] == high[s + H]), 3, row[s])
+    return out
+
+
+def new_share_cdf(kind):
+    n = np.bincount(kind, minlength=4)
+    if not n[:3].all():
+        raise SystemExit(f"--new-segments: a kind has no window (old, calm, tilted: {n[:3].tolist()})")
+    return torch.cumsum(torch.from_numpy(np.array([*(np.array(NEW_SHARES) / n[:3]), 0.0])[kind]), 0)
+
+
 def open_spread(sd, std):
     """Set the upper limit of every state head's predicted spread to `std` (normalized units); the lower limit stays.
     The squared-error fit squeezes the range to nothing and Adam moves a limit by at most ~lr per update, so a
@@ -224,6 +253,7 @@ def main():
     p.add_argument("--reach-fall", action="store_true", help="step C: each group uses all starts valid for its own length")
     p.add_argument("--match-target-rows", default=None, help="comma list of groups whose target rows a one-group fit matches")
     p.add_argument("--fall-share", type=float, default=None, help="set the event weight from this share of fall windows")
+    p.add_argument("--new-segments", default=None, help="own-data test: json with the calm and the tilted new episodes; fixes their draw share")
     p.add_argument("--draws-only", action="store_true", help="draw and count, do not train, write no model")
     p.add_argument("--backward-per-head", action="store_true", help="one backward per head: same gradient, less memory")
     p.add_argument("--state-loss", choices=F.STATE_LOSSES, default="mse")
@@ -246,6 +276,8 @@ def main():
         raise SystemExit("--match-target-rows needs one --forecast-groups length and groups in 1 .. --forecast")
     if a.fall_share is not None and a.event_weight is not None:
         raise SystemExit("give --event-weight or --fall-share, not both")
+    if a.new_segments and (a.forecast_groups is None or a.forecast != a.eligible_forecast or a.event_weight is not None or a.fall_share is not None):
+        raise SystemExit("--new-segments needs --forecast-groups up to --eligible-forecast and no event weight")
     for path in (a.data, a.startup_segments, a.norm, a.init):
         if re.search(r"(?<![a-z0-9])t15(?![0-9])|holdout|sealed", str(Path(path).resolve()).lower()):
             raise SystemExit(f"{path}: this path belongs to a sealed holdout; refused")
@@ -296,12 +328,18 @@ def main():
     Nw = int((group_starts(elig, segs, H, base, a.eligible_forecast) if a.reach_fall else elig.starts).shape[0])
     starts_sha = tensor_digest(elig.flat, elig.starts)
     names = json.loads(Path(a.startup_segments).read_text())["segments"]
+    kinds = None
+    if a.new_segments:
+        new = json.loads(Path(a.new_segments).read_text())
+        if set(names) & {*new["calm"], *new["tilted"]}:
+            raise SystemExit("--new-segments: a new episode is listed as a startup segment")
+        kinds = new_window_kinds(segs, new, H + base, starts, H)
     groups = F.build_startup_groups(segs, names, state_dim, action_dim, H, a.startup_forecast, dev,
                                     s_mean, s_std, a_mean, a_std, normalize=True)
     shapes = list(groups)
     sizes = torch.tensor([groups[k].shape[0] for k in shapes], dtype=torch.float)
     S = int(sizes.sum().item())
-    startup_p = S / (S + Nw)
+    startup_p = S / (S + (int((kinds[a.forecast] == 0).sum()) if kinds else Nw))
     startup_sha = tensor_digest(*[t for k in shapes for t in (groups[k].flat, groups[k].starts)])
     print(f"[pilot] standard windows {Nw} (eligible for 32 + {a.eligible_forecast}, read 32 + {a.forecast}); "
           f"startup {S} in {len(shapes)} shapes (forecast <= {a.startup_forecast}); p_startup {startup_p:.5f}")
@@ -325,9 +363,15 @@ def main():
     fall_share = share_at(1.0 if a.event_weight is None else a.event_weight)
     cdf = {f: None if a.event_weight is None else torch.cumsum(torch.where(m, a.event_weight, 1.0).double(), 0)
            for f, m in is_event_t.items()}
+    if kinds:
+        cdf = {f: new_share_cdf(k) for f, k in kinds.items()}
+        size = {f: budget // (H + f) for f in lengths}
+        fall_share = sum(size[f] * float(np.diff(cdf[f].numpy(), prepend=0)[is_fall[f]].sum()) for f in lengths) / sum(size.values())
+        print("[pilot] windows old / calm new / tilted new / new and never drawn: "
+              + ", ".join(f"{f}: {np.bincount(k, minlength=4).tolist()}" for f, k in kinds.items()))
     print(f"[pilot] event windows {n_event} of {Nw} (natural share {n_event / max(Nw, 1):.5f}; {len(ev['fall'])} falls, "
           f"{len(ev['recovery'])} recoveries, span {a.event_span}); draw "
-          f"{'uniform' if a.event_weight is None else f'weighted, event weight {a.event_weight:g}'}; "
+          f"{'fixed new share' if kinds else 'uniform' if a.event_weight is None else f'weighted, event weight {a.event_weight:g}'}; "
           f"fall windows are {fall_share:.5f} of the standard draws (expected)")
 
     gen = torch.Generator().manual_seed(a.seed)
@@ -342,6 +386,7 @@ def main():
     tally = {f: dict(updates=0, windows=0, rows=0, target_rows=0, fall_rows=0, fall_windows=0, loss=0.0, grad_norm=0.0)
              for f in (*lengths, "startup")}
     drawn = {k: np.zeros(len(segs), np.int64) for k in tally}
+    new_draws = {f: np.zeros(4, np.int64) for f in lengths}
     draws = hashlib.sha256()
     s0, a0, a1 = 0, state_dim, state_dim + action_dim
     sd.train()
@@ -363,6 +408,8 @@ def main():
             if g is None:
                 n_std_draws += len(ids)
                 n_event_draws += int(is_event_t[f][ids].sum())
+                if kinds:
+                    new_draws[f] += np.bincount(kinds[f][ids.numpy()], minlength=4)
             head = [-1 if g is None else g] + ([] if a.forecast_groups is None else [f])
             for t in (torch.tensor(head), ids, *boot):
                 draws.update(t.numpy().tobytes())
@@ -406,6 +453,8 @@ def main():
             print(f"[pilot] it {it + 1}/{a.iterations} state_loss={tot / a.num_mini_batches:.4f} ({spi:.2f} s/it) "
                   f"startup_minibatches={n_startup}", flush=True)
     wall = time.time() - t0
+    peak = torch.cuda.max_memory_reserved(dev) / 2**20 if str(dev).startswith("cuda") else None
+    print("[pilot] peak GPU memory " + ("none (CPU)" if peak is None else f"{peak:.0f} MiB"))
     sd.history_horizon = H
     aux_after = aux_digest(sd.state_dict())
     if aux_after != aux_before:
@@ -421,6 +470,9 @@ def main():
               f"{t['fall_rows']} ({t['fall_share_of_targets']:.5f} of its targets, {t['different_falls']} different falls), loss {t['mean_loss']:.3f}, gradient "
               f"{t['mean_grad_norm']:.2f}")
 
+    if kinds:
+        got = sum(new_draws.values())
+        print(f"[pilot] standard draws: old {got[0]}, calm new {got[1]}, tilted new {got[2]} (shares {np.round(got / got.sum(), 4)[:3].tolist()})")
     pilot = dict(protocol="T16 dynamics pilot (#16), 8 vs 24-step training horizon, stop branch frozen",
                  init=str(a.init), init_sha256=F.sha256_file(a.init), norm_sha256=F.sha256_file(a.norm),
                  startup_segments_sha256=F.sha256_file(a.startup_segments), forecast=a.forecast,
@@ -439,6 +491,8 @@ def main():
                  forecast_groups=None if a.forecast_groups is None else lengths, reach_fall=a.reach_fall,
                  backward_per_head=a.backward_per_head, state_loss=a.state_loss, open_spread=a.open_spread,
                  group_windows={str(f): w.shape[0] for f, w in std.items()}, groups={str(k): t for k, t in tally.items()},
+                 peak_gpu_mib=peak, new_segments_sha256=F.sha256_file(a.new_segments) if a.new_segments else None,
+                 new_draws={str(f): v.tolist() for f, v in new_draws.items()} if kinds else None,
                  match_target_rows=match, fall_share=a.fall_share, fall_share_expected=fall_share, draws_only=a.draws_only,
                  pool_rows=total_rows, pool_falls=int(sum(x[2][-1, -1] > 0.5 for x in segs)),
                  different_falls=int((sum(drawn.values()) > 0).sum()), rows_per_update=total["rows"] / max(total["updates"], 1), script_sha256=F.sha256_file(__file__))
