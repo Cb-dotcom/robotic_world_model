@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Same moments, different walkers, simulator against model (order 15.6) on a laptop at night. go2_same_moments.py holds every rule.
+# Same moments, different walkers, simulator against model (orders 15.6, 17.2, 17.11, 17.12) on a laptop at night. go2_same_moments.py holds every rule.
 #   EXPECT=<commit> nohup bash go2_same_moments.sh <folder of the finished restore test> "<approval text>" > same_moments.out 2>&1 &
-# 1 pick the moments (CPU), 2 one simulator start for each recording used (three walkers, 16 runs), 3 H24 and the reading (CPU).
+# 1 pick the moments (CPU), 2 one simulator start for each recording used (five walkers, 16 runs), 3 H24 and the reading (CPU).
 # It refuses without a PASS of the restore test, without the approval text, or if this worktree is not a clean EXPECT.
 # Guards as in go2_restore_laptop.sh: 23:00 to 08:00, charger, 87 C, one job at a time (lock), 6144 MiB free, time limit (MAX seconds, 2 hours).
 # Exit: 0 done (read the READING line); 1 error; 2 refused; 3 stopped by a limit.
@@ -13,6 +13,8 @@ AC=${AC:-$(ls -d /sys/class/power_supply/A* | head -1)/online} TICK=${TICK:-10} 
 W=$ROOT/from_workstation; B=$W/Uncertainty-Aware-Robotic-World-Model-Go2/upstream/robotic_world_model
 S2=${S2:-$B/logs/rsl_rl/unitree_go2_flat/2026-11-15_23-53-53_start_unitree_s2/model_3999.pt}
 START=${START:-$W/wt/t16h/logs/offline/go2_flat/2026-12-05_21-09-17_5011/policy_4298.pt}
+Z=$ROOT/go2_zero_run_1224_025432/logs/offline/go2_flat
+ZERO_FREE=${ZERO_FREE:-$Z/2026-12-24_03-44-24_7502/policy_2499.pt} ZERO_PENALTY=${ZERO_PENALTY:-$Z/2026-12-24_02-55-06_7501/policy_2499.pt}
 H24=${H24:-$B/logs/p2/t16_horizon_1205_1533/h24/wm.pt} NORM=${NORM:-$B/logs/p2/t16_1203/prepare/data/go2_norm.npz}
 WT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd) RL=scripts/reinforcement_learning/rsl_rl AN=scripts/reinforcement_learning/model_based/analysis
 refuse() { echo "SAME MOMENTS REFUSED: $*"; exit 2; }
@@ -29,7 +31,7 @@ exec 9> "$ROOT/laptop_gpu.lock"; flock -n 9 || refuse "another night job holds t
 [[ $(git -C "$WT" rev-parse HEAD) == "$EXPECT"* ]] && [ -z "$(git -C "$WT" status --porcelain --untracked-files=no)" ] || refuse "$WT is not a clean $EXPECT"
 [ "$(git -C "$UP/rsl_rl_rwm" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] || refuse "rsl_rl_rwm is not 6b4eaf6ed352"
 [ "$(git -C "$UP/IsaacLab" rev-parse --short=12 HEAD)" = 3c6e67bb5c7a ] || refuse "IsaacLab is not 3c6e67bb5c7a"
-for f in "$S2" "$START" "$H24" "$NORM" "$TOOLS/t31_rekap.py" "$TOOLS/t32_optimism.py"; do [ -f "$f" ] || refuse "no file $f"; done
+for f in "$S2" "$START" "$ZERO_FREE" "$ZERO_PENALTY" "$H24" "$NORM" "$TOOLS/t31_rekap.py" "$TOOLS/t32_optimism.py"; do [ -f "$f" ] || refuse "no file $f"; done
 gpu() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits | tr -dc 0-9; }
 F=$(gpu memory.free) R=${MEM:-$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)}
 [ "${F:-0}" -ge 6144 ] && [ "$R" -ge 6144 ] || refuse "only ${F:-0} MiB of GPU memory and $R MiB of memory available (6144 needed)"
@@ -58,7 +60,7 @@ guard() {   # guard NAME command...: runs it in its own process group and ends t
   [ -z "$why" ] || { echo "SAME MOMENTS STOPPED in $name: $why. No reading; the finished parts stay in $O"; exit 3; }
 }
 failed() { echo "SAME MOMENTS ERROR: $1"; tail -n 15 "$O/$2.log" | cut -c1-300; exit 1; }
-guard pick env CUDA_VISIBLE_DEVICES= python "$WT/$AN/go2_same_moments.py" pick --restore "$RESTORE" --s2 "$S2" --start "$START" --out "$O/pick"
+guard pick env CUDA_VISIBLE_DEVICES= python "$WT/$AN/go2_same_moments.py" pick --restore "$RESTORE" --s2 "$S2" --start "$START" --free "$ZERO_FREE" --penalty "$ZERO_PENALTY" --out "$O/pick"
 [ "$RC" = 0 ] || failed "no moments" pick
 cat "$O/pick.log"
 mkdir "$O/sim"

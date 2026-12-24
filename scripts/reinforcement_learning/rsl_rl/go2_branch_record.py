@@ -290,6 +290,7 @@ def main(env_cfg, agent_cfg):
         if lines:                                      # an error in a later test must not lose the earlier results
             write_json(opt.out / "result.json", result)
             print("\n".join(["==== go2_branch_record", *lines, "==== end"]), flush=True)
+        lib.end_on_error()
         env.close()
 
 
@@ -297,4 +298,5 @@ if __name__ == "__main__":
     try:
         main()
     finally:
+        lib.end_on_error()
         rec.simulation_app.close()

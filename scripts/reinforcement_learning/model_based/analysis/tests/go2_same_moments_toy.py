@@ -1,9 +1,12 @@
 """go2_branch_toy.py (toy PhysX, real scripts) for test_go2_same_moments.py: walkers are files that policy_loop.Policy can read too (one linear layer),
 episodes last 1,000 steps. Usage: go2_same_moments_toy.py SCRIPT <arguments of SCRIPT>; SCRIPT = go2_branch_record.py or go2_same_moments_sim.py.
-TOY_BREAK as in go2_branch_toy.py."""
+TOY_BREAK as in go2_branch_toy.py. TOY_HANG=1: closing the environment or the simulator takes 20 minutes. TOY_ERROR=1: gym.make() fails."""
+import os
 from pathlib import Path
 import runpy
 import sys
+import time
+from types import SimpleNamespace as NS
 
 import torch
 
@@ -35,9 +38,22 @@ def main():
         make = gym.make
 
         def longer(task, cfg, render_mode):
+            if os.environ.get("TOY_ERROR"):
+                raise RuntimeError("made-up error")
             cfg.episode_length_s = 20.0
-            return make(task, cfg, render_mode)
+            env = make(task, cfg, render_mode)
+            if os.environ.get("TOY_HANG"):
+                env.close = lambda: time.sleep(1200)
+            return env
         gym.make = longer
+        if os.environ.get("TOY_HANG"):
+            import isaaclab.app
+            launch = isaaclab.app.AppLauncher
+
+            def launcher(args):
+                return NS(app=NS(close=lambda: time.sleep(1200)))
+            launcher.add_app_launcher_args = launch.add_app_launcher_args
+            isaaclab.app.AppLauncher = launcher
         runner = rsl_rl.runners.Runner
 
         def init(self, env, cfg, log_dir, device):

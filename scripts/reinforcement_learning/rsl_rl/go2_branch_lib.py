@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sys
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -74,6 +76,15 @@ def refuse_sealed(*paths):
         for text in (str(p), str(Path(p).resolve())):
             if SEALED.search(text):
                 raise ValueError(f"refused: {text} looks like a sealed holdout (T15, ANYmal, 'holdout', 'sealed')")
+
+
+def end_on_error():
+    """For `finally` and `except`: with an error on its way, print it and end the process. Closing the simulator after an error can hang."""
+    if sys.exc_info()[0]:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
 
 
 # ---------------------------------------------------------------- full state
