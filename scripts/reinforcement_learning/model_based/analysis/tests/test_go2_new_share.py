@@ -87,3 +87,10 @@ def test_refusals(pool, tmp_path):  # noqa: F811
     (folder / "new.json").write_text(json.dumps(dict(calm=parts["calm"], tilted=[])))
     with pytest.raises(SystemExit, match="no window"):
         run(CLOSED)
+
+
+def test_launcher_gives_the_three_arms_the_same_options():
+    from test_go2_step_c_trainer import options
+    want = [*CLOSED, "--new-segments", "x.json"]
+    assert options("own0", NEW="x.json") == options("own1", NEW="x.json") == options("own2", NEW="x.json") == want
+    assert options("own2n", NEW="x.json") == CLOSED

@@ -10,6 +10,9 @@
 # Extra arms, only when named in ARMS:
 #   today_eq    today with as many target rows as mixed (run it if mixed or closed loses against today)
 #   startup24   closed with startup forecast 24
+#   own0, own1, own2   own-data test (orders 17.14 C): closed on the three pools of go2_own_data_pool.py (OWN=<folder>), 20 % of the draws from
+#               the new episodes, half of these tilted. The pools are checked first (balance; no recording in training and test).
+#   own2n       own2 with natural drawing: every window counts the same
 # Run it in the container, from the worktree that holds this file (committed, clean):
 #   bash scripts/reinforcement_learning/model_based/step_c_fits.sh check                          CPU, no approval
 #   SEEDS="a b c" APPROVED=<commit> setsid nohup bash scripts/reinforcement_learning/model_based/step_c_fits.sh fit \
@@ -35,6 +38,8 @@ arm() {   # $1 arm -> its options
     3w)        echo "$mixed --reach-fall --event-weight 24";;
     4|5)       echo "$mixed --reach-fall --fall-share ${SHARE:-0}";;      # SHARE: read from 3w's record before the fit
     today_eq)  echo "--forecast-groups 24 --startup-forecast 8 --match-target-rows 1,4,8,24";;
+    own[012])  echo "$mixed --reach-fall --new-segments ${NEW:-NEW}";;      # NEW: the pool's own list of new episodes
+    own2n)     echo "$mixed --reach-fall";;
     startup24) echo "--forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall";;
     *) return 1;;
   esac
@@ -85,7 +90,7 @@ fi
 HEAD=$(git -C "$WT" rev-parse HEAD)
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = "$RSL_EXPECT" ] || die "$RSL is not at $RSL_EXPECT"
 for x in $ARMS; do arm "$x" > /dev/null || die "unknown arm $x"; done
-pool_of() { case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; *) echo "$POOL";; esac; }
+pool_of() { local x; case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; own?|own2n) x=${1%n}; echo "${OWN:-}/arm${x#own}";; *) echo "$POOL";; esac; }
 for f in "$H24" "$NORM"; do [ -f "$f" ] || die "missing $f"; done
 sha256sum "$H24" | grep -q "^$H24_SHA" || die "$H24 is not H24 ($H24_SHA)"
 sha256sum "$NORM" | grep -q "^$NORM_SHA" || die "$NORM is not the T16 normalizer ($NORM_SHA)"
@@ -108,6 +113,10 @@ if os.path.realpath(f"{r1}/prepare/r1/data") == pool:
 print(f"ok pool {pool}: {len(m['sources'])} recordings, split check ok, no sealed recording")
 PYIN
 done
+if [[ " $ARMS " == *" own"* ]]; then
+  [ -n "${OWN:-}" ] || die "give OWN, the folder of go2_own_data_pool.py"
+  CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/go2_own_data_pool.py" check --out "$OWN" || die "the own-data pools are not as planned"
+fi
 if [[ " $ARMS " == *" 4 "* && " $ARMS " == *" 5 "* ]]; then
 CUDA_VISIBLE_DEVICES="" "$PY" - "$POOL4" "$POOL5" "$HERE" <<'PYEQ' || die "the pools of models 4 and 5 are not equal"
 import collections, contextlib, io, json, sys
@@ -140,7 +149,7 @@ fi
 echo "ok code ${HEAD:0:12}, H24 $H24_SHA, normalizer $NORM_SHA"
 
 run() {   # $1 arm, $2 seed, $3 output folder, rest: extra options
-  local a=$1 s=$2 d=$3 q SHARE=""; shift 3; q=$(readlink -f "$(pool_of "$a")")
+  local a=$1 s=$2 d=$3 q NEW SHARE=""; shift 3; q=$(readlink -f "$(pool_of "$a")"); NEW=$q/new.json
   case "$a" in 4|5) SHARE=$(record "$(dirname "$d")/3w_s$s" fall_share_expected) || { echo "model $a needs the 3w fit with seed $s in the same folder"; return 1; };; esac
   # shellcheck disable=SC2046
   "$PY" "$HERE/go2_t16_horizon_pilot.py" --data "$q/segments" --startup-segments "$q/startup.json" --norm "$NORM" \
@@ -161,7 +170,7 @@ SAME = ("script_sha256", "init_sha256", "norm_sha256", "aux_sha256", "lr", "max_
         "match_target_rows", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
 OTHER_POOL = {"startup_minibatches", "startup_sha256", "startup_segments_sha256", "event_weight", "fall_share", "reach_fall"}
 MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
-       "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
+       "own0": set(), "own1": set(), "own2": set(), "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
 print("per step length 1 / 4 / 8 / 24 / startup")
 for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
     p, tag = json.load(open(f)), os.path.basename(os.path.dirname(f))
@@ -173,7 +182,11 @@ for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
           f"{p['event_recoveries']} recoveries\n   updates {row('updates')}\n   target rows {row('target_rows')}, sum {sum(t['target_rows'] for t in g.values())}\n"
           f"   fall rows {row('fall_rows')}\n   different falls {row('different_falls')}, together {p['different_falls']} of {p['pool_falls']}\n"
           f"   fall windows, share of the standard draws: expected {p['fall_share_expected']:.5f}, drawn {p['realized']:.5f}; event weight {p['event_weight'] or 1:g}")
-    if t23 is not None and arm not in ("4", "5"):
+    if p.get("new_draws"):
+        n = [sum(v[k] for v in p["new_draws"].values()) for k in range(3)]
+        print(f"   standard draws: old {n[0] / sum(n):.4f}, calm new {n[1] / sum(n):.4f}, tilted new {n[2] / sum(n):.4f}")
+    print(f"   peak GPU memory: {p.get('peak_gpu_mib') or 0:.0f} MiB")
+    if t23 is not None and arm not in ("4", "5", "own0", "own1", "own2", "own2n"):
         same = all(p[k] == t23[k] for k in ("standard_windows", "startup_windows"))
         same &= p["reach_fall"] or p["device"] == "cpu" or p["starts_sha256"] == t23["starts_sha256"]     # GPU against GPU
         assert same, f"{tag}: the rows are not those of T23's block 1 refit"
@@ -230,7 +243,7 @@ if [ "$MODE" = check ]; then
   export CUDA_VISIBLE_DEVICES=""
   OUT=$WT/logs/step_c/check_$(date -u +%m%d_%H%M%S); mkdir -p "$OUT"
   "$PY" -m pytest -q -p no:cacheprovider "$HERE/analysis/tests/test_go2_step_c_trainer.py" \
-    "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" > "$OUT/tests.log" 2>&1 \
+    "$HERE/analysis/tests/test_go2_new_share.py" "$HERE/analysis/tests/test_go2_own_data_pool.py" "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" > "$OUT/tests.log" 2>&1 \
     || { tail -5 "$OUT/tests.log"; die "tests failed ($OUT/tests.log)"; }
   tail -1 "$OUT/tests.log"
   ! tail -1 "$OUT/tests.log" | grep -q skipped || die "a test was skipped (is commit e69441f in this repository?)"
