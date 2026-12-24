@@ -215,3 +215,14 @@ class UnitreeGo2FlatPPOStartPostureRunnerCfg(UnitreeGo2FlatPPOBaselineRunnerCfg)
 @configclass
 class UnitreeGo2FlatPPOStartUnitreeRunnerCfg(UnitreeGo2FlatPPOBaselineRunnerCfg):
     run_name = "start_unitree"
+
+
+# 300 updates from s2 with the update size of the imagined training (4096 robots x 100 steps).
+@configclass
+class UnitreeGo2FlatPPOStartUnitreeControlRunnerCfg(UnitreeGo2FlatPPOStartUnitreeRunnerCfg):
+    run_name = "control"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.num_steps_per_env = 100
+        self.max_iterations = 300

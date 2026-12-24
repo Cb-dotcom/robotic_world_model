@@ -483,3 +483,29 @@ class UnitreeGo2FlatEnvCfg_START_UNITREE_CHECK(UnitreeGo2FlatEnvCfg_START_UNITRE
         cmd.ranges.lin_vel_x = tuple(levels["limit_lin_vel_x"])
         cmd.ranges.lin_vel_y = tuple(levels["limit_lin_vel_y"])
         self.curriculum.lin_vel_cmd_levels = None
+
+
+# ---------------------------------------------------------------------------
+# Control for a policy update inside the world model: the same update of the start policy s2 in the simulator.
+# Rewards as in START_UNITREE_CHECK. Commands, pushes, floors and the rate of fresh starts follow the imagined
+# environment (model_based/envs, configs/go2_flat_cfg.py); test_go2_control_walker.py compares the two.
+# ---------------------------------------------------------------------------
+@configclass
+class UnitreeGo2FlatEnvCfg_START_UNITREE_CONTROL(UnitreeGo2FlatEnvCfg_START_UNITREE_CHECK):
+    def __post_init__(self):
+        super().__post_init__()
+        cmd = self.commands.base_velocity
+        cmd.resampling_time_range = (2.0, 2.38)            # 100 to 119 steps
+        cmd.rel_standing_envs = 0.02
+        cmd.heading_command = False                        # the turning speed itself is drawn
+        cmd.ranges.heading = None
+        self.events.push_robot = EventTerm(
+            func=push_by_setting_velocity, mode="interval", interval_range_s=(0.96, 1.9),     # 48 to 95 steps
+            params={"velocity_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5)}})
+        # half of the model's training rows are from the x0.30 floor; must stay the last startup event
+        self.events.two_floors = EventTerm(
+            func=mdp.two_floors, mode="startup", params={"share": 0.5, "scale": 0.3, "nominal": (0.8, 0.6)})
+        # imagination: 39.05 % of the 256-step episodes start from a reset state = one per 655.6 steps
+        self.episode_length_s = 13.1
+        # the model predicts thigh contacts only
+        self.rewards.undesired_contacts.params["sensor_cfg"].body_names = [".*_thigh"]

@@ -72,6 +72,7 @@ if args_cli.distributed and version.parse(installed_version) < version.parse(RSL
 import gymnasium as gym
 import os
 import torch
+import traceback
 from datetime import datetime
 
 from rsl_rl.runners import OnPolicyRunner, MBPOOnPolicyRunner
@@ -186,6 +187,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
 
+    if agent_cfg.resume:      # the state before the first update
+        torch.save({"model_state_dict": runner.alg.policy.state_dict(), "optimizer_state_dict": runner.alg.optimizer.state_dict(),
+                    "iter": runner.current_learning_iteration}, os.path.join(log_dir, "model_start.pt"))
+
     # run training
     runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
 
@@ -195,6 +200,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
 if __name__ == "__main__":
     # run the main function
-    main()
+    try:
+        main()
+    except BaseException:     # closing the simulator after an error can hang
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
     # close sim app
     simulation_app.close()
