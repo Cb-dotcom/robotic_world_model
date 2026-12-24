@@ -274,7 +274,8 @@ class Runner:
         self.alg = NS(policy=torch.nn.Linear(48, 12, bias=False))
 
     def get_inference_policy(self, device):
-        return lambda obs: self.alg.policy(obs["policy"])
+        policy = self.alg.policy                  # bound now, as act_inference of the real runner
+        return lambda obs: policy(obs["policy"])
 
 
 def config():
@@ -349,7 +350,8 @@ if __name__ == "__main__":
             Path(f"{out}_fields.json").write_text(json.dumps(worst))
             return buf
         lib.run_round = compared
-    policy = out.parent / f"{out.name}_policy.pt"
-    toy_policy(policy)
-    sys.argv += ["--checkpoint", str(policy)]
+    if "--versions" not in sys.argv:
+        policy = out.parent / f"{out.name}_policy.pt"
+        toy_policy(policy)
+        sys.argv += ["--checkpoint", str(policy)]
     runpy.run_path(str(RSL / "go2_branch_record.py"), run_name="__main__")

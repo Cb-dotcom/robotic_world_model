@@ -13,6 +13,8 @@ state (sim_*) at every step. Then the chosen tests run in the same process, on s
             the policy acting -> runs_NAME.npz for `go2_moments.py score`. The conditions come from the file; give only
             --checkpoint. --pilot runs 60 starts and prints the share with mixed endings, without a runs file
 Conditions: --friction-scale, --side-load-kg (side_load.py: real mass, read back), --command-list. go2_branch_lib.py lists what a restore cannot bring back.
+--versions A.pt B.pt ... (mode level alone, instead of --checkpoint): several policies in one recording, each drives its own equal block of robots,
+in this order. The trace gets the field `version` [steps, robots] (the number in the file name) and the metadata `versions` (robots, sha256).
 Every other option goes unchanged to record_pre_reset_transitions.py (--checkpoint, --num_envs, --num_steps, --seed,
 --cmd_resample_s, --friction-scale, --headless).
 
@@ -20,8 +22,10 @@ Prepare branches: go2_multistage_prepare.py --source br:br:OUT/branches_train.np
                   --probe OUT/branches_probe.npz ...   (do not also give OUT/trace.npz: it holds the same rows)
 """
 import argparse
+import copy
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -53,6 +57,7 @@ parser.add_argument("--runs", type=int, default=16, help="moments: runs per star
 parser.add_argument("--pilot", type=int, nargs="?", const=60, default=0, help="moments: only this many starts (60)")
 parser.add_argument("--command-list", action="store_true",
                     help="fixed speed commands (forward 0 .30 .45 .60 x turn -.4 0 .4); --cmd_resample_s = time per command")
+parser.add_argument("--versions", type=Path, nargs="+", help="level: policies *_NUMBER.pt, one for each block of robots")
 opt, rest = parser.parse_known_args()
 sigma = moments = None
 try:
@@ -83,6 +88,14 @@ try:
         opt.side_load_kg, opt.side_load_offset_m, opt.command_list = c["side_load_kg"], c["side_load_offset_m"], c["command_list"]
         rest += [f"--num_envs={c['num_envs']}", "--num_steps=1", f"--seed={c['seed']}", f"--cmd_resample_s={c['cmd_resample_s']}",
                  f"--friction-scale={c['friction']}"]
+    if opt.versions:
+        if opt.mode != ["level"] or any(a.split("=")[0] == "--checkpoint" for a in rest):
+            raise ValueError("--versions needs --mode level alone and replaces --checkpoint")
+        lib.refuse_sealed(*opt.versions)
+        numbers = [int(re.search(r"_(\d+)\.pt$", v.name)[1]) if re.search(r"_(\d+)\.pt$", v.name) and v.is_file() else -1 for v in opt.versions]
+        if min(numbers) < 0 or len(set(numbers)) != len(numbers):
+            raise ValueError("--versions needs existing files *_NUMBER.pt with different numbers")
+        rest += ["--checkpoint", str(opt.versions[0])]
     if opt.history < 32 or min(opt.offsets + [opt.before, opt.max_starts, opt.tries, opt.branches, opt.branch_steps, opt.walking_starts]) < 1:
         raise ValueError("--history must be 32 or more and all counts positive")
 except (ValueError, OSError, KeyError) as error:
@@ -162,12 +175,28 @@ def main(env_cfg, agent_cfg):
         if sensor.cfg.history_length >= base.cfg.decimation or list(base.scene.articulations) != ["robot"]:
             raise RuntimeError("the contact history outlives one control step, or the scene holds another robot")
         checkpoint = Path(args.checkpoint).resolve()
+        paths = [v.resolve() for v in opt.versions] if opt.versions else [checkpoint]
+        size, left = divmod(args.num_envs, len(paths))
+        if left:
+            raise ValueError(f"{args.num_envs} robots cannot be shared equally by {len(paths)} versions")
         runner = getattr(rec.rsl_runners, agent_cfg.class_name)(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-        runner.alg.policy.load_state_dict(torch.load(checkpoint, map_location=base.device, weights_only=False)["model_state_dict"])
-        runner.alg.policy.eval()
-        policy = runner.get_inference_policy(device=base.device)
+        policies = []
+        for path in paths:
+            runner.alg.policy = copy.deepcopy(runner.alg.policy)
+            runner.alg.policy.load_state_dict(torch.load(path, map_location=base.device, weights_only=False)["model_state_dict"])
+            runner.alg.policy.eval()
+            policies.append(runner.get_inference_policy(device=base.device))
+
+        def by_block(obs):
+            return torch.cat([p(obs)[i * size:(i + 1) * size] for i, p in enumerate(policies)])
+        policy = by_block if opt.versions else policies[0]            # go2_same_moments_sim.py needs the bound method
+        versions = [dict(version=n, checkpoint=str(p), sha256=rec.sha256(p), robots=[i * size, (i + 1) * size])
+                    for i, (n, p) in enumerate(zip(numbers, paths))] if opt.versions else None
+        source = dict(checkpoint=str(checkpoint), checkpoint_sha256=rec.sha256(checkpoint))
+        if versions:                                   # no single hash: a reader that checks one must stop here
+            source = dict.fromkeys(source, "several, see versions")
         fixed = lib.constants(robot)
-        result["condition"] = dict(checkpoint_sha256=rec.sha256(checkpoint), friction=args.friction_scale, side_load_kg=opt.side_load_kg,
+        result["condition"] = dict(checkpoint_sha256=source["checkpoint_sha256"], friction=args.friction_scale, side_load_kg=opt.side_load_kg,
                                    side_load_left_m=opt.side_load_offset_m, command_list=opt.command_list, num_envs=args.num_envs,
                                    num_steps=args.num_steps, cmd_resample_s=args.cmd_resample_s, seed=agent_cfg.seed)
 
@@ -215,8 +244,7 @@ def main(env_cfg, agent_cfg):
                     step_dt=float(base.step_dt), push_enabled=False, friction_shift=friction,
                     side_load=side_load.report(base) if opt.side_load_kg else None,
                     command_list=lib.COMMANDS if opt.command_list else None,
-                    command_resampling_s=[args.cmd_resample_s, args.cmd_resample_s], checkpoint=str(checkpoint),
-                    checkpoint_sha256=rec.sha256(checkpoint),
+                    command_resampling_s=[args.cmd_resample_s, args.cmd_resample_s], **source,
                     git_commit=subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip(),
                     isaaclab_env_source_sha256=env_source_hash, recorder_sha256=rec.sha256(rec.__file__),
                     storage_sha256=rec.sha256(MB / "analysis/pre_reset_transitions.py"),
@@ -233,6 +261,9 @@ def main(env_cfg, agent_cfg):
                     soft_joint_pos_limits=robot.data.soft_joint_pos_limits[0].tolist(),
                     sensor_body_names=list(sensor.body_names), timer_foot_body_names=sensor.find_bodies(rec.ROBOT["foot"])[1],
                     terminal_semantics="Physical termination and timeout stored separately; terminal next_state captured before reset")
+        if versions:
+            meta["versions"] = versions
+            rec.buffer.data["version"] = np.tile(np.repeat(numbers, size), (args.num_steps, 1))
         save_trace(rec.buffer, opt.out / "trace.npz", meta)
         np.savez(opt.out / "constants.npz", **fixed)
         trace = rec.buffer.data

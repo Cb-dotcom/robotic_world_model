@@ -123,6 +123,40 @@ def test_level_with_side_load_and_command_list(tmp_path):
     assert used == set(lib.COMMANDS)
 
 
+def walker_file(path, gain):
+    torch = pytest.importorskip("torch")
+    torch.save(dict(model_state_dict=dict(weight=gain * torch.eye(12, 48))), path)
+    return str(path)
+
+
+@needs_isaaclab
+def test_versions_drive_their_own_robots(tmp_path):
+    files = [walker_file(tmp_path / f"model_{n}.pt", g) for n, g in ((50, 0.5), (700, -1.0), (1999, 2.0), (5, 0.0))]
+    size = ("--num_envs", "16", "--num_steps", "60", "--seed", "3")
+    run, r = toy(tmp_path / "run", "--mode", "level", "--versions", *files, size=size)
+    assert r and r["complete"], run.stderr[-3000:]
+    with np.load(tmp_path / "run" / "trace.npz") as z:
+        meta = validate_trace(z)
+        assert z["version"].shape == z["done"].shape and (z["version"] == np.repeat([50, 700, 1999, 5], 4)).all()
+        for n, g in ((50, 0.5), (700, -1.0), (1999, 2.0), (5, 0.0)):
+            own = z["version"][0] == n
+            assert np.allclose(z["action"][:, own], g * z["policy_observation"][:, own, :12])
+    assert [(v["version"], v["robots"]) for v in meta["versions"]] == [(50, [0, 4]), (700, [4, 8]), (1999, [8, 12]), (5, [12, 16])]
+    assert [v["sha256"] for v in meta["versions"]] == [lib.sha256(f) for f in files]
+    assert meta["checkpoint_sha256"] == r["condition"]["checkpoint_sha256"] == "several, see versions"
+    run, r = toy(tmp_path / "uneven", "--mode", "level", "--versions", *files[:3], size=size)
+    assert run.returncode == 1 and "cannot be shared equally" in run.stderr and not (tmp_path / "uneven" / "trace.npz").exists()
+
+
+@needs_isaaclab
+def test_versions_are_refused_before_the_simulator_starts(tmp_path):
+    a, b = walker_file(tmp_path / "model_1.pt", 1.0), walker_file(tmp_path / "x_1.pt", 1.0)
+    for args, text in ((["--mode", "repeat", "--versions", a], "--mode level alone"), (["--mode", "level", "--versions", a, "--checkpoint", b], "replaces --checkpoint"),
+                       (["--mode", "level", "--versions", a, b], "different numbers"), (["--mode", "level", "--versions", a, str(tmp_path / "model_2.pt")], "existing files")):
+        run, r = toy(tmp_path / "run", *args)
+        assert run.returncode == 2 and text in run.stderr and r is None
+
+
 @needs_isaaclab
 def test_restore_keeps_the_side_load(tmp_path):
     args = ("--mode", "repeat", "--offsets", "24", "--side-load-kg", "2")
