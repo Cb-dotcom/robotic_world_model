@@ -67,13 +67,17 @@ def test_kept_and_errors_of_known_models():
     (0.50, 0.70, 1.0, 0.0, "The model does not take them in"),
     (0.60, 0.80, 1.0, 0.0, "NOT DECIDED: no line")])
 def test_reading_table(test, train, recovery, gap, text):
-    said = R.reading(dict(own1={"1": 0.4}, own2={"1": test}), dict(own2={"1": train}), recovery, gap if gap is None else dict(START=gap, **{"7101": 0.0}))
-    assert text in said[0]
+    said = lambda seeds: R.reading(dict(own1=dict.fromkeys(seeds, 0.4), own2=dict.fromkeys(seeds, test)), dict(own2=dict.fromkeys(seeds, train)), recovery,
+                                   gap if gap is None else dict(START=gap, **{"7101": 0.0}))[0]
+    assert text in said("123")
+    for early in ("1", "12"):
+        assert said(early) == f"arm 2: test falls {test:.2f}, training falls {train:.2f} -> no verdict yet, 3 seeds needed"
 
 
 def test_seed_rules():
     r = lambda a, b: R.reading(dict(own1=dict(zip("123", a)), own2=dict(zip("123", b))), dict(own2=dict(zip("123", b))), 1, None)[1]
-    assert "STOP" in r([.4], [.49]) and "two more seeds" in r([.4], [.51]) and "third is missing" in r([.4, .4], [.6, .6])
+    assert r([.4], [.45]) == "arm 2 minus arm 1 on test falls: +0.05 (seed 1 +0.05) -> no verdict yet, 3 seeds needed"
+    assert r([.4], [.9]).endswith("no verdict yet, 3 seeds needed") and r([.4, .4], [.6, .6]).endswith("no verdict yet, 3 seeds needed")
     assert "OWN TILTED DATA HELP" in r([.4, .4, .4], [.6, .5, .6])
     assert "NOT SHOWN" in r([.4, .4, .4], [.9, .9, .39]) and "NOT SHOWN" in r([.4, .4, .4], [.5, .5, .5])
 

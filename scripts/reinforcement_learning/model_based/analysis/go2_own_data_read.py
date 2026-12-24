@@ -20,9 +20,11 @@ READING (17.14 C), fixed before any fit. Numbers are the mean of START and 7101,
   training falls 0.90 or more, test lower       still data: more different falls
   training falls under 0.75                     the model does not take them in: network or training
   test 0.75 to 0.90                             data are a part; the training versions run on top of arm 2
-  Every line that holds is printed. First seed: arm 2 minus arm 1 (test) under +0.10 = stop. Three seeds: +0.15 on average and higher in 3 of 3.
+  Every line that holds is printed. Arm 2 minus arm 1 (test): +0.15 on average and higher in 3 of 3.
+  Both lines are read only with three seeds or more (17.15 A). With one or two the numbers are printed and "no verdict yet, 3 seeds needed".
+--more-test: another walker on x0.30 (START's sisters, 17.15 B). Printed beside the others in every table, never part of the reading.
 
-Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--more-pull NAME=FILES]
+Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--more-pull NAME=FILES] [--more-test NAME=NPZ[,NPZ]]
 Exit: 0 done, 1 error.
 """
 import argparse
@@ -134,7 +136,8 @@ def reading(test, train, recovery, gap):
     """test, train: {arm: {seed: kept}}; recovery: arm 2's error / H24's; gap: {walker: model minus simulator} of arm 2, or None."""
     mean = lambda d: float(np.mean(list(d.values())))
     diff = {s: test["own2"][s] - test["own1"][s] for s in sorted(set(test["own1"]) & set(test["own2"]))}
-    a, b, out = mean(test["own2"]), mean(train["own2"]), []
+    a, b, out, early = mean(test["own2"]), mean(train["own2"]), [], "no verdict yet, 3 seeds needed"
+    few = lambda d: len(d) < 3
     if a >= 0.90:
         why = ["no simulator share"] if gap is None else [f"{w} is {100 * g:+.0f} points from the simulator" for w, g in gap.items() if abs(g) > 0.10]
         why += [f"the recovery error is {recovery:.2f} times that of H24"] * bool(recovery > 1.10)
@@ -145,14 +148,13 @@ def reading(test, train, recovery, gap):
         out.append("The model does not take them in: network or training")
     if 0.75 <= a < 0.90:
         out.append("Data are a part. The training versions run on top of arm 2")
-    out = [f"arm 2: test falls {a:.2f}, training falls {b:.2f} -> " + (" | ".join(out) or "NOT DECIDED: no line of the table holds")]
+    out = [f"arm 2: test falls {a:.2f}, training falls {b:.2f} -> "
+           + (early if few(test["own2"]) else " | ".join(out) or "NOT DECIDED: no line of the table holds")]
     if diff:
         m, up_ = mean(diff), sum(v > 0 for v in diff.values())
         text = f"arm 2 minus arm 1 on test falls: {m:+.2f} (" + ", ".join(f"seed {s} {v:+.2f}" for s, v in diff.items()) + ") -> "
-        if len(diff) == 1:
-            text += "under +0.10: STOP and tell the advisor" if m < 0.10 else "+0.10 or more: two more seeds"
-        elif len(diff) == 2:
-            text += "two seeds: the third is missing"
+        if few(diff):
+            text += early
         else:
             text += ("OWN TILTED DATA HELP: +0.15 on average and higher in every seed. Next: arm 2 with natural drawing" if m >= 0.15 and up_ == len(diff)
                      else f"NOT SHOWN: needs +0.15 on average and higher in {len(diff)} of {len(diff)}, higher in {up_}")
@@ -167,6 +169,7 @@ def main(argv=None):
     p.add_argument("--same-moments", default=None, help="folder of the finished same-moments test (pick, sim)")
     p.add_argument("--tools", default=None, help="folder of t31_rekap.py, for --same-moments")
     p.add_argument("--more-pull", action="append", default=[], help="another walker for the upright table only: name=recordings")
+    p.add_argument("--more-test", action="append", default=[], help="another walker in every test table: name=recordings (npz, x0.30, test only)")
     a = p.parse_args(argv)
     out = Path(a.out)
     if out.exists():
@@ -179,7 +182,10 @@ def main(argv=None):
     from go2_d2_qualify import probe_episodes
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 3)))
     pools = json.loads((Path(a.pools) / "pools.json").read_text())
-    P.separate(sum(pools["train"].values(), []), pools["test"])
+    more = {w: [P.identity(f) for f in src.split(",")] for w, src in (x.split("=", 1) for x in a.more_test)}
+    if set(more) & set(P.WALKERS):
+        raise SystemExit("--more-test: START, 7101 and s2 come from the pools")
+    P.separate(sum(pools["train"].values(), []), pools["test"] + sum(more.values(), []))
     paths = {"H24": a.h24}
     for f in sorted(Path(a.fits).glob("own*_s*/stop/reload_ok")):
         d, rec = f.parents[1], json.loads((f.parents[1] / "wm.pt.pilot.json").read_text())
@@ -200,8 +206,10 @@ def main(argv=None):
     data, pull, stop, count = {}, {}, {}, {}
     who = {h: w for w, h in P.WALKERS.items()}
     floor = lambda r: abs(r["floor"] - P.FLOOR) < 1e-6
-    for r in pools["test"]:                                                            # one recording in memory at a time
-        w = who.get(r["checkpoint_sha256"][:12])
+    if not all(floor(r) for r in sum(more.values(), [])):
+        raise SystemExit(f"--more-test: only recordings on x{P.FLOOR}")
+    walkers = [*P.WALKERS, *more]
+    for w, r in [(who.get(r["checkpoint_sha256"][:12]), r) for r in pools["test"]] + [(w, r) for w, rs in more.items() for r in rs]:      # one recording in memory at a time
         if w is None or not floor(r):
             continue
         if P.sha256(r["path"]) != r["sha256"]:
@@ -235,16 +243,16 @@ def main(argv=None):
     T = ["OWN-DATA TEST. Models: " + ", ".join(f"{n} {P.sha256(x)[:12]}" for n, x in paths.items())]
     for part in ("test", "training"):
         T.append(f"KEPT ON {part.upper()} FALLS, 8 own steps [95 %, whole episodes]" + (" (arm 2 trained on START and 7101 of them, arms 0 and 1 on s2)" if part == "training" else ""))
-        show = [w for w in P.WALKERS if "fall" in data.get((part, w), {})]
+        show = [w for w in walkers if "fall" in data.get((part, w), {})]
         T.append("  falls: " + ", ".join(f"{w} {len(data[part, w]['fall']['S'])}" for w in show))
         T += [f"  {n:12s} mean of START and 7101 {iv(both(part, 'kept')(n))} | " + " | ".join(f"{w} {iv(R[n][part, w]['kept'])}" for w in show) for n in paths]
     for k in ("recovery", "walking"):
-        show = [w for w in P.WALKERS if k in data.get(("test", w), {})]
+        show = [w for w in walkers if k in data.get(("test", w), {})]
         T.append(f"{k.upper()}: tilt error after 8 own steps (deg) and its ratio to H24. Pieces / episodes: "
                  + ", ".join(f"{w} {len(data['test', w][k]['S'])}/{data['test', w][k]['episodes']}" for w in show))
         T += [f"  {n:12s} " + " | ".join(f"{w} {iv(v := R[n]['test', w][k])}, x {iv(v / R['H24']['test', w][k])}" for w in show) for n in paths]
     T.append("STOP OUTPUT on recorded test rows: falls detected, false stops")
-    T += [f"  {n:12s} " + " | ".join(f"{w} {v[0] / max(v[1], 1):.2f}, {v[2] / max(v[3], 1):.3f}" for w in P.WALKERS if (v := stop.get((n, w))) is not None) for n in paths]
+    T += [f"  {n:12s} " + " | ".join(f"{w} {v[0] / max(v[1], 1):.2f}, {v[2] / max(v[3], 1):.3f}" for w in walkers if (v := stop.get((n, w))) is not None) for n in paths]
     if alone:
         T.append("ALONE FROM THE SAME MOMENTS, x0.30, before a fall: falls in the simulator / in the model / difference (points)")
         T += [f"  {n:12s} " + " | ".join(f"{w} {100 * v['sim']['p']:.0f} / {100 * v['model']['p']:.0f} / {100 * v['gap']['p']:+.0f} [{100 * v['gap']['ci'][0]:+.0f}, {100 * v['gap']['ci'][1]:+.0f}]"
