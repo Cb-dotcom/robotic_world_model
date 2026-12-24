@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Own-data test (orders 17.14 C): the readout of the fits of step_c_fits.sh own0 / own1 / own2. CPU only; writes only --out (a new folder).
+
+Question: does the model show a walker's falls when it has enough tilted data of that walker?
+MODELS   H24 and every <arm>_s<seed>/stop/wm_stop.pt in --fits (state layers of the fit, calibrated stop layers).
+kept     sum of the tilt change that the model shows in 8 own steps up to 10 rows before the fall / sum of the real change (32 recorded rows, then
+         recorded actions; mean of the heads). Falls with 52 rows or more. On the test falls and on the falls of the training pools.
+error    tilt after 8 own steps, rmse of every head, then the mean. Recovery: at the largest tilt, 8 rows after the first row of 20 degrees and 8 rows
+         after the largest tilt (events of go2_p3_endings.py). Walking: the middle of an episode without a fall, under 20 degrees for 50 rows on both sides.
+stops    the model's own stop output on recorded rows (go2_stop_retrain.score): detection = falls stopped in the last 11 rows, false = time-out
+         episodes with a stop. s2's test recording is the one that set the stop output of every model.
+alone    go2_same_moments.py score, unchanged, on the saved simulator runs: falls within 50 steps from the same moments, before a fall, on x0.30.
+         7101 is there the recording's own walker.
+upright  go2_upright_pull.py.
+INTERVALS 95 %, 2,000 resamples of whole episodes; the same draw for every model.
+
+READING (17.14 C), fixed before any fit. Numbers are the mean of START and 7101, then of the seeds:
+  (recovery error: all recovery pieces of START and 7101 together; 7101 has only few)
+  test 0.90 or more, both walkers within 10 points of the simulator, recovery error at most 10 % above H24   missing own tilted data is the cause
+  training falls 0.90 or more, test lower       still data: more different falls
+  training falls under 0.75                     the model does not take them in: network or training
+  test 0.75 to 0.90                             data are a part; the training versions run on top of arm 2
+  Every line that holds is printed. First seed: arm 2 minus arm 1 (test) under +0.10 = stop. Three seeds: +0.15 on average and higher in 3 of 3.
+
+Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--more-pull NAME=FILES]
+Exit: 0 done, 1 error.
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import go2_own_data_pool as P  # noqa: E402
+import go2_p3_endings as p3  # noqa: E402
+import go2_upright_pull as up  # noqa: E402
+
+H, OWN, LEAD, MIN_FALL = 32, 8, 10, 52
+WALKERS = ("START", "7101")                       # the two of the reading; s2 is printed beside them
+KINDS = ("fall", "recovery", "walking")
+
+
+# ----------------------------------------------------------------------------- windows
+
+def windows(S, A, N, fall):
+    """[(kind, target row)] of one episode on Z = first state + next states: Z[L] is the last row."""
+    L, t = len(S), up.tilt(np.vstack([S[:1], N]))
+    out = [("fall", L - LEAD)] if fall and L >= MIN_FALL else []
+    for r, end in p3.events(t[1:]):
+        if end is not None:
+            first, end = r + 1, end + 1
+            top = first + int(np.argmax(t[first:end]))
+            out += [("recovery", k) for k in (top, first + OWN, top + OWN)]
+    m = L // 2 + OWN
+    if not fall and m >= 50 and m + 50 <= L and (t[m - 50:m + 50] < p3.TILT).all():
+        out.append(("walking", m))
+    return [(kind, k) for kind, k in out if H + OWN - 1 <= k <= L]
+
+
+class Set:
+    """The pieces of one walker: 32 recorded states, the actions, the real target state, the episode."""
+
+    def __init__(self):
+        self.x = {k: [] for k in KINDS}
+
+    def add(self, eps, name, kinds=KINDS):
+        for n, (S, A, N, fall) in enumerate(eps):
+            Z = np.vstack([S[:1], N])
+            for kind, k in windows(S, A, N, fall):
+                if kind in kinds:
+                    j = k - OWN                                                        # the last recorded row
+                    self.x[kind].append((Z[j - H + 1:j + 1].copy(), A[j - H + 1:j + OWN].copy(), Z[k].copy(), f"{name}/{n}"))
+
+    def pack(self):
+        out = {}
+        for kind, x in self.x.items():
+            if x:
+                S, A, T, ep = zip(*x)
+                inv = np.unique(ep, return_inverse=True)[1]
+                draws = np.random.default_rng(0).multinomial(n := inv.max() + 1, np.full(n, 1 / n), 2000)
+                out[kind] = dict(S=np.stack(S), A=np.stack(A), T=np.stack(T), w=np.vstack([np.ones(len(inv)), draws[:, inv]]), episodes=int(n))
+        self.x = None
+        return out
+
+
+def score(sd, norm, d):
+    """{kept | recovery | walking: values [1 + resamples]} of one walker."""
+    out = {}
+    for kind, x in d.items():
+        real, before = up.tilt(x["T"]), up.tilt(x["S"][:, -1])
+        t = up.tilt(up.roll(sd, norm, x["S"], x["A"], OWN)[:, :, -1])                   # [heads, n]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            if kind == "fall":
+                out["kept"] = (x["w"] @ (t.mean(0) - before)) / (x["w"] @ (real - before))
+            else:
+                out[kind] = np.sqrt((x["w"] @ ((t - real) ** 2).T) / x["w"].sum(1, keepdims=True)).mean(1)
+    return out
+
+
+def stops(sd, norm, path, sr, probe_episodes):
+    with np.load(path, allow_pickle=False) as z:
+        tr = {k: z[k] for k in ("next_state", "action", "termination_observation", "done", "terminated", "time_out")}
+    eps = probe_episodes(tr, norm)
+    r = sr.score([h.termination_layers for h in sd.auxiliary_heads], eps, sd, "cpu")
+    return np.array([r["detection"] * r["falls"], r["falls"], r["false_stop"] * r["surviving"], r["surviving"]])
+
+
+def same_moments(paths, folder, tools, norm, out):
+    """{model: {walker: {sim, model, gap}}}: go2_same_moments.py score for every model on the same simulator runs."""
+    import go2_same_moments as sm
+    res, h24 = {}, sm.p3.H24_SHA
+    for n, path in paths.items():
+        sm.p3.H24_SHA = sm.st.sha(path)                                                # the frozen tool scores one model, named by this constant
+        try:
+            sm.score(SimpleNamespace(pick=f"{folder}/pick", sim=f"{folder}/sim", tools=tools, h24=path, norm=norm, out=str(out / f"same_moments_{n}")))
+        finally:
+            sm.p3.H24_SHA = h24
+        t = json.loads((out / f"same_moments_{n}/same_moments.json").read_text())["table"]["x0.30, before a fall"]
+        res[n] = {w: {c: t[c][k] for c in ("sim", "model", "gap")} for w, k in (("START", "START"), ("7101", "own"), ("s2", "s2"))}
+    return res
+
+
+# ----------------------------------------------------------------------------- reading (numbers in, text out)
+
+def reading(test, train, recovery, gap):
+    """test, train: {arm: {seed: kept}}; recovery: arm 2's error / H24's; gap: {walker: model minus simulator} of arm 2, or None."""
+    mean = lambda d: float(np.mean(list(d.values())))
+    diff = {s: test["own2"][s] - test["own1"][s] for s in sorted(set(test["own1"]) & set(test["own2"]))}
+    a, b, out = mean(test["own2"]), mean(train["own2"]), []
+    if a >= 0.90:
+        why = ["no simulator share"] if gap is None else [f"{w} is {100 * g:+.0f} points from the simulator" for w, g in gap.items() if abs(g) > 0.10]
+        why += [f"the recovery error is {recovery:.2f} times that of H24"] * bool(recovery > 1.10)
+        out.append("Missing own tilted data is the cause" if not why else "NOT DECIDED: the test falls are kept, but " + " and ".join(why))
+    if b >= 0.90 > a:
+        out.append("Still data: more different falls")
+    if b < 0.75:
+        out.append("The model does not take them in: network or training")
+    if 0.75 <= a < 0.90:
+        out.append("Data are a part. The training versions run on top of arm 2")
+    out = [f"arm 2: test falls {a:.2f}, training falls {b:.2f} -> " + (" | ".join(out) or "NOT DECIDED: no line of the table holds")]
+    if diff:
+        m, up_ = mean(diff), sum(v > 0 for v in diff.values())
+        text = f"arm 2 minus arm 1 on test falls: {m:+.2f} (" + ", ".join(f"seed {s} {v:+.2f}" for s, v in diff.items()) + ") -> "
+        if len(diff) == 1:
+            text += "under +0.10: STOP and tell the advisor" if m < 0.10 else "+0.10 or more: two more seeds"
+        elif len(diff) == 2:
+            text += "two seeds: the third is missing"
+        else:
+            text += ("OWN TILTED DATA HELP: +0.15 on average and higher in every seed. Next: arm 2 with natural drawing" if m >= 0.15 and up_ == len(diff)
+                     else f"NOT SHOWN: needs +0.15 on average and higher in {len(diff)} of {len(diff)}, higher in {up_}")
+        out.append(text)
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for x in ("--fits", "--pools", "--h24", "--norm", "--out"):
+        p.add_argument(x, required=True)
+    p.add_argument("--same-moments", default=None, help="folder of the finished same-moments test (pick, sim)")
+    p.add_argument("--tools", default=None, help="folder of t31_rekap.py, for --same-moments")
+    p.add_argument("--more-pull", action="append", default=[], help="another walker for the upright table only: name=recordings")
+    a = p.parse_args(argv)
+    out = Path(a.out)
+    if out.exists():
+        raise SystemExit(f"{out} exists")
+    if a.same_moments and not a.tools:
+        raise SystemExit("--same-moments needs --tools")
+    import torch
+    import go2_g0_replay as rp
+    import go2_stop_retrain as sr
+    from go2_d2_qualify import probe_episodes
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 3)))
+    pools = json.loads((Path(a.pools) / "pools.json").read_text())
+    P.separate(sum(pools["train"].values(), []), pools["test"])
+    paths = {"H24": a.h24}
+    for f in sorted(Path(a.fits).glob("own*_s*/stop/reload_ok")):
+        d, rec = f.parents[1], json.loads((f.parents[1] / "wm.pt.pilot.json").read_text())
+        arm = d.name.split("_s")[0]
+        if rec["new_segments_sha256"] not in (None, P.sha256(Path(a.pools) / f"arm{arm[3]}/new.json")) or rec["draws_only"]:
+            raise SystemExit(f"{d.name} was not fitted on these pools")
+        paths[d.name] = str(d / "stop/wm_stop.pt")
+    arms = {arm: [n for n in paths if n.split("_s")[0] == arm] for arm in ("own0", "own1", "own2", "own2n")}
+    if not (arms["own1"] and arms["own2"]):
+        raise SystemExit("arm 1 and arm 2 are needed")
+    models = {}
+    for n, path in paths.items():
+        sd, hist, norm, _ = rp.load_model(path, a.norm, "cpu")
+        if hist != H:
+            raise SystemExit(f"{path}: history {hist}")
+        models[n] = sd, norm
+
+    data, pull, stop, count = {}, {}, {}, {}
+    who = {h: w for w, h in P.WALKERS.items()}
+    floor = lambda r: abs(r["floor"] - P.FLOOR) < 1e-6
+    for r in pools["test"]:                                                            # one recording in memory at a time
+        w = who.get(r["checkpoint_sha256"][:12])
+        if w is None or not floor(r):
+            continue
+        if P.sha256(r["path"]) != r["sha256"]:
+            raise SystemExit(f"{r['path']} changed")
+        eps = up.episodes(r["path"])
+        data.setdefault(("test", w), Set()).add(eps, r["sha256"][:12])
+        pull.setdefault(w, []).append(up.starts(eps))
+        del eps
+        for n, (sd, norm) in models.items():
+            stop[n, w] = stop.get((n, w), 0) + stops(sd, norm, r["path"], sr, probe_episodes)
+    for w in P.WALKERS:                                                                # the training falls
+        f = Path(a.pools) / "parts" / ("tilted_s2" if w == "s2" else "tilted_own") / f"{w}s*.csv"
+        data.setdefault(("training", w), Set()).add(up.episodes(str(f)), "pool", ("fall",))
+    missing = [w for w in WALKERS if ("test", w) not in data]
+    if missing:
+        raise SystemExit(f"no test recording of {missing}")
+    for x in a.more_pull:
+        w, src = x.split("=", 1)
+        pull[w] = [up.starts(up.episodes(src))]
+    pull = {w: {k: tuple(np.concatenate(c) for c in zip(*(x[k] for x in xs if k in x))) for k in ("recovery", "fall") if any(k in x for x in xs)} for w, xs in pull.items()}
+    data = {k: v.pack() for k, v in data.items()}
+    if any("fall" not in data[part, w] for part in ("test", "training") for w in WALKERS):
+        raise SystemExit("a walker has no usable fall")
+    R = {n: {k: score(sd, norm, d) for k, d in data.items()} for n, (sd, norm) in models.items()}
+
+    alone = same_moments(paths, a.same_moments, a.tools, a.norm, out) if a.same_moments else {}
+
+    iv = lambda v: "{:.2f} [{:.2f}, {:.2f}]".format(v[0], *np.nanpercentile(v[1:], [2.5, 97.5]))
+    group = lambda arm, f: np.mean([f(n) for n in arms[arm]], 0)
+    both = lambda part, k: lambda n: np.mean([R[n][part, w][k] for w in WALKERS], 0)
+    T = ["OWN-DATA TEST. Models: " + ", ".join(f"{n} {P.sha256(x)[:12]}" for n, x in paths.items())]
+    for part in ("test", "training"):
+        T.append(f"KEPT ON {part.upper()} FALLS, 8 own steps [95 %, whole episodes]" + (" (arm 2 trained on START and 7101 of them, arms 0 and 1 on s2)" if part == "training" else ""))
+        show = [w for w in P.WALKERS if "fall" in data.get((part, w), {})]
+        T.append("  falls: " + ", ".join(f"{w} {len(data[part, w]['fall']['S'])}" for w in show))
+        T += [f"  {n:12s} mean of START and 7101 {iv(both(part, 'kept')(n))} | " + " | ".join(f"{w} {iv(R[n][part, w]['kept'])}" for w in show) for n in paths]
+    for k in ("recovery", "walking"):
+        show = [w for w in P.WALKERS if k in data.get(("test", w), {})]
+        T.append(f"{k.upper()}: tilt error after 8 own steps (deg) and its ratio to H24. Pieces / episodes: "
+                 + ", ".join(f"{w} {len(data['test', w][k]['S'])}/{data['test', w][k]['episodes']}" for w in show))
+        T += [f"  {n:12s} " + " | ".join(f"{w} {iv(v := R[n]['test', w][k])}, x {iv(v / R['H24']['test', w][k])}" for w in show) for n in paths]
+    T.append("STOP OUTPUT on recorded test rows: falls detected, false stops")
+    T += [f"  {n:12s} " + " | ".join(f"{w} {v[0] / max(v[1], 1):.2f}, {v[2] / max(v[3], 1):.3f}" for w in P.WALKERS if (v := stop.get((n, w))) is not None) for n in paths]
+    if alone:
+        T.append("ALONE FROM THE SAME MOMENTS, x0.30, before a fall: falls in the simulator / in the model / difference (points)")
+        T += [f"  {n:12s} " + " | ".join(f"{w} {100 * v['sim']['p']:.0f} / {100 * v['model']['p']:.0f} / {100 * v['gap']['p']:+.0f} [{100 * v['gap']['ci'][0]:+.0f}, {100 * v['gap']['ci'][1]:+.0f}]"
+                                         for w, v in x.items()) for n, x in alone.items()]
+    else:
+        T.append("ALONE FROM THE SAME MOMENTS: not given")
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        pulls = up.print_table(pull, models)
+    T += said.getvalue().splitlines()
+    per_seed = lambda part: {arm: {n.split("_s")[1]: float(both(part, "kept")(n)[0]) for n in arms[arm]} for arm in ("own1", "own2")}
+    rec = [w for w in WALKERS if "recovery" in data["test", w]]
+    if not rec:
+        raise SystemExit("no recovery in the test recordings of START and 7101")
+    size = np.array([len(data["test", w]["recovery"]["S"]) for w in rec])
+    pooled = lambda n: float(np.sqrt(sum(size * [R[n]["test", w]["recovery"][0] ** 2 for w in rec]) / size.sum()))
+    ratio = float(group("own2", pooled)) / pooled("H24")
+    gap = {w: float(np.mean([alone[n][w]["gap"]["p"] for n in arms["own2"]])) for w in WALKERS} if alone else None
+    d = group("own2", both("test", "kept")) - group("own1", both("test", "kept"))
+    E = [f"arm 2 minus arm 1, test falls: {iv(d)}; recovery error of arm 2 / H24 (all pieces of {' and '.join(rec)} together): {ratio:.2f}", *("READING " + x for x in reading(per_seed("test"), per_seed("training"), ratio, gap))]
+    print("\n".join(T + E))
+    out.mkdir(parents=True, exist_ok=True)
+    num = lambda v: [float(v[0]), *(float(x) for x in np.nanpercentile(v[1:], [2.5, 97.5]))]
+    (out / "own_data.json").write_text(json.dumps(dict(models={n: dict(path=x, sha256=P.sha256(x)) for n, x in paths.items()}, reading=E, alone=alone, upright=pulls,
+        numbers={n: {"|".join(k): {q: num(v) for q, v in d.items()} for k, d in x.items()} for n, x in R.items()}, stops={f"{n}|{w}": v.tolist() for (n, w), v in stop.items()},
+        pools_sha256=P.sha256(Path(a.pools) / "pools.json"), tool_sha256=P.sha256(__file__)), indent=1))
+    (out / "own_data.txt").write_text("\n".join(T + E) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

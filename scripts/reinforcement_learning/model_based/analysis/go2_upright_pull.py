@@ -79,27 +79,32 @@ def starts(eps):
             for k, r in rows.items() if r}
 
 
-def pull(sd, norm, windows):
-    """{kind: dict(n, real tipping at step 1, steps {step: (mean, low, high)})}, deg/s."""
+def roll(sd, norm, S, A, steps):
+    """The model's own states [heads, n, steps, 45], raw units: S [n, 32, 45] recorded, A [n, 32 + steps - 1, 12] recorded actions."""
     import torch
     scaled = lambda x, k: torch.from_numpy(((x - norm[f"{k}_mean"]) / norm[f"{k}_std"]).astype(np.float32))
+    s, a, own = scaled(S, "state"), scaled(A, "action"), []
+    with torch.no_grad():
+        y0, h0 = sd.state_base.memory.rnn(torch.cat([s, a[:, :H]], -1))
+        for head in sd.state_heads:
+            y, h, x, rows = y0[:, -1], h0, s[:, -1:], []
+            for k in range(steps):
+                p = head(y, x)[0]
+                rows.append(p.numpy() * norm["state_std"] + norm["state_mean"])
+                if k + 1 < steps:
+                    x = p[:, None]
+                    y, h = sd.state_base.memory.rnn(torch.cat([x, a[:, H + k:H + k + 1]], -1), h)
+                    y = y[:, -1]
+            own.append(np.stack(rows, 1))
+    return np.stack(own)
+
+
+def pull(sd, norm, windows):
+    """{kind: dict(n, real tipping at step 1, steps {step: (mean, low, high)})}, deg/s."""
     out = {}
     for kind, (S, A, N) in windows.items():
-        s, a, own = scaled(S, "state"), scaled(A, "action"), []
-        with torch.no_grad():
-            y0, h0 = sd.state_base.memory.rnn(torch.cat([s, a[:, :H]], -1))
-            for head in sd.state_heads:
-                y, h, x, rows = y0[:, -1], h0, s[:, -1:], []
-                for k in range(N.shape[1]):
-                    p = head(y, x)[0]
-                    rows.append(p.numpy() * norm["state_std"] + norm["state_mean"])
-                    if k + 1 < N.shape[1]:
-                        x = p[:, None]
-                        y, h = sd.state_base.memory.rnn(torch.cat([x, a[:, H + k:H + k + 1]], -1), h)
-                        y = y[:, -1]
-                own.append(tipping(np.stack(rows, 1)))
         real = tipping(N)
-        d = np.mean(own, 0) - real
+        d = tipping(roll(sd, norm, S, A, N.shape[1])).mean(0) - real
         b = d[np.random.default_rng(0).integers(0, len(d), (2000, len(d)))].mean(1)
         lo, hi = np.percentile(b, [2.5, 97.5], axis=0)
         out[kind] = dict(n=len(d), real=float(real[:, 0].mean()), steps={k: (float(d[:, k - 1].mean()), float(lo[k - 1]), float(hi[k - 1])) for k in STEPS})

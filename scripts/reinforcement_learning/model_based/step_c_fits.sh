@@ -15,6 +15,7 @@
 #   own2n       own2 with natural drawing: every window counts the same
 # Run it in the container, from the worktree that holds this file (committed, clean):
 #   bash scripts/reinforcement_learning/model_based/step_c_fits.sh check                          CPU, no approval
+#   SEEDS=<seed> bash scripts/reinforcement_learning/model_based/step_c_fits.sh draws           CPU: the real 300 updates drawn and counted, no fit
 #   SEEDS="a b c" APPROVED=<commit> setsid nohup bash scripts/reinforcement_learning/model_based/step_c_fits.sh fit \
 #     > /workspace/approvals/step_c.out 2>&1 < /dev/null &                                                  GPU, needs approval
 #   step_c_fits.sh options <arm>                                                                  prints the arm's options
@@ -47,7 +48,7 @@ arm() {   # $1 arm -> its options
 [ "$(arm closed)" = "$(arm mixed) --reach-fall" ] || die "models 2 and 3 must differ only in --reach-fall"
 MODE=${1:-}
 [ "$MODE" != options ] || { arm "${2:-}" || die "unknown arm ${2:-}"; exit 0; }
-[ "$MODE" = check ] || [ "$MODE" = fit ] || die "usage: $0 check|fit|options <arm>"
+[ "$MODE" = check ] || [ "$MODE" = draws ] || [ "$MODE" = fit ] || die "usage: $0 check|draws|fit|options <arm>"
 BASE=${BASE:-/workspace}
 PROJECT=$BASE/Uncertainty-Aware-Robotic-World-Model-Go2
 RWM=$PROJECT/upstream/robotic_world_model RSL=${RSL:-$PROJECT/upstream/rsl_rl_rwm} RSL_EXPECT=6b4eaf6ed352
@@ -257,8 +258,19 @@ if [ "$MODE" = check ]; then
   echo "STEP C CHECK PASS -> $OUT (commit $HEAD)"; exit 0
 fi
 
-# ---- fit (GPU)
 [ -n "${SEEDS:-}" ] || die "give SEEDS (new fit seeds, from the approval row)"
+if [ "$MODE" = draws ]; then
+  export CUDA_VISIBLE_DEVICES=""
+  OUT=$WT/logs/step_c/draws_$(date -u +%m%d_%H%M%S)
+  for s in $SEEDS; do for x in $ARMS; do
+    d=$OUT/${x}_s$s; mkdir -p "$d"
+    run "$x" "$s" "$d" --iterations 300 --device cpu --draws-only || die "$x ($d/fit.log)"
+  done; done
+  table "$OUT" || die "the arms or the recordings are not as planned"
+  echo "STEP C DRAWS PASS -> $OUT (commit $HEAD)"; exit 0
+fi
+
+# ---- fit (GPU)
 [ "${APPROVED:-}" = "$HEAD" ] || die "APPROVED must be the approved commit; this worktree is at $HEAD"
 export CUDA_VISIBLE_DEVICES=0; DEVICE=cuda:0
 mkdir -p "$(dirname "$LOCK")"; exec 8> "$LOCK"
