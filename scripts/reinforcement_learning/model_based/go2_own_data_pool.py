@@ -217,11 +217,11 @@ def check(a):
             w = f.name.split("s", 1)[0] if not f.name.startswith("s2s") else "s2"
             k = counts(pd.read_csv(f, header=None).values.astype(np.float32))
             need((k[5] == 0) == part.startswith("calm") and k[1] >= MIN_ROWS, f"{f.name} is in the wrong part")
-            total[part, w] = np.add(total.get((part, w), 0), [1, *k])
-    zero = np.zeros(7, int)
-    print(f"{'part':11s} {'walker':6s} episodes  falls    rows   10-20   20-30   30-45 deg")
+            total[part, w] = np.add(total.get((part, w), 0), [1, *k, k[5] * k[0]])
+    zero = np.zeros(8, int)
+    print(f"{'part':11s} {'walker':6s} episodes  falls    rows   10-20   20-30   30-45 deg   tilted rows in fall episodes")
     for (part, w), v in total.items():
-        print(f"{part:11s} {w:6s} {v[0]:8d} {v[1]:6d} {v[2]:7d} {v[3]:7d} {v[4]:7d} {v[5]:7d}")
+        print(f"{part:11s} {w:6s} {v[0]:8d} {v[1]:6d} {v[2]:7d} {v[3]:7d} {v[4]:7d} {v[5]:7d}       {100 * v[7] / max(v[6], 1):3.0f} %")
     get = lambda part, *ws: sum((total.get((part, w), zero) for w in ws), zero)
     s2, own = get("tilted_s2", "s2"), get("tilted_own", "START", "7101")
     off = lambda x, y: abs(x - y) / max(x, y, 1)
