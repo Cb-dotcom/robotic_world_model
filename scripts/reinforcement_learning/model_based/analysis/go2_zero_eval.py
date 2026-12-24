@@ -24,8 +24,13 @@ READINGS (limits are the constants; an arm holds only if all its three walkers d
                                         than 5 times its real rate in this test (S2_MODEL, S2_REAL: fixed before the run)
   3 stands still, each arm              speed ratio in the simulator < 0.30
   4 uncertainty during training         description only: the training curves beside the simulator result
+  5 walks with more time? (penalty)     speed ratio in the simulator >= 0.80, at 2,500 updates and at the full length
+  A training longer than 2,500 updates is read twice with the same readings: the three walkers saved around 2,500 updates
+  (2400, 2450, 2500) and the last three.
   Shorter training than 2,500 updates and no walker with the penalty walks: "NOT DECIDED, MAYBE TOO SHORT".
-  One training seed per arm: "seen once".
+  One training seed per arm: "seen once" in this run.
+  Per training stage, description only: imagined episodes past 45 and past 60 degrees (60 is the simulator's fall limit), and
+  the share of them that the model's stop ended.
 
 Open points (simplest reading chosen)
   - Same floor AND same starts is not possible. The model has no floor input: it reads the floor from its memory. A start at
@@ -244,18 +249,20 @@ def readings(rows, updates, s2=None):
     return out
 
 
-def curves(log, points=11):
-    """Training curve lines from imagination_log.jsonl: means over up to `points` equal blocks of updates."""
+def curves(log, size=250):
+    """Training curve lines from imagination_log.jsonl: means over blocks of updates, then the last 100 before each reading."""
     recs = [json.loads(line) for line in Path(log).read_text().splitlines()]
-    size = max(-(-len(recs) // points), 1)
-    lines = ["  updates    | uncertainty | tracking | speed ratio | later falls per 1,000 s (of all seconds), history / reset start | tilt > 45 without fall"]
-    for i in range(0, len(recs), size):
-        b = recs[i:i + size]
+    blocks = [recs[i:i + size] for i in range(0, len(recs), size)] + [recs[n - 100:n] for n in sorted({FULL_LENGTH, len(recs)}) if 100 <= n <= len(recs)]
+    lines = ["  updates    | uncertainty | tracking | speed ratio | later falls per 1,000 s (of all seconds), history / reset start | episodes past 45 degrees, share stopped | past 60 degrees, share stopped"]
+    for b in blocks:
         total, mean = (lambda k: sum(r[k] for r in b)), (lambda k: sum(r[k] or 0.0 for r in b) / len(b))
         rate = lambda k: f"{1000 * (total(k + '_falls') - total(k + '_falls_early')) / total(k + '_seconds'):8.2f}" if total(k + "_seconds") else "       -"
-        no_fall = sum(total(k + "_tilt45") - total(k + "_tilt45_falls") for k in ("history", "reset", "cold"))
+        tilts = []
+        for d in ("tilt45", "tilt60"):          # an episode can pass the limit in one block and stop in the next: the share can be a little over 100 %
+            n, stopped = (sum(total(f"{k}_{d}{x}") for k in ("history", "reset", "cold")) for x in ("", "_falls"))
+            tilts.append(f"{n:7d}, {100 * stopped / n:5.1f} %" if n else f"{n:7d},       -")
         lines.append(f"  {b[0]['iteration']:4d}-{b[-1]['iteration']:4d}  | {mean('uncertainty'):11.3f} | {mean('tracking'):8.3f} | "
-                     f"{mean('speed_ratio'):11.3f} | {rate('history')} / {rate('reset')}{'':26s}| {no_fall}")
+                     f"{mean('speed_ratio'):11.3f} | {rate('history')} / {rate('reset')}{'':26s}| {tilts[0]}{'':22s} | {tilts[1]}")
     return lines
 
 
@@ -266,28 +273,37 @@ def report(folder):
     if len(length) != 1:
         raise ValueError(f"the two trainings have different lengths: {sorted(length)}")
     updates = length.pop()
-    model, rows, lines = json.loads((folder / "model.json").read_text())["walkers"], {a: [] for a in ARMS}, []
+    model, lines = json.loads((folder / "model.json").read_text())["walkers"], []
+    lengths = sorted({min(updates, FULL_LENGTH), updates})
+    rows = {n: {a: [] for a in ARMS} for n in lengths}
     lines.append("walker           | tracking sim / model | falls sim / model, first second + later | speed ratio sim / model | uncertainty | starts at a reset in the model: tracking, falls, speed ratio")
     for tag in sorted(model, key=lambda t: (list(ARMS).index(t.split("_")[0]), int(t.split("_")[1]))):
         arm, it = tag.split("_")
         with (folder / f"sim_{tag}.csv").open(newline="") as f:
             episodes = list(csv.DictReader(f))
         r = row(json.loads((folder / f"sim_{tag}_summary.json").read_text()), model[tag], episodes)
-        rows[arm].append(r)
+        rows[next(n for n in lengths if int(it) <= n)][arm].append(r)
         lines.append(f"{ARMS[arm]}, {int(it):5d} | {r['track_sim']:12.3f} / {r['track_model']:.3f} | {r['early_sim']:9d} + {r['falls_sim']} / {r['early_model']} + {r['falls_model']:<14d} | "
                      f"{r['speed_sim']:15.3f} / {r['speed_model']:.3f} | {r['uncertainty']:11.3f} | "
                      f"{r['track_reset']:.3f}, {r['early_reset']} + {r['falls_reset']}, {r['speed_reset']:.3f}")
-    answers = readings(rows, updates)
-    late = [r[k] for a in ARMS for r in rows[a] for k in ("late_s_sim", "late_s_model")]
+    answers = {n: readings(rows[n], n) for n in lengths}
+    every = [r for n in lengths for a in ARMS for r in rows[n][a]]
+    late = [r[k] for r in every for k in ("late_s_sim", "late_s_model")]
     lines.append(f"{updates} updates per arm; time later than one second after a start: {min(late):.0f} to {max(late):.0f} s per number")
-    lines.append(f"each number: {rows['pen1'][0]['seconds']:.0f} robot-seconds; normal floor, episodes of {EPISODE * DT:.2f} s, no pushes. "
+    lines.append(f"each number: {every[0]['seconds']:.0f} robot-seconds; normal floor, episodes of {EPISODE * DT:.2f} s, no pushes. "
                  "Model = starts from normal-floor histories; the readings use these")
-    lines += ["", *(f"{q} {a}" for q, a in answers), "4. Does uncertainty show during training which walker fails? Description only:"]
+    for n in lengths:
+        lines += ["", f"READINGS AT {n} UPDATES", *(f"{q} {a}" for q, a in answers[n])]
+    more = {n: verdict([r["speed_sim"] >= WALKS_MIN for r in rows[n]["pen1"]]) for n in lengths}
+    lines += ["", f"5. Does the walker with the penalty walk (speed ratio {WALKS_MIN:.2f} or more in the simulator)? "
+              + ", ".join(f"at {n} updates: {a}" for n, a in more.items())
+              + ("" if len(lengths) > 1 else ". More time: NOT DECIDED, no longer training"),
+              "4. Does uncertainty show during training which walker fails? Description only:"]
     for arm, name in ARMS.items():
-        lines += [f" {name}, in the simulator at the end: later falls {[r['falls_sim'] for r in rows[arm]]}, "
-                  f"tracking {[round(r['track_sim'], 3) for r in rows[arm]]}", *curves(folder / f"{arm}_imagination.jsonl")]
-    lines += ["SEEN ONCE: one training seed per arm; the three walkers of an arm come from one training."]
-    (folder / "result.json").write_text(json.dumps(dict(updates=updates, rows=rows, readings=dict(answers)), indent=1))
+        lines += [f" {name}, in the simulator: " + "; ".join(f"at {n} updates later falls {[r['falls_sim'] for r in rows[n][arm]]}, "
+                  f"tracking {[round(r['track_sim'], 3) for r in rows[n][arm]]}" for n in lengths), *curves(folder / f"{arm}_imagination.jsonl")]
+    lines += ["SEEN ONCE: one training seed per arm in this run; the walkers of an arm come from one training."]
+    (folder / "result.json").write_text(json.dumps(dict(updates=updates, rows=rows, walks_with_penalty=more, readings={n: dict(a) for n, a in answers.items()}), indent=1))
     (folder / "result.txt").write_text("\n".join(lines) + "\n")
     return lines
 

@@ -4,8 +4,10 @@ made-up data, stand-ins for the GPU, the simulator and the trainer."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -54,6 +56,7 @@ class ScriptedEnv:
         s = self.script[self.t]
         g = torch.tensor([[0.0, 0, -1]] * 4)
         g[s.get("tilt", [])] = torch.tensor([0.0, 0.8, -0.6])          # 53 degrees
+        g[s.get("over", [])] = torch.tensor([0.0, 0.9, -0.4])          # 66 degrees
         self._compute_imagination_reward_terms(dict(projected_gravity=g, base_lin_vel=torch.tensor([[0.0, 0.25, 9]] * 4)))
         self.epistemic_uncertainty = torch.full((4,), float(self.t))
         fall, out = torch.zeros(4, dtype=torch.bool), torch.zeros(4, dtype=torch.bool)
@@ -67,7 +70,7 @@ class ScriptedEnv:
 
 
 def test_recorder_counts_by_hand(tmp_path):
-    env = ScriptedEnv([dict(tilt=[0, 1]), dict(tilt=[0], fall=[0], out=[2], reset=[True, False]),
+    env = ScriptedEnv([dict(tilt=[0, 1]), dict(over=[0], fall=[0], out=[2], reset=[True, False]),
                        dict(tilt=[1]), dict(fall=[0, 1, 3], out=[3], reset=[False, True, True])])
     env._step_dt, env.episode_length_buf = 0.02, torch.tensor([49, 49, 0, 49])       # robot 1 falls in step 53, robots 0 and 3 early or not
     rec = ImaginationRecorder(env, tmp_path / "log.jsonl")
@@ -83,6 +86,7 @@ def test_recorder_counts_by_hand(tmp_path):
     # ages at the falls: robot 0 step 51 (later), then 2 (first second); robot 1 step 53; robot 3 step 53
     early = lambda r: [r[f"{k}_falls_early"] for k in ("history", "reset", "cold")]
     assert early(a) == [0, 0, 0] and early(b) == [0, 1, 0]
+    assert [[r[f"history_tilt60{x}"] for x in ("", "_falls")] for r in (a, b)] == [[1, 1], [0, 0]]    # robot 1 stays under 60
     assert get(b, "reset") == (0.04, 1, 1, 0, 0) and get(b, "history") == (0.12, 2, 1, 0, 1)
     assert (a["tracking"], a["speed_ratio"], a["uncertainty"], b["uncertainty"]) == (0.5, 0.25, 0.5, 2.5)
     assert b["penalty_per_step"] == pytest.approx(-0.05) and "gpu_peak_mib" not in a
@@ -132,7 +136,8 @@ def test_training_is_the_same_with_and_without_the_recorder_and_as_before(data, 
     (tmp_path / "updates").write_text("3\n")               # planned for 9 updates, ended after 3: must equal a run planned for 3
     jobs = {}
     for name, mb, extra in (("before", old, []), ("off", MB, []), ("on", MB, ["--record-imagination"]),
-                            ("stopped", MB, ["--max-iterations", "9", "--stop-file", str(tmp_path / "updates")])):
+                            ("stopped", MB, ["--max-iterations", "9", "--stop-file", str(tmp_path / "updates")]),
+                            ("longer", MB, ["--max-iterations", "6"])):       # not ended early: its update 3 must be the same
         (tmp_path / name).mkdir()
         jobs[name] = subprocess.Popen(
             [sys.executable, str(tmp_path / "driver.py"), str(mb), str(data / "e16.npz"), str(data / "wm.pt"), str(data / "t16/start_data"),
@@ -145,7 +150,7 @@ def test_training_is_the_same_with_and_without_the_recorder_and_as_before(data, 
         run = next((tmp_path / name).glob("logs/offline/go2_flat/*_7"))
         args = json.loads((run / "run_args.json").read_text())["args"]
         got[name] = run, [torch.load(run / f"policy_{i}.pt", weights_only=False) for i in (0, 2)], args
-    for name in ("off", "on", "stopped"):
+    for name in ("off", "on", "stopped", "longer"):
         for a, b in zip(got["before"][1], got[name][1]):
             assert all(torch.equal(a["model_state_dict"][k], b["model_state_dict"][k]) for k in a["model_state_dict"])
             assert a["optimizer_state_dict"]["param_groups"] == b["optimizer_state_dict"]["param_groups"]          # the learning rate too
@@ -314,7 +319,7 @@ def write_results(folder, updates=2500, **change):
     """What the training, the simulator test and the model test leave in the run folder."""
     model = {}
     for arm in ev.ARMS:
-        for it in (updates - 100, updates - 50, updates - 1):
+        for it in (*((2400, 2450, 2500) if updates > 2500 else ()), updates - 100, updates - 50, updates - 1):
             ck = str(folder / f"{arm}/policy_{it}.pt")
             model[f"{arm}_{it}"] = dict(
                 policy=ck, reset=dict(track_per_step=0.1, terminations=99, falls_early=90, falls_late=9, seconds_late=9e3, speed_ratio=0.1),
@@ -324,7 +329,7 @@ def write_results(folder, updates=2500, **change):
                        summary=dict(track_per_step=0.88, falls=30, speed_ratio=0.9, exposure_s=20971.52))
             (folder / f"sim_{arm}_{it}.csv").write_text("fall,length\n" + "True,20\n" * 5 + "True,200\n" * 25 + "False,256\n" * 9)
             (folder / f"sim_{arm}_{it}_summary.json").write_text(json.dumps(dict(sim, **change)))
-        kinds = {f"{k}_{c}": 1 for k in ("history", "reset", "cold") for c in ("episodes", "falls", "falls_early", "tilt45", "tilt45_falls", "seconds")}
+        kinds = {f"{k}_{c}": 1 for k in ("history", "reset", "cold") for c in ("episodes", "falls", "falls_early", "tilt45", "tilt45_falls", "tilt60", "tilt60_falls", "seconds")}
         (folder / f"{arm}_imagination.jsonl").write_text("".join(
             json.dumps(dict(iteration=i, tracking=0.5, speed_ratio=None, uncertainty=i / 10, **kinds)) + "\n" for i in range(updates)))
     (folder / "model.json").write_text(json.dumps(dict(walkers=model)))
@@ -335,10 +340,18 @@ def test_report(tmp_path):
     text = "\n".join(ev.report(tmp_path))
     assert "2. Do falls stay missing with the penalty? YES" in text and "SEEN ONCE" in text
     r = json.loads((tmp_path / "result.json").read_text())
-    assert r["updates"] == 2500 and [r["rows"]["pen0"][0][k] for k in ("early_sim", "falls_sim", "early_model", "falls_model")] == [5, 25, 20, 2]
+    assert r["updates"] == 2500 and [r["rows"]["2500"]["pen0"][0][k] for k in ("early_sim", "falls_sim", "early_model", "falls_model")] == [5, 25, 20, 2]
     write_results(tmp_path, 1500)                               # 25 later real falls: decided; the short length is in the report
     text = "\n".join(ev.report(tmp_path))
     assert "1500 updates per arm" in text and "2. Do falls stay missing with the penalty? YES" in text
+    write_results(tmp_path, 5000)                               # two readings, each from its own three walkers
+    for it in (2400, 2450, 2500):
+        f = tmp_path / f"sim_pen1_{it}_summary.json"
+        f.write_text(f.read_text().replace('"speed_ratio": 0.9', '"speed_ratio": 0.2'))
+    text = "\n".join(ev.report(tmp_path))
+    assert "at 2500 updates: NO, at 5000 updates: YES" in text and text.count("2. Do falls stay missing with the penalty? YES") == 2
+    r = json.loads((tmp_path / "result.json").read_text())
+    assert [r["readings"][n]["3. Does it stand still (penalty 1)?"] for n in ("2500", "5000")] == ["YES", "NO"]
     (tmp_path / "pen0_imagination.jsonl").write_text("{}\n")
     with pytest.raises(ValueError, match="different lengths"):
         ev.report(tmp_path)
@@ -349,21 +362,34 @@ def test_report(tmp_path):
             ev.report(tmp_path)
 
 
+def test_stage_table_counts_stops_past_45_and_60(tmp_path):
+    zero = {f"{k}_{c}": 0 for k in ("history", "reset", "cold") for c in ("falls", "falls_early", "seconds", "tilt45", "tilt45_falls", "tilt60", "tilt60_falls")}
+    rec = lambda i: dict(zero, iteration=i, tracking=0.5, speed_ratio=0.5, uncertainty=1.0, history_tilt45=3, reset_tilt45=1, history_tilt45_falls=1,
+                         history_tilt60=int(i >= 250), reset_tilt60_falls=int(i >= 250))
+    (tmp_path / "log").write_text("".join(json.dumps(rec(i)) + "\n" for i in range(5000)))
+    lines = ev.curves(tmp_path / "log")
+    assert len(lines) == 1 + 20 + 2 and [x.split("|")[0].split() for x in lines[-2:]] == [["2400-2499"], ["4900-4999"]]
+    cells = [[c.split() for c in x.split("|")[-2:]] for x in (lines[1], lines[2])]
+    assert cells == [[["1000,", "25.0", "%"], ["0,", "-"]], [["1000,", "25.0", "%"], ["250,", "100.0", "%"]]]
+
+
 # ------------------------------------------------------------------------------------------------ launcher
 STUB = """#!/usr/bin/env bash
 # stand-in for python: writes what the trainer, the simulator test and the model test would leave
 echo "$*" >> ../calls
+if [ -n "${CRASH:-}" ] && [[ "$*" == *$CRASH* ]]; then      # an Isaac job after an exception: it hangs and ignores TERM
+  trap '' TERM; printf 'Traceback (most recent call last):\\nValueError: stand-in\\n'; for i in $(seq 300); do sleep 0.1; done; exit 0; fi
 case "$*" in
  *find_spec*) echo "$WT/source/x.py";;
  *"eval.py inputs"*) [ -n "${BAD_INPUT:-}" ] && exit 1; echo "INPUTS OK";;
  *e1_train.py*) run=$(echo "$*" | sed 's/.*paper_warm \\([0-9]*\\).*/\\1/'); d=logs/offline/go2_flat/x_$run; mkdir -p $d
-   n=2500; [ $run != 7500 ] || n=3
+   n=5000; [ $run != 7510 ] || n=3
    log() { awk -v a=$1 -v n=$2 -v s=${PER:-1} -v g=${PEAK:-2000} 'BEGIN{for (i = a; i < n; i++) printf "{\\"iteration\\": %d, \\"time\\": %.2f, \\"gpu_peak_mib\\": %d}\\n", i, i * s, g}' >> $d/imagination_log.jsonl; }
-   if [ $run = 7500 ]; then log 0 3; else
+   if [ $run = 7510 ]; then log 0 3; else
      log 0 ${FIRST:-60}; f=$(echo "$*" | sed 's/.*--stop-file \\([^ ]*\\).*/\\1/')
      for i in $(seq 100); do [ -f $f ] && break; sleep 0.1; done; n=$(cat $f) || exit 1
      [ -z "${SLOW:-}" ] || sleep 60; log 60 $n; fi
-   for i in $((n - 100)) $((n - 50)) $((n - 1)); do echo $run $i > $d/policy_$i.pt; done; echo "Training completed. Policy saved to $d.";;
+   for i in 2400 2450 2500 $((n - 100)) $((n - 50)) $((n - 1)); do echo $run $i > $d/policy_$i.pt; done; echo "Training completed. Policy saved to $d.";;
  *eval_episode*) while [ "$1" != --out_csv ]; do shift; done; [ -n "${NOSIM:-}" ] || { echo "{}" > "${2%.csv}_summary.json"; echo x > "$2"; };;
  *"eval.py model"*) echo "{}" > model.json;;
  *"eval.py report"*) echo "THE REPORT";;
@@ -395,7 +421,7 @@ def night(tmp_path):
 
     def run(**env):
         e = dict(PATH=f"{b}:/usr/bin:/bin", HOME=str(tmp_path), ROOT=str(root), P2=str(p2), START=str(p2 / "start"), WT=str(wt), UP=str(up),
-                 CONDA=str(tmp_path / "conda"), AC=str(root / "ac"), HOUR="23", NIGHT_OF="2026-12-23", MEM="7000", MEM_TRIES="1",
+                 CONDA=str(tmp_path / "conda"), AC=str(root / "ac"), HOUR="23", NIGHT_OF="2026-12-24", MEM="7000", MEM_TRIES="1",
                  WAIT="0.1", TICK="0.2", APPROVAL="stand-in text", COMMIT="abcdef0", ASSET=str(root / "asset.npz"))
         e.update({k: str(v) for k, v in env.items()})
         r = subprocess.run(["bash", str(MB / "go2_zero_laptop.sh")], capture_output=True, text=True, timeout=60, env=e)
@@ -408,53 +434,59 @@ def test_launcher_runs_the_planned_jobs(night):
     rc, out, calls = night.run()
     assert rc == 0 and "THE REPORT" in out and "approval as given by the caller: stand-in text" in out, out
     train = [c for c in calls if "e1_train.py" in c]
-    assert [c.split("paper_warm ")[1].split()[0] for c in train] == ["7500", "7501", "7502"] and "--max-iterations 3" in train[0]
-    a, b = (c.replace("7501", "R").replace("7502", "R") for c in train[1:])
+    assert [c.split("paper_warm ")[1].split()[0] for c in train] == ["7510", "7511", "7512"] and "--max-iterations 3" in train[0]
+    a, b = (c.replace("7511", "R").replace("7512", "R") for c in train[1:])
     assert "--penalty-weight -1.0 " in a and a.replace("--penalty-weight -1.0 ", "--penalty-weight 0.0 ") == b     # nothing else differs
-    for need in ("--record-imagination", "--lazy-start-data", "--startup-share 0.39049834759605767", "--seed 1000", "--reward-contract s2"):
+    for need in ("--record-imagination", "--lazy-start-data", "--startup-share 0.39049834759605767", "--seed 1001", "--reward-contract s2", "--max-iterations 5000"):
         assert need in a
-    assert "--init-policy" not in a and "--max-iterations" not in a
+    assert "--init-policy" not in a
     sims = [c for c in calls if "eval_episode" in c]
-    assert len(sims) == 6 and all("env.episode_length_s=5.12 env.commands.base_velocity.heading_command=false" in c for c in sims)
+    assert len(sims) == 12 and all("env.episode_length_s=5.12 env.commands.base_velocity.heading_command=false" in c for c in sims)
     model = next(c for c in calls if "eval.py model" in c)
-    assert model.count("--walker=") == 6 and "--walker=pen0_2450=" in model and "x_7502/policy_2450.pt" in model
+    assert re.findall("--walker=pen0_([0-9]+)=[^ ]*x_7512/policy_", model) == ["2400", "2450", "2500", "4900", "4950", "4999"] and model.count("--walker=") == 12
     rc, out, _ = night.run()                                                          # the approval holds for one night
     assert rc == 2 and "an earlier run used the approved night" in out
 
 
 @pytest.mark.parametrize("env,code,text", [
     (dict(APPROVAL=""), 2, "no approval text"), (dict(ASSET="/none.npz"), 2, "e16_s2_check.npz is missing"),
-    (dict(COMMIT="1234567"), 2, "is not a clean"), (dict(DIRTY="M x"), 2, "is not a clean"), (dict(HOUR="22"), 2, "it is 22 h"), (dict(HOUR="07"), 2, "it is 7 h"),
-    (dict(NIGHT_OF="2026-12-24"), 2, "only the night of 2026-12-23"), (dict(NIGHT_OF="2026-12-22"), 2, "only the night of"), (dict(GPU_FREE=6000), 2, "6144 needed"), (dict(MEM=5000), 2, "6144 needed"),
+    (dict(COMMIT="1234567"), 2, "is not a clean"), (dict(DIRTY="M x"), 2, "is not a clean"), (dict(HOUR="22"), 2, "it is 22 h"), (dict(HOUR="05"), 2, "it is 5 h"),
+    (dict(NIGHT_OF="2026-12-25"), 2, "only the night of 2026-12-24"), (dict(NIGHT_OF="2026-12-23"), 2, "only the night of"), (dict(GPU_FREE=6000), 2, "6144 needed"), (dict(MEM=5000), 2, "6144 needed"),
     (dict(AC="off"), 2, "charger is not connected"), (dict(BAD_INPUT=1), 1, "inputs are not the planned ones"),
     (dict(PEAK=6800), 3, "less than 1024 MiB"), (dict(PER=9), 3, "no length fits in the time"),
     (dict(SLOW=1, TEMP_IS=90), 3, "above 87 C"), (dict(MAX=3), 3, "no length fits"), (dict(SLOW=1, MAX=3, PER=0, REST=0), 3, "time limit"),
-    (dict(NOSIM=1), 1, "no result for sim_pen1_2400")], ids=lambda x: "-".join(x) if isinstance(x, dict) else "")
+    (dict(NOSIM=1), 1, "no result for sim_pen1_2400"), (dict(CRASH="e1_train.py"), 1, "exception in memory_check"),
+    (dict(CRASH="eval_episode"), 1, "exception in sim_pen1_2400"), (dict(CRASH="eval.py model"), 1, "exception in model")], ids=lambda x: "-".join(x) if isinstance(x, dict) else "")
 def test_launcher_stops(night, env, code, text):
     if env.get("AC") == "off":
         (night.root / "off").write_text("0")
         env = dict(AC=night.root / "off")
+    t = time.time()
     rc, out, calls = night.run(**env)
     assert rc == code and text in out, out
+    assert "CRASH" not in env or time.time() - t < 15                                 # the stand-in hangs for 30 s
     if code == 2:
-        assert not any("e1_train.py" in c for c in calls) and not list(night.root.glob("go2_zero_run_*"))
+        assert not any("e1_train.py" in c for c in calls) and not list(night.root.glob("go2_zero_1001_run_*"))
     assert "THE REPORT" not in out
 
 
-@pytest.mark.parametrize("per,length", [(1, 2500), (4.5, 1500), (6, 1000)])      # 15,300 s for training
+@pytest.mark.parametrize("per,length", [(1, 5000), (1.7, 4000), (2.2, 3000), (2.8, 2500)])      # 15,300 s for training
 def test_launcher_chooses_one_length_for_both(night, per, length):
-    rc, out, calls = night.run(PER=per)
+    rc, out, calls = night.run(PER=per, MAX=18000)
     assert rc == 0 and f"GO2ZERO LENGTH {length} updates for both arms" in out, out
-    run = next(night.root.glob("go2_zero_run_*"))
+    run = next(night.root.glob("go2_zero_1001_run_*"))
     assert [len((run / f"{a}_imagination.jsonl").read_text().splitlines()) for a in ev.ARMS] == [length] * 2
     assert sum("e1_train.py" in c for c in calls) == 3                                 # no restart
     model = next(c for c in calls if "eval.py model" in c)
-    assert all(f"--walker={a}_{length - k}=" in model for a in ev.ARMS for k in (100, 50, 1))
+    assert all(f"--walker={a}_{length - k}=" in model for a in ev.ARMS for k in (100, 50, 1)) and model.count("--walker=") == (6 if length == 2500 else 12)
 
 
-def test_launcher_ends_at_ten_at_the_latest(night):
-    rc, out, _ = night.run(HOUR="06", MAX=90000)                                       # 25 hours would pass 10:00 at any time of the day
-    assert rc == 0 and "stops at 10:00" in out, out
+def test_launcher_ends_at_quarter_to_eight_at_the_latest(night):
+    old = night.root / "go2_zero_run_1224_025432"                                       # last night's run of seed 1000 does not block this one
+    old.mkdir()
+    (old / "report.txt").write_text("GO2ZERO TRAINING STARTED 02:55\n")
+    rc, out, _ = night.run(HOUR="04", MAX=90000, PER=0, REST=0)                          # 25 hours would pass 07:45 at any time of the day
+    assert rc == 0 and "stops at 07:45" in out, out
 
 
 def test_a_timing_test_does_not_use_the_night(night):

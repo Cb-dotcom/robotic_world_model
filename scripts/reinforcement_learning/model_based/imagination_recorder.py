@@ -13,6 +13,7 @@ imagined robot-steps of that update; an episode is counted in the update in whic
     _falls_early   those of them in the first second after the start
     _tilt45    episodes in which the predicted body passed 45 degrees (counted when it first does)
     _tilt45_falls  falls in whose episode the body had passed 45 degrees
+    _tilt60, _tilt60_falls   the same for 60 degrees, the simulator's fall limit (terminations.py, PLAN_FALL_TILT_RAD)
   tracking     mean of exp(-|command - speed|^2 / 0.25), forward and sideways; null if the task has no such term
   speed_ratio  sum of predicted speed / sum of commanded speed (forward and sideways)
   uncertainty  mean disagreement of the ensemble per robot-step
@@ -26,16 +27,16 @@ import time
 import torch
 
 KINDS = ("history", "reset", "cold")
-COUNTS = ("steps", "episodes", "falls", "falls_early", "tilt45", "tilt45_falls")
+COUNTS = ("steps", "episodes", "falls", "falls_early", "tilt45", "tilt45_falls", "tilt60", "tilt60_falls")
 SUMS = ("tracking", "speed", "command", "uncertainty", "penalty")
-COS45 = math.cos(math.radians(45.0))
+COS_LIMITS = [math.cos(math.radians(d)) for d in (45.0, 60.0)]
 
 
 class ImaginationRecorder:
     def __init__(self, env, path):
         self.env, self.path = env, path
         self.kind = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)       # prepare_imagination: histories
-        self.tilted = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self.tilted = torch.zeros(len(COS_LIMITS), env.num_envs, dtype=torch.bool, device=env.device)
         self.kinds = torch.arange(len(KINDS), device=env.device)
         self._zero()
         step, reward, history, startup = (env.imagination_step, env._compute_imagination_reward_terms,
@@ -54,7 +55,7 @@ class ImaginationRecorder:
 
         def _reward(states, *args):
             g, v = states["projected_gravity"], states["base_lin_vel"][:, :2]
-            self._tilt = -g[:, 2] < COS45 * g.norm(dim=1)
+            self._tilt = torch.stack([-g[:, 2] < c * g.norm(dim=1) for c in COS_LIMITS])
             self.sums["speed"] += v.norm(dim=1).double().sum()              # before an imagined push changes it
             self.sums["command"] += env.base_velocity[:, :2].norm(dim=1).double().sum()
             return reward(states, *args)
@@ -77,7 +78,8 @@ class ImaginationRecorder:
         env = self.env
         fall, first = done & ~time_out, self._tilt & ~self.tilted
         self.tilted = self.tilted | self._tilt
-        for i, x in enumerate((torch.ones_like(done), done, fall, fall & self._early, first, fall & self.tilted)):
+        for i, x in enumerate((torch.ones_like(done), done, fall, fall & self._early,
+                               first[0], fall & self.tilted[0], first[1], fall & self.tilted[1])):
             self.counts[i] += (x[:, None] & (kind[:, None] == self.kinds)).sum(0)
         self.tilted = self.tilted & ~done
         track = env.imagination_reward_per_step.get("track_lin_vel_xy_exp")
