@@ -126,6 +126,25 @@ def test_pools(tmp_path, capsys):
         gm.check(out)
 
 
+def test_stop_calibration_rows_in_place(tmp_path):
+    """The in-place training set of the stop calibration is the plain concatenation, segment after segment."""
+    import torch
+    import go2_g0_replay as rp
+    import go2_stop_retrain as sr
+    from fit_world_model_go2_pilot_segments import read_segments
+    sd = rp.load_model(fake_go2_wm(tmp_path / "m.pt", ID, seed=0), np_norm(tmp_path), "cpu")[0]
+    seg = parent_pool(tmp_path / "p") / "segments"
+    F, Y = sr.training_set(sd, seg, ID, "cpu")
+    data = [d for _, _, d, _ in read_segments(seg, 45, 12, 0, 8, 1)[0]]
+    assert torch.equal(F, torch.cat([sr.features(sd, d[:, :45], d[:, 45:57], "cpu") for d in data]))
+    assert torch.equal(Y, torch.cat([torch.from_numpy(d[1:, -1]) for d in data])) and Y.sum() == 2 and len(Y) == sum(len(d) - 1 for d in data)
+
+
+def np_norm(d):
+    np.savez(d / "norm.npz", **ID)
+    return str(d / "norm.npz")
+
+
 def record(k=1, **kw):
     g = {n: dict(updates=5, windows=10, rows=90, target_rows=20, fall_rows=3) for n in ("1", "startup")}
     return dict({x: 1 for x in gm.SAME}, **{x: 7 * k for x in gm.TWICE}, groups=g, fall_share_expected=0.01, different_falls=3, **kw)

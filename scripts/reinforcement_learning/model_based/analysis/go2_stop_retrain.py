@@ -52,15 +52,18 @@ def features(sd, S, A, device):
 def training_set(sd, seg_root, norm, device):
     from fit_world_model_go2_pilot_segments import read_segments
     segs, _, _ = read_segments(seg_root, 45, 12, 0, 8, 1)
-    F, Y = [], []
-    for _, _, data, _ in segs:
-        if len(data) < 2:
-            continue
+    segs = [data for _, _, data, _ in segs if len(data) >= 2]
+    ends = np.cumsum([len(data) - 1 for data in segs])
+    F = None                                      # filled in place: a list and torch.cat need twice the GPU memory
+    Y = torch.empty(int(ends[-1]), device=device)
+    for end, data in zip(ends, segs):
+        i = slice(int(end) - len(data) + 1, int(end))
         S = ((data[:, :45] - norm["state_mean"]) / norm["state_std"]).astype(np.float32)
         A = ((data[:, 45:57] - norm["action_mean"]) / norm["action_std"]).astype(np.float32)
-        F.append(features(sd, S, A, device))
-        Y.append(torch.from_numpy((data[1:, -1] > 0.5).astype(np.float32)).to(device))
-    return torch.cat(F), torch.cat(Y)
+        f = features(sd, S, A, device)
+        F = f.new_empty((len(Y), f.shape[1])) if F is None else F
+        F[i], Y[i] = f, torch.from_numpy((data[1:, -1] > 0.5).astype(np.float32)).to(device)
+    return F, Y
 
 
 def train(layers, F, Y, w, seed, steps=STEPS, batch=BATCH, lr=LR):
