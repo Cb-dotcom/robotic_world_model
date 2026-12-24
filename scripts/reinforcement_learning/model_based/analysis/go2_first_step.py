@@ -22,6 +22,10 @@ FIRST STEP  one step from recorded rows; slope of the predicted on the real chan
             walker, drawn once. Controls: such rows inside recoveries, and 5 rows of each calm walking stretch.
   tilt      change of the tilt (mean of the copies). geometry: the recorded gravity turned by the recorded rotation speed, no model.
   speed     change of the roll and the pitch speed, both axes together.
+  lean      mean of (model - real change of the tilt), degrees per step, for input tilt 10-20 and 20-30 deg. Tipping / coming back is read from the
+            input row only: does its own rotation speed raise the tilt? The model is the tilt of the mean of the copies (all other numbers: mean of the tilts).
+  back      the second direction: slope of the real on the predicted change (above 1 = the model shows too little; plain scatter lowers it). explained share = 1 - squared
+            error / squared distance of the real change from its mean, per column.
 INTERVALS 95 %, 2,000 resamples of whole episodes, the same for every model. "Old" and "Mixed" are means of six models.
 
 LIMITS   Walker, floor and recording go together (UR: normal floor, one recording each). The intervals hold for the choice of episodes, not
@@ -53,6 +57,7 @@ UR_FILES = {"UR6001": ("UR6001_f1.0_s951/rec.npz", "5a09bb0d904d"), "UR6003": ("
 H, DT, STEPS, MAX_STEPS, CAP, MIN_FALL, LEAD = 32, 0.02, (1, 4, 8, 16), 16, 6000, 82, 10
 LOW, HIGH = 10.0, 45.0
 ROWS, TARGETS = ("all", "recovery", "walking"), ("fall", "top", "from20", "after", "walking")
+LEAN = [(lo, lo + 10, way) for lo in (10, 20) for way in ("tipping", "coming back")]
 SIX = {"Old": [f"Old {b}" for b in fd.BLOCKS], "Mixed": [f"Mixed {b}" for b in fd.BLOCKS]}
 
 
@@ -198,6 +203,12 @@ class Boot:
         with np.errstate(invalid="ignore", divide="ignore"):
             return (n * stp - st_ * sp) / (n * stt - st_ * st_)
 
+    def explained(self, p, t):
+        """1 - squared error / squared distance of t [n, columns] from the mean of its column."""
+        off = sum(q - s * s / n for q, s, n in (self.sums(x * x, x, 1.0) for x in t.T))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return 1 - self.sums(((p - t) ** 2).sum(1))[0] / off
+
 
 def geometry(S, A, ep):
     a, b = S[:, -2].astype(np.float64), S[:, -1].astype(np.float64)
@@ -208,8 +219,17 @@ def geometry(S, A, ep):
 
 def first_step(sd, S, A, ep, norm, boot):
     a, b, P = S[:, -2].astype(np.float64), S[:, -1].astype(np.float64), roll(sd, S, A, 1, norm)
-    return {"tilt": boot.slope((tilt(P).mean(1) - tilt(a))[:, None], (tilt(b) - tilt(a))[:, None]),
-            "speed": boot.slope(P.mean(1)[:, 3:5] - a[:, 3:5], b[:, 3:5] - a[:, 3:5])}
+    t0, real, out = tilt(a), (tilt(b) - tilt(a))[:, None], {}
+    for q, p, t in (("tilt", (tilt(P).mean(1) - t0)[:, None], real), ("speed", P.mean(1)[:, 3:5] - a[:, 3:5], b[:, 3:5] - a[:, 3:5])):
+        out.update({q: boot.slope(p, t), f"{q}_back": boot.slope(t, p), f"{q}_explained": boot.explained(p, t)})
+    g = a.copy()
+    g[:, 6:9] = turn(a[:, 6:9], a[:, 3:6])
+    up, e = tilt(g) > t0, tilt(P.mean(1)) - t0 - real[:, 0]
+    for lo, hi, way in LEAN:
+        m = (t0 >= lo) & (t0 < hi) & (up == (way == "tipping"))
+        if m.any():
+            out["lean", lo, way], out["lean rows", lo, way] = boot.ratio(e * m, m), boot.sums(m)[0]
+    return out
 
 
 def before_target(sd, S, A, ep, norm, boot, steps=STEPS):
@@ -260,14 +280,14 @@ def bind():
     return models, inp, [dict(walker=w, name=n, path=str(p), sha256=h, **use(models, h, WALKERS[w][0])) for w, n, p, h in todo]
 
 
-def load(x, L):
-    """One recording, checked against its walker, floor and step."""
+def load(x, L, extra=()):
+    """One recording, checked against its walker, floor and step. extra: more keys, if the recording has them."""
     tr, meta = L.q.load(st.allowed(x["path"]))
     policy, floor = WALKERS[x["walker"]]
     fs = meta.get("friction_shift") or {}
     need(str(meta.get("checkpoint_sha256")).startswith(policy), f"{x['name']}: not the policy of {x['walker']}")
     need(abs(float(fs.get("factor") or 1.0) - floor) < 1e-6 and abs(float(meta["step_dt"]) - DT) < 1e-9, f"{x['name']}: another floor or step")
-    return {k: tr[k] for k in ("state", "next_state", "action", "done", "terminated", "time_out")}
+    return {k: tr[k] for k in ("state", "next_state", "action", "contact", "done", "terminated", "time_out", *(k for k in extra if k in tr))}
 
 
 # ----------------------------------------------------------------------------- text
@@ -327,6 +347,21 @@ def text(R, geo, count, recs):
     T.append("B3. EVERY MODEL: " + " ".join(f"{m.replace('Old ', 'O').replace('Mixed ', 'M'):>5s}" for m in order))
     for name, key in (("first step, tilt", ("rows", "all", "tilt")), ("kept 8, falls", ("target", "fall", "kept", 8)), ("speed 8, falls", ("target", "fall", "speed", 8))):
         T += [f"  {name:16s} {w:6s} " + " ".join(num(R[w][m][key]) for m in order) for w in R if key in R[w]["H24"]]
+    T.append("C1. LEAN, first step: model minus real change of the tilt, degrees per step [95 %]. Rows of B1 'all', split by the input row only: rows | " + " | ".join(three))
+    lean = lambda w, m, lo, way: R[w][m].get(("rows", "all", ("lean", lo, way)))
+    f = lambda v: "{:+5.2f} [{:+.2f}, {:+.2f}]".format(v[0], *(np.nan if c is None else c for c in t33.ci(v[1:])))
+    for lo, hi, way in LEAN:
+        T += [f"  {lo}-{hi} {way:11s} {w:6s} {R[w]['H24']['rows', 'all', ('lean rows', lo, way)][0]:4.0f} | " + " | ".join(f(lean(w, m, lo, way)) for m in three) for w in R if lean(w, "H24", lo, way) is not None]
+    T.append("    every model:            " + " ".join(f"{m.replace('Old ', 'O').replace('Mixed ', 'M'):>5s}" for m in order))
+    T += [f"  {lo}-{hi} {way:11s} {w:6s} " + " ".join(f"{lean(w, m, lo, way)[0]:+5.2f}" for m in order) for lo, hi, way in LEAN if way == "tipping" for w in R if lean(w, "H24", lo, way) is not None]
+    for lo in (10, 20):
+        x = [lean("START", m, lo, "tipping") for m in three]
+        if x[0] is not None:
+            T.append(f"  START tipping {lo}-{lo + 10}: Old keeps {x[1][0] / x[0][0]:.2f} of H24's lean, Mixed {x[2][0] / x[0][0]:.2f}")
+    T.append("  Rule 17.13 C1: Old near H24 and Mixed at half or less = the fresh data did it. Old also at half = the extra updates did it. ('near' has no number)")
+    T.append("C2. FIRST STEP, SECOND DIRECTION, rows 'all': slope real on model [95 %]; explained share")
+    for q, name in (("tilt", "TILT CHANGE"), ("speed", "CHANGE OF ROLL AND PITCH SPEED")):
+        T += [f"  {name}"] + [f"    {w:6s} " + " | ".join(f"{iv(R[w][m]['rows', 'all', q + '_back'])}; {R[w][m]['rows', 'all', q + '_explained'][0]:.2f}" for m in three) for w in R if ("rows", "all", q) in R[w]["H24"]]
     return T
 
 
@@ -369,7 +404,7 @@ def main(argv=None):
         (out / "first_step.json").write_text(json.dumps(dict(
             label="DESCRIPTIVE", tool_sha256=st.sha(__file__), recordings=recs, counts=count, wall_s=time.time() - t0,
             geometry={f"{w}|{k}": dict(rows=n, episodes=e, slope=pair(v)) for (w, k), (n, e, v) in geo.items()},
-            results={w: {m: {"|".join(map(str, k)): pair(v) for k, v in r.items()} for m, r in d.items()} for w, d in R.items()},
+            results={w: {m: {"|".join(" ".join(map(str, x)) if isinstance(x, tuple) else str(x) for x in k): pair(v) for k, v in r.items()} for m, r in d.items()} for w, d in R.items()},
             models={n: {k: v for k, v in m.items() if k != "manifest"} for n, m in models.items()}), indent=1))
         (out / "first_step.txt").write_text("\n".join(T) + "\n")
         print("\n".join(T))

@@ -1,5 +1,6 @@
 """go2_first_step.py on made-up data, a model that is exactly right, synthetic run folders and (only where the files are) the numbers of
-the first look: FIRST_LOOK = folder with h_output.txt and i_output.txt, FIRST_LOGS = the logs/p2 folder it read."""
+the first look: FIRST_LOOK = folder with h_output.txt and i_output.txt, FIRST_LOGS = the logs/p2 folder it read. For the lean: PILOT_LOOK = folder
+with pilot6.txt, PILOT_RESTORE = the folder of the recordings of 7101 and 7102."""
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_go2_signal_tests import ID, L, PerfectModel, fake_go2_wm, model, restore_go2_class, st, traces  # noqa: E402,F401
 import go2_first_step as fs  # noqa: E402
 
-LOOK, LOGS = os.environ.get("FIRST_LOOK"), os.environ.get("FIRST_LOGS")
+LOOK, LOGS, LEAN, RESTORE = (os.environ.get(k) for k in ("FIRST_LOOK", "FIRST_LOGS", "PILOT_LOOK", "PILOT_RESTORE"))
 
 
 def episode(tilts, kind, name="e"):
@@ -86,7 +87,27 @@ def test_known_shares_and_the_own_rotation():
         assert r["kept"][h][0] == pytest.approx(0.5, abs=0.01) and r["kept_own"][h][0] == pytest.approx(1, abs=0.01) and r["speed"][h][0] == pytest.approx(1)
         assert r["error"][h][0] < 0 and r["rmse"][h][0] >= -r["error"][h][0] and len(r["kept"][h]) == 2001
     f = fs.first_step(Turning(0.5), S, A, ep, ID, boot)
-    assert f["tilt"][0] == pytest.approx(0.5, abs=0.01)
+    assert f["tilt"][0] == pytest.approx(0.5, abs=0.01) and f["tilt_back"][0] == pytest.approx(2, abs=0.04)        # too weak: real on model above 1
+
+
+def test_lean_is_split_by_the_input_row():
+    S, A, ep = turning(60)
+    a = np.radians(np.r_[np.full(20, 15.0), np.full(20, 25.0), np.full(20, 35.0)])[:, None] + (w := S[:, :1, 4] * np.tile([1, -1], 30)[:, None]) * fs.DT * (np.arange(48) - 46)
+    S[..., 4], S[..., 6], S[..., 8] = w, np.sin(a), -np.cos(a)               # half of the pieces come back; input row at 15, 25 or 35 deg
+    S[1, -1] = S[0, -1]                                                       # the target row tips although the input row comes back: must not change the group
+    f = fs.first_step(Turning(0.5), S, A, ep, ID, fs.Boot(ep))
+    miss = np.degrees(0.5 * w[:, 0] * fs.DT) - (fs.tilt(S[:, -1]) - fs.tilt(S[:, -2]))
+    for i, lo in ((0, 10), (20, 20)):
+        assert f["lean", lo, "tipping"][0] == pytest.approx(miss[i:i + 20:2].mean(), abs=1e-3) and miss[i:i + 20:2].mean() < 0
+        assert f["lean rows", lo, "tipping"][0] == f["lean rows", lo, "coming back"][0] == 10
+        assert f["lean", lo, "coming back"][0] == pytest.approx(miss[i + 1:i + 20:2].mean(), abs=1e-3)
+
+
+def test_explained_share():
+    g = np.random.default_rng(0)
+    t = g.normal(size=(100, 2)) + [0, 5]                                      # another mean per column must not count as explained
+    p, b = t + g.normal(0, 0.5, t.shape), fs.Boot(np.array([f"e{i // 4}" for i in range(100)]))
+    assert b.explained(p, t)[0] == pytest.approx(1 - ((p - t) ** 2).sum() / ((t - t.mean(0)) ** 2).sum()) and b.explained(t.mean(0) + 0 * t, t)[0] == pytest.approx(0)
 
 
 def test_slope_and_resamples_are_the_plain_ones():
@@ -139,7 +160,7 @@ def test_end_to_end(tmp_path, capsys, monkeypatch, traces):
     t = capsys.readouterr().out
     assert rc == 0, t
     lines = (tmp_path / "o/first_step.txt").read_text().splitlines()
-    assert len(lines) < 150 and max(map(len, lines)) < 190
+    assert len(lines) < 200 and max(map(len, lines)) < 190
     assert any(re.match(r"  s2     x0.30 s2 r u+: Mixed 1-6 \| none \| Mixed 1-6$", x) for x in lines) and any(": none | Old 1 | Mixed 1-6" in x for x in lines)
     j = json.loads((tmp_path / "o/first_step.json").read_text())
     r = j["results"]["START"]
@@ -206,3 +227,30 @@ def test_the_first_look_is_reproduced():
     for name, new, was, n in seen:
         print(f"{name:52s} n {n:4d}  now {' '.join(f'{v:.3f}' for v in new)}  look {was}")
     assert all(abs(a - b) < 0.0051 for _, new, was, _ in seen for a, b in zip(new, was, strict=True))
+
+
+@pytest.mark.skipif(not (LEAN and LOGS and RESTORE), reason="PILOT_LOOK, FIRST_LOGS and PILOT_RESTORE are not set")
+def test_the_lean_of_the_laptop_is_reproduced():
+    logs, eps = Path(LOGS), {"START x0.30": lambda: segments("o1_env*")}
+    rec = lambda paths: (e for p in paths for e in fs.episodes(L.q.load(p)[0], str(p)))
+    eps.update({"s2 new x0.30": lambda: rec(logs / d / "probe.npz" for d in ("a4_d1_probe3", "a4_d1_cal3")), "7102 normal": lambda: rec(Path(RESTORE) / f"x1.0_{i}/trace.npz" for i in (1, 2, 3, 4)),
+                "7101 x0.30": lambda: rec([Path(RESTORE) / "x0.30_1/trace.npz"])})
+    was = {(m[1].strip(), int(m[2]), m[3]): (int(m[4]), float(m[5])) for x in (Path(LEAN) / "pilot6.txt").read_text().splitlines()
+           if (m := re.match(r"(.{14}) (\d+)-\d+ (tipping|coming back) +n +(\d+) .*H24 (\S+) \|", x))}
+    paths = {"H24": logs / "t16_horizon_1205_1533/h24/wm.pt", **{f"Mixed {b}": logs / (f"t28_retention_1215_1733/retrain/r{b}M" if b < 4 else f"t32_repeated_1218_1531/r1/retrain/r{b - 3}M") / "run/t19u_wm.pt" for b in range(1, 7)}}
+    models = {m: L.rp.load_model(str(p), str(logs / "t16_1203/prepare/data/go2_norm.npz"), "cpu") for m, p in paths.items()}
+    for w, get in eps.items():
+        win = fs.Windows()
+        win.add(get())
+        n = len(win.rows["all"])
+        S, A, ep = win.pack()["rows", "all"]
+        boot, r = fs.Boot(ep), {}
+        for m, (sd, _, norm, _) in models.items():
+            r[m] = fs.first_step(sd, S, A, ep, norm, boot)
+        for lo, hi, way in fs.LEAN:
+            k = ("lean", lo, way)
+            print(f"{w:13s} {lo}-{hi} {way:11s} pilot {was[w, lo, way][1]:+.2f}  tool " + " ".join(f"{m} {v[k][0]:+.3f}" for m, v in r.items()))
+            assert n > fs.CAP or abs(r["H24"][k][0] - was[w, lo, way][1]) < 0.0051                 # above the cap the drawn rows differ
+            assert abs(r["H24"][k][0] - was[w, lo, way][1]) < 0.06
+        f = r["H24"]
+        print(f"{w:13s} {n} rows; model on real / real on model / explained: " + "; ".join(f"{q} {f[q][0]:.2f} / {f[q + '_back'][0]:.2f} {np.round(fs.t33.ci(f[q + '_back'][1:]), 2)} / {f[q + '_explained'][0]:.2f}" for q in ("tilt", "speed")))
