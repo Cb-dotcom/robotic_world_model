@@ -4,6 +4,7 @@
 # 1 pick the moments (CPU), 2 one simulator start for each recording used (five walkers, 16 runs), 3 H24 and the reading (CPU).
 # It refuses without a PASS of the restore test, without the approval text, or if this worktree is not a clean EXPECT.
 # Guards as in go2_restore_laptop.sh: 23:00 to 08:00, charger, 87 C, one job at a time (lock), 6144 MiB free, time limit (MAX seconds, 2 hours).
+# OWN_FALLS=<folder of the recordings>: START's own falls instead (go2_start_own_falls.py, orders 17.17 B); the restore test must still say PASS.
 # Exit: 0 done (read the READING line); 1 error; 2 refused; 3 stopped by a limit.
 set -uo pipefail
 ROOT=${ROOT:-/mnt/UbuntuData/go2_sprint} CONDA=${CONDA:-$HOME/miniforge3}
@@ -15,6 +16,8 @@ S2=${S2:-$B/logs/rsl_rl/unitree_go2_flat/2026-11-15_23-53-53_start_unitree_s2/mo
 START=${START:-$W/wt/t16h/logs/offline/go2_flat/2026-12-05_21-09-17_5011/policy_4298.pt}
 Z=$ROOT/go2_zero_run_1224_025432/logs/offline/go2_flat
 ZERO_FREE=${ZERO_FREE:-$Z/2026-12-24_03-44-24_7502/policy_2499.pt} ZERO_PENALTY=${ZERO_PENALTY:-$Z/2026-12-24_02-55-06_7501/policy_2499.pt}
+W7102=${W7102:-$ROOT/night1b_7102_1223_233030/logs/rsl_rl/unitree_go2_flat/2026-12-23_23-30-37_laptop_w7102/model_1999.pt}
+W7104=${W7104:-$ROOT/night1b_7104_1224_002942/logs/rsl_rl/unitree_go2_flat/2026-12-24_00-29-49_laptop_w7104/model_1999.pt}
 H24=${H24:-$B/logs/p2/t16_horizon_1205_1533/h24/wm.pt} NORM=${NORM:-$B/logs/p2/t16_1203/prepare/data/go2_norm.npz}
 WT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd) RL=scripts/reinforcement_learning/rsl_rl AN=scripts/reinforcement_learning/model_based/analysis
 refuse() { echo "SAME MOMENTS REFUSED: $*"; exit 2; }
@@ -31,11 +34,14 @@ exec 9> "$ROOT/laptop_gpu.lock"; flock -n 9 || refuse "another night job holds t
 [[ $(git -C "$WT" rev-parse HEAD) == "$EXPECT"* ]] && [ -z "$(git -C "$WT" status --porcelain --untracked-files=no)" ] || refuse "$WT is not a clean $EXPECT"
 [ "$(git -C "$UP/rsl_rl_rwm" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] || refuse "rsl_rl_rwm is not 6b4eaf6ed352"
 [ "$(git -C "$UP/IsaacLab" rev-parse --short=12 HEAD)" = 3c6e67bb5c7a ] || refuse "IsaacLab is not 3c6e67bb5c7a"
-for f in "$S2" "$START" "$ZERO_FREE" "$ZERO_PENALTY" "$H24" "$NORM" "$TOOLS/t31_rekap.py" "$TOOLS/t32_optimism.py"; do [ -f "$f" ] || refuse "no file $f"; done
+TOOL=go2_same_moments.py NAME=same_moments PICK=(--restore "$RESTORE" --s2 "$S2" --start "$START" --free "$ZERO_FREE" --penalty "$ZERO_PENALTY") LAST=$ZERO_PENALTY
+[ -z "${OWN_FALLS:-}" ] || { TOOL=go2_start_own_falls.py NAME=start_own_falls LAST=$W7104
+  PICK=(--recordings "$OWN_FALLS" --s2 "$S2" --w7102 "$W7102" --w7104 "$W7104" --free "$ZERO_FREE"); [ -f "$W7102" ] || refuse "no file $W7102"; }
+for f in "$S2" "$START" "$ZERO_FREE" "$LAST" "$H24" "$NORM" "$TOOLS/t31_rekap.py" "$TOOLS/t32_optimism.py"; do [ -f "$f" ] || refuse "no file $f"; done
 gpu() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits | tr -dc 0-9; }
 F=$(gpu memory.free) R=${MEM:-$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)}
 [ "${F:-0}" -ge 6144 ] && [ "$R" -ge 6144 ] || refuse "only ${F:-0} MiB of GPU memory and $R MiB of memory available (6144 needed)"
-O=$ROOT/same_moments_$(date +%m%d_%H%M%S); mkdir "$O" || refuse "$O exists"
+O=$ROOT/${NAME}_$(date +%m%d_%H%M%S); mkdir "$O" || refuse "$O exists"
 cd "$O" || exit 1; exec > >(tee -a "$O/report.txt") 2>&1
 END=$(( $(date +%s) + MAX )); E8=$(date -d "08:00" +%s); [ "$E8" -gt "$(date +%s)" ] || E8=$(date -d "tomorrow 08:00" +%s); [ "$END" -lt "$E8" ] || END=$E8
 set +u; source "$CONDA/etc/profile.d/conda.sh"; conda activate env_isaaclab_src; set -u
@@ -60,7 +66,7 @@ guard() {   # guard NAME command...: runs it in its own process group and ends t
   [ -z "$why" ] || { echo "SAME MOMENTS STOPPED in $name: $why. No reading; the finished parts stay in $O"; exit 3; }
 }
 failed() { echo "SAME MOMENTS ERROR: $1"; tail -n 15 "$O/$2.log" | cut -c1-300; exit 1; }
-guard pick env CUDA_VISIBLE_DEVICES= python "$WT/$AN/go2_same_moments.py" pick --restore "$RESTORE" --s2 "$S2" --start "$START" --free "$ZERO_FREE" --penalty "$ZERO_PENALTY" --out "$O/pick"
+guard pick env CUDA_VISIBLE_DEVICES= python "$WT/$AN/$TOOL" pick "${PICK[@]}" --out "$O/pick"
 [ "$RC" = 0 ] || failed "no moments" pick
 cat "$O/pick.log"
 mkdir "$O/sim"
@@ -70,7 +76,7 @@ for f in "$O"/pick/*.npz; do
   # the simulator's exit code is not reliable, so the result files decide
   grep -qs '"complete": true' "$O/sim/$N/result.json" && [ -f "$O/sim/$N/runs_$N.npz" ] || failed "the simulator did not finish $N" "sim_$N"
 done
-guard score env CUDA_VISIBLE_DEVICES= python "$WT/$AN/go2_same_moments.py" score --pick "$O/pick" --sim "$O/sim" --tools "$TOOLS" --h24 "$H24" --norm "$NORM" --out "$O/score"
+guard score env CUDA_VISIBLE_DEVICES= python "$WT/$AN/$TOOL" score --pick "$O/pick" --sim "$O/sim" --tools "$TOOLS" --h24 "$H24" --norm "$NORM" --out "$O/score"
 [ "$RC" = 0 ] && [ -f "$O/score/same_moments.txt" ] || failed "no score" score
 cat "$O/score/same_moments.txt"
 echo "SAME MOMENTS END $(date +%H:%M) exit 0 -> $O"
