@@ -14,17 +14,20 @@ alone    go2_same_moments.py score, unchanged, on the saved simulator runs: fall
 upright  go2_upright_pull.py.
 INTERVALS 95 %, 2,000 resamples of whole episodes; the same draw for every model.
 
-READING (17.14 C), fixed before any fit. Numbers are the mean of START and 7101, then of the seeds:
+READING (17.14 C, bar of 17.17 C), fixed before any fit. Numbers of arm 2 are means of the seeds:
+  bar = s2's kept on its test falls in the same model minus 0.05; "at the bar" = START and 7101, each apart
   (recovery error: all recovery pieces of START and 7101 together; 7101 has only few)
-  test 0.90 or more, both walkers within 10 points of the simulator, recovery error at most 10 % above H24   missing own tilted data is the cause
-  training falls 0.90 or more, test lower       still data: more different falls
-  training falls under 0.75                     the model does not take them in: network or training
-  test 0.75 to 0.90                             data are a part; the training versions run on top of arm 2
+  test at the bar, s2 0.84 or more, both walkers within 10 points of the simulator, recovery error at most 10 % above H24   missing own tilted data is the cause
+  training falls at the bar, test lower                     still data: more different falls
+  training falls under 0.75 (mean of the two)               the model does not take them in: network or training
+  test 0.75 or more (mean of the two), not at the bar       data are a part; the training versions run on top of arm 2
+  The old bar of 0.90 is printed beside, without a verdict. START's simulator line is read on its own falls (--start-own-falls), 0.5 s before;
+  without that folder it is not decided. 7101's stays on --same-moments.
   Every line that holds is printed. Arm 2 minus arm 1 (test): +0.15 on average and higher in 3 of 3.
   Both lines are read only with three seeds or more (17.15 A). With one or two the numbers are printed and "no verdict yet, 3 seeds needed".
 --more-test: another walker on x0.30 (START's sisters, 17.15 B). Printed beside the others in every table, never part of the reading.
 
-Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--more-pull NAME=FILES] [--more-test NAME=NPZ[,NPZ]]
+Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--start-own-falls DIR --tools DIR] [--more-pull NAME=FILES] [--more-test NAME=NPZ[,NPZ]]
 Exit: 0 done, 1 error.
 """
 import argparse
@@ -130,26 +133,51 @@ def same_moments(paths, folder, tools, norm, out):
     return res
 
 
+def start_own(paths, folder, tools, norm, out):
+    """{model: START's {sim, model, gap}} on its own falls, 0.5 s before: go2_start_own_falls.py score for every model on the same simulator runs."""
+    import go2_start_own_falls as so
+    res, p3_ = {}, so.sm.p3
+    for n, path in paths.items():
+        new, h24 = out / f"start_own_falls_{n}", p3_.H24_SHA
+        p3_.H24_SHA = so.st.sha(path)                                                  # as in same_moments()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as said:                    # its text calls every model H24
+                rc = so.main(["score", "--pick", f"{folder}/pick", "--sim", f"{folder}/sim", "--tools", tools, "--h24", path, "--norm", norm, "--out", str(new)])
+        finally:
+            p3_.H24_SHA = h24
+        if rc:
+            raise SystemExit(f"START's own falls, {n}: {said.getvalue().strip().splitlines()[-1]}")
+        t = json.loads((new / "same_moments.json").read_text())["table"][so.KINDS[0]]
+        res[n] = {c: t[c]["own"] for c in ("sim", "model", "gap")}
+    return res
+
+
 # ----------------------------------------------------------------------------- reading (numbers in, text out)
 
 def reading(test, train, recovery, gap):
-    """test, train: {arm: {seed: kept}}; recovery: arm 2's error / H24's; gap: {walker: model minus simulator} of arm 2, or None."""
+    """test, train: {arm: {walker: {seed: kept}}} (test also s2); recovery: arm 2's error / H24's; gap: {walker: model minus simulator or None} of arm 2."""
     mean = lambda d: float(np.mean(list(d.values())))
-    diff = {s: test["own2"][s] - test["own1"][s] for s in sorted(set(test["own1"]) & set(test["own2"]))}
-    a, b, out, early = mean(test["own2"]), mean(train["own2"]), [], "no verdict yet, 3 seeds needed"
+    pair = lambda x: {s: float(np.mean([x[w][s] for w in WALKERS])) for s in x[WALKERS[0]]}
+    one, two = pair(test["own1"]), pair(test["own2"])
+    diff = {s: two[s] - one[s] for s in sorted(set(one) & set(two))}
+    T, F = ({w: mean(v) for w, v in x["own2"].items()} for x in (test, train))
+    a, b, s2, out, early = mean(two), mean(pair(train["own2"])), T["s2"], [], "no verdict yet, 3 seeds needed"
+    bar = s2 - 0.05
+    at = lambda x: all(x[w] >= bar - 1e-9 for w in WALKERS)
     few = lambda d: len(d) < 3
-    if a >= 0.90:
-        why = ["no simulator share"] if gap is None else [f"{w} is {100 * g:+.0f} points from the simulator" for w, g in gap.items() if abs(g) > 0.10]
-        why += [f"the recovery error is {recovery:.2f} times that of H24"] * bool(recovery > 1.10)
+    if at(T):
+        why = [f"{w} has no simulator share" if g is None else f"{w} is {100 * g:+.0f} points from the simulator" for w, g in gap.items() if g is None or abs(g) > 0.10]
+        why += [f"s2 itself is {s2:.2f}, under 0.84"] * (s2 < 0.84 - 1e-9) + [f"the recovery error is {recovery:.2f} times that of H24"] * bool(recovery > 1.10)
         out.append("Missing own tilted data is the cause" if not why else "NOT DECIDED: the test falls are kept, but " + " and ".join(why))
-    if b >= 0.90 > a:
+    if at(F) and not at(T):
         out.append("Still data: more different falls")
     if b < 0.75:
         out.append("The model does not take them in: network or training")
-    if 0.75 <= a < 0.90:
+    if a >= 0.75 and not at(T):
         out.append("Data are a part. The training versions run on top of arm 2")
-    out = [f"arm 2: test falls {a:.2f}, training falls {b:.2f} -> "
-           + (early if few(test["own2"]) else " | ".join(out) or "NOT DECIDED: no line of the table holds")]
+    each = lambda x: " and ".join(f"{w} {x[w]:.2f}" for w in WALKERS)
+    out = [f"arm 2: test falls {each(T)}, training falls {each(F)}, bar {bar:.2f} (s2 {s2:.2f} minus 0.05) -> "
+           + (early if few(two) else " | ".join(out) or "NOT DECIDED: no line of the table holds")]
     if diff:
         m, up_ = mean(diff), sum(v > 0 for v in diff.values())
         text = f"arm 2 minus arm 1 on test falls: {m:+.2f} (" + ", ".join(f"seed {s} {v:+.2f}" for s, v in diff.items()) + ") -> "
@@ -159,7 +187,8 @@ def reading(test, train, recovery, gap):
             text += ("OWN TILTED DATA HELP: +0.15 on average and higher in every seed. Next: arm 2 with natural drawing" if m >= 0.15 and up_ == len(diff)
                      else f"NOT SHOWN: needs +0.15 on average and higher in {len(diff)} of {len(diff)}, higher in {up_}")
         out.append(text)
-    return out
+    said = lambda v: "reached" if v >= 0.90 else "not reached"
+    return out + [f"old bar 0.90, no verdict: test falls {a:.2f} {said(a)}, training falls {b:.2f} {said(b)}"]
 
 
 def main(argv=None):
@@ -168,14 +197,15 @@ def main(argv=None):
         p.add_argument(x, required=True)
     p.add_argument("--same-moments", default=None, help="folder of the finished same-moments test (pick, sim)")
     p.add_argument("--tools", default=None, help="folder of t31_rekap.py, for --same-moments")
+    p.add_argument("--start-own-falls", default=None, help="folder of the finished test from START's own falls (pick, sim)")
     p.add_argument("--more-pull", action="append", default=[], help="another walker for the upright table only: name=recordings")
     p.add_argument("--more-test", action="append", default=[], help="another walker in every test table: name=recordings (npz, x0.30, test only)")
     a = p.parse_args(argv)
     out = Path(a.out)
     if out.exists():
         raise SystemExit(f"{out} exists")
-    if a.same_moments and not a.tools:
-        raise SystemExit("--same-moments needs --tools")
+    if (a.same_moments or a.start_own_falls) and not a.tools:
+        raise SystemExit("--same-moments and --start-own-falls need --tools")
     import torch
     import go2_g0_replay as rp
     import go2_stop_retrain as sr
@@ -231,11 +261,12 @@ def main(argv=None):
         pull[w] = [up.starts(up.episodes(src))]
     pull = {w: {k: tuple(np.concatenate(c) for c in zip(*(x[k] for x in xs if k in x))) for k in ("recovery", "fall") if any(k in x for x in xs)} for w, xs in pull.items()}
     data = {k: v.pack() for k, v in data.items()}
-    if any("fall" not in data[part, w] for part in ("test", "training") for w in WALKERS):
+    if any("fall" not in data.get((part, w), {}) for part in ("test", "training") for w in P.WALKERS):
         raise SystemExit("a walker has no usable fall")
     R = {n: {k: score(sd, norm, d) for k, d in data.items()} for n, (sd, norm) in models.items()}
 
     alone = same_moments(paths, a.same_moments, a.tools, a.norm, out) if a.same_moments else {}
+    start = start_own(paths, a.start_own_falls, a.tools, a.norm, out) if a.start_own_falls else {}
 
     iv = lambda v: "{:.2f} [{:.2f}, {:.2f}]".format(v[0], *np.nanpercentile(v[1:], [2.5, 97.5]))
     group = lambda arm, f: np.mean([f(n) for n in arms[arm]], 0)
@@ -259,23 +290,27 @@ def main(argv=None):
                                          for w, v in x.items()) for n, x in alone.items()]
     else:
         T.append("ALONE FROM THE SAME MOMENTS: not given")
+    points = lambda v: f"{100 * v['sim']['p']:.0f} / {100 * v['model']['p']:.0f} / {100 * v['gap']['p']:+.0f} [{100 * v['gap']['ci'][0]:+.0f}, {100 * v['gap']['ci'][1]:+.0f}]"
+    T.append("START ALONE FROM ITS OWN FALLS, 0.5 s before (this line enters the reading)" + ("" if start else ": not given"))
+    T += [f"  {n:12s} START {points(v)}" for n, v in start.items()]
     with contextlib.redirect_stdout(io.StringIO()) as said:
         pulls = up.print_table(pull, models)
     T += said.getvalue().splitlines()
-    per_seed = lambda part: {arm: {n.split("_s")[1]: float(both(part, "kept")(n)[0]) for n in arms[arm]} for arm in ("own1", "own2")}
+    per_seed = lambda part: {arm: {w: {n.split("_s")[1]: float(R[n][part, w]["kept"][0]) for n in arms[arm]} for w in P.WALKERS} for arm in ("own1", "own2")}
     rec = [w for w in WALKERS if "recovery" in data["test", w]]
     if not rec:
         raise SystemExit("no recovery in the test recordings of START and 7101")
     size = np.array([len(data["test", w]["recovery"]["S"]) for w in rec])
     pooled = lambda n: float(np.sqrt(sum(size * [R[n]["test", w]["recovery"][0] ** 2 for w in rec]) / size.sum()))
     ratio = float(group("own2", pooled)) / pooled("H24")
-    gap = {w: float(np.mean([alone[n][w]["gap"]["p"] for n in arms["own2"]])) for w in WALKERS} if alone else None
+    gap = {"START": float(np.mean([start[n]["gap"]["p"] for n in arms["own2"]])) if start else None,
+           "7101": float(np.mean([alone[n]["7101"]["gap"]["p"] for n in arms["own2"]])) if alone else None}
     d = group("own2", both("test", "kept")) - group("own1", both("test", "kept"))
     E = [f"arm 2 minus arm 1, test falls: {iv(d)}; recovery error of arm 2 / H24 (all pieces of {' and '.join(rec)} together): {ratio:.2f}", *("READING " + x for x in reading(per_seed("test"), per_seed("training"), ratio, gap))]
     print("\n".join(T + E))
     out.mkdir(parents=True, exist_ok=True)
     num = lambda v: [float(v[0]), *(float(x) for x in np.nanpercentile(v[1:], [2.5, 97.5]))]
-    (out / "own_data.json").write_text(json.dumps(dict(models={n: dict(path=x, sha256=P.sha256(x)) for n, x in paths.items()}, reading=E, alone=alone, upright=pulls,
+    (out / "own_data.json").write_text(json.dumps(dict(models={n: dict(path=x, sha256=P.sha256(x)) for n, x in paths.items()}, reading=E, alone=alone, start_own_falls=start, upright=pulls,
         numbers={n: {"|".join(k): {q: num(v) for q, v in d.items()} for k, d in x.items()} for n, x in R.items()}, stops={f"{n}|{w}": v.tolist() for (n, w), v in stop.items()},
         pools_sha256=P.sha256(Path(a.pools) / "pools.json"), tool_sha256=P.sha256(__file__)), indent=1))
     (out / "own_data.txt").write_text("\n".join(T + E) + "\n")
