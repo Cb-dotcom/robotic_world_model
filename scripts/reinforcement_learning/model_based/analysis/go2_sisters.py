@@ -72,6 +72,7 @@ def find(ws):
         records = {p.resolve() for r in roots if (p := r / RUN / "train" / f"{tag}.json").is_file()}
         need(len(records) == 1, f"{tag}: {len(records)} records {RUN}/train/{tag}.json under {ws}, 1 expected")
         rec = json.loads((record := records.pop()).read_text())
+        rec["run"] = int(rec["run"])                                           # T20's launcher wrote the run number as text
         bad = {k: rec.get(k) for k in ("run", "seed", "penalty_weight") if rec.get(k) != w[k]}
         need(not bad, f"{tag}: the record says {bad}")
         files = {p.resolve() for r in roots if (p := r / rec["policy"]).is_file()}

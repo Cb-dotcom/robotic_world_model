@@ -54,7 +54,7 @@ def workspace(d):
         p = ws / "wt/t20" / rel
         p.parent.mkdir(parents=True)
         p.write_text(tag)
-        (train / f"{tag}.json").write_text(json.dumps(dict(run=w["run"], seed=w["seed"], penalty_weight=w["penalty_weight"], policy=rel, policy_sha256=hashlib.sha256(tag.encode()).hexdigest())))
+        (train / f"{tag}.json").write_text(json.dumps(dict(run=str(w["run"]), seed=w["seed"], penalty_weight=w["penalty_weight"], policy=rel, policy_sha256=hashlib.sha256(tag.encode()).hexdigest())))
     return ws
 
 
@@ -70,6 +70,9 @@ def test_records_and_hashes(tmp_path):
     rec = ws / "wt/t20" / g.RUN / "train/ON2003.json"
     old = rec.read_text()
     rec.write_text(old.replace("-1.0", "0.0"))
+    with pytest.raises(g.Refuse, match="ON2003: the record says"):
+        g.find(ws)
+    rec.write_text(old.replace('"5203"', '"5202"'))
     with pytest.raises(g.Refuse, match="ON2003: the record says"):
         g.find(ws)
     rec.write_text(old)
