@@ -21,7 +21,7 @@ HARD = np.linspace(-1.5, 1.5, 12)                                             # 
 COL = dict(motion=lambda S, A, c, d: S[:, -1, 0].astype(float) + 10, unsure=lambda S, A, c, d: S[:, -1, 1].astype(float) + 10)
 
 
-def walk(arm, plan, seed, N=64, T=5000, dead_after=None, falls=2e-4):
+def walk(arm, plan, seed, N=256, T=5000, dead_after=None, falls=2e-4):
     """A made-up walk that reacts to the commands: high signals after a start and after a change, more falls when unsure."""
     log = []
     c = L.Collector(arm, plan, seed, N, COL, log.append)
@@ -51,7 +51,7 @@ def dev():
 
 @pytest.fixture(scope="module")
 def plan(dev):
-    return L.calibrate(*dev, 64, 5000)
+    return L.calibrate(*dev, 256, 5000)
 
 
 def test_arms_match_and_each_arm_follows_its_own_signal(plan):
@@ -70,10 +70,34 @@ def test_arms_match_and_each_arm_follows_its_own_signal(plan):
     assert max(abs(up["random"][s]) for s in L.SIGNALS) < .3 and abs(up["motion"]["unsure"]) < .3
 
 
+def test_hard_list_jumps_match_and_the_two_numbers():
+    assert np.abs(L.HARD).max() == 1 and len({tuple(x) for x in L.HARD.tolist()}) == 12 and not L.HARD[:, 2].sum()
+    for seed in range(300):
+        C = L.HARD[L.order(seed, 3, 1, 6, "hard")]
+        assert len(C) == 7 and np.linalg.norm(np.diff(C[:, :2], axis=0), axis=1).min() >= L.JUMP
+    hard = dict(schedule=dict(L.SCHEDULE, commands="hard"))
+    plan = L.calibrate(*walk("random", hard, 1), 256, 5000)
+    runs = [walk(a, plan, 2) for a in L.ARMS]
+    res, problems = L.match(runs)
+    assert problems == [] and res["commands"] == "hard" and res["rows"]["unsure"]["changes"] == plan["quota"]
+    h, _, c = runs[1]
+    f = c["fired"] > 0
+    old, new = (L.HARD[c[k][f].astype(int)][:, :2] for k in ("old", "next"))
+    assert np.linalg.norm(new - old, axis=1).min() >= L.JUMP
+    assert 10 < h["num_envs"] * h["num_steps"] * .02 / f.sum() < 15           # chance 0.25: one change every 12 s, a little more at the edges
+    rank, both = res["rank"], res["overlap"]
+    assert rank["motion"]["motion"] > .8 and rank["unsure"]["unsure"] > .8 and abs(rank["random"]["motion"] - .5) < .05
+    assert abs(both["random in motion"]["share"] - both["random in motion"]["chance"]) < .06
+    twin = L.shared([runs[1], (dict(runs[1][0], arm="motion"), *runs[1][1:])])
+    assert twin["overlap"]["random in motion"]["share"] == 1 and twin["overlap"]["random in motion"]["chance"] < .4
+    c["next"][np.flatnonzero(f)[0]] = c["old"][np.flatnonzero(f)[0]]
+    assert any("not the one of the fixed order" in x for x in L.match(runs)[1])
+
+
 def test_ranking_within_the_command_is_needed(dev, monkeypatch):
     real = L.rank_in
     monkeypatch.setattr(L, "rank_in", lambda ref, v, c: real([np.sort(np.concatenate(ref))] * 12, v, np.zeros(len(v), int)))
-    plan = L.calibrate(*dev, 64, 5000)
+    plan = L.calibrate(*dev, 256, 5000)
     _, problems = L.match([walk(a, plan, 2) for a in L.ARMS])
     assert any("unsure: SHORTFALL" in p for p in problems)
 
@@ -146,10 +170,10 @@ def test_the_value_is_on_disk_before_the_command_changes(tmp_path):
         assert json.loads(path.read_text().splitlines()[-1])["t"] == line["t"]
         assert (c.cmd[line["env"]] == line["old"]).all()                      # not changed yet
         checked.append(sum(line["fired"]))
-    c = L.Collector("random", DEV, 7, 30, COL, spy)
+    c = L.Collector("random", DEV, 7, 60, COL, spy)
     for _ in range(100):
-        c.observe(np.zeros((30, 45)), np.zeros((30, 12)), np.zeros(30, bool))
-        c.decide(np.zeros((30, 12)))
+        c.observe(np.zeros((60, 45)), np.zeros((60, 12)), np.zeros(60, bool))
+        c.decide(np.zeros((60, 12)))
     assert sum(checked) == c.made > 5
     with pytest.raises(FileExistsError):
         L.writer(path, {})
@@ -414,6 +438,24 @@ def test_entry_recorder_calibration_match_and_preparation(model, monkeypatch, ca
     with pytest.raises(L.Refuse, match="development seed"):
         collect(monkeypatch, d / "again.npz", "unsure", 1, d / "plan.json")
     assert not (d / "again.npz").exists() and not L.log_path(d / "again.npz").exists()
-    for bad in (("none", None, ()), ("random", None, ("--cmd_resample_s", "10"))):
+    collect(monkeypatch, d / "hard.npz", "random", 4, extra=("--commands", "hard"))
+    h, e, c, act = L.read_log(L.log_path(d / "hard.npz"))
+    assert h["plan"]["schedule"]["commands"] == "hard" and e["changes"] > 100
+    assert L.check_trace(d / "hard.npz", h, e, c, act, L.make_signals())[2] == []
+    # the pilot's readout, counted a second way
+    import go2_live_pilot as P
+    capsys.readouterr()
+    collect(monkeypatch, d / "gentle.npz", "random", 4)
+    assert P.main([str(d / "hard.npz"), str(d / "gentle.npz"), "--out", str(d / "p.json")]) == 1
+    assert P.main([str(d / "gentle.npz"), str(d / "hard.npz"), "--out", str(d / "p.json")]) == 0
+    x = json.loads((d / "p.json").read_text())["hard"]
+    with np.load(d / "hard.npz") as z:
+        falls, cmd = int((z["done"] & ~z["time_out"]).sum()), z["command"][..., :2]
+        same = ~z["done"][:-1]
+    jumps = np.linalg.norm(np.diff(cmd, axis=0), axis=-1)[same]
+    assert x["falls"] == falls > 0 and x["changes"] == (jumps > 1e-6).sum() == e["changes"] and x["jump_min"] >= L.JUMP - 1e-6
+    np.testing.assert_allclose([x["jump_mean"], x["minutes_for_10_falls"]], [jumps[jumps > 1e-6].mean(), 128 * 1100 * .02 / 60 / falls * 10], rtol=1e-5)
+    assert L.calibrate(h, e, c, 256, 2000)["schedule"]["commands"] == "hard"
+    for bad in (("none", None, ()), ("random", None, ("--cmd_resample_s", "10")), ("random", d / "plan.json", ("--commands", "hard"))):
         with pytest.raises(SystemExit):
             collect(monkeypatch, d / "bad.npz", bad[0], 3, bad[1], extra=bad[2])

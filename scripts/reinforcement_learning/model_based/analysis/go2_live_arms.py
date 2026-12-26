@@ -7,12 +7,17 @@ DESIGN (one schedule, fixed before the run, the same for all arms)
   Commands   12 = forward {0, 0.30, 0.45, 0.60} m/s x turn {-0.4, 0, 0.4} rad/s. Robot n in its episode e has a fixed order:
              a seeded permutation of the 12. Entry 0 is the start command, entry k+1 belongs to window k. All arms of a block
              use the same seed, so the same order. A window without a change skips its entry; two commands in a row always differ.
+  Hard list  (orders 17.20 C, schedule["commands"] = "hard") 12 commands with forward, sideways and turn from -1 to 1, START's
+             training range: 8 on a circle of 1 m/s, 4 corners. A robot's fixed order takes each command at least 1.2 m/s (forward,
+             sideways) from the one before. Here a window without a change skips NOTHING: the next change takes the next entry, or
+             two commands in a row could be close. So the arms share the order, not the window of an entry. SIMULATOR ONLY: the
+             list above ("gentle") is the only one that may ever go near the robot.
   Windows    6 per 20 s episode, on episode age (steps since the reset): window k opens at 50 + 150 k and has 5 checks, 10
              steps apart. At most one change per window. So two changes are always >= 110 steps (2.2 s) apart, and the first
              change needs >= 50 steps, more than the 32 rows of history the model reads.
   Trigger    at a check, a robot not yet changed in this window changes when its arm's signal is above the threshold of
              (window, check). Thresholds are quantiles of a DEVELOPMENT recording, such that every arm changes with the same
-             probability at every (window, check): fire_prob (0.5) per window, spread evenly over the 5 checks. "random" is
+             probability at every (window, check): fire_prob (0.25) per window, spread evenly over the 5 checks. "random" is
              the same rule with a uniform random number as signal; its thresholds are exact and need no recording.
              So a signal that is only high just after the start gets a high threshold there and wins nothing.
              The signal is first ranked among development values with the SAME CURRENT COMMAND (share of values below it).
@@ -31,7 +36,7 @@ WEAKNESSES
      removed on purpose, because the command list must stay equal between the arms.
   4. Checks are 0.2 s apart: a shorter peak between two checks is missed.
   5. A fall cuts windows. An arm with more falls has more young robots; the table shows falls and ages.
-  6. fire_prob 0.5 is weakly selective (about the upper half of the windows). Lower = more selective, fewer changes.
+  6. fire_prob 0.25 takes about the upper quarter of the windows: one change every 12 s on average.
 
 OPEN POINTS (simplest reading taken)
   a. The start command is a new command: time since the last change counts from it. The first change can come 1.0 s after a
@@ -69,8 +74,12 @@ from pre_reset_transitions import sha256, validate_trace                      # 
 
 ARMS, SIGNALS = ("none", "random", "motion", "unsure"), ("motion", "unsure")
 COMMANDS = np.array([(f, 0.0, w) for f in (0.0, 0.30, 0.45, 0.60) for w in (-0.4, 0.0, 0.4)], np.float32)
+_C = np.sqrt(0.5)
+HARD = np.array([(1, 0, 0), (_C, _C, 1), (0, 1, -1), (-_C, _C, 0), (-1, 0, 1), (-_C, -_C, -1), (0, -1, 0), (_C, -_C, 1),
+                 (1, 1, -1), (-1, 1, 1), (-1, -1, 0), (1, -1, -1)], np.float32)
+LISTS, JUMP = dict(gentle=COMMANDS, hard=HARD), 1.2                           # JUMP: m/s in the plane between two commands in a row, hard list
 H = 32
-SCHEDULE = dict(first=50, period=150, windows=6, checks=5, every=10, fire_prob=0.5)
+SCHEDULE = dict(first=50, period=150, windows=6, checks=5, every=10, fire_prob=0.25, commands="gentle")
 QUOTA_SHARE, MIN_EVENTS = 0.9, 3                                              # MIN_EVENTS: development values above each threshold
 TILT_DEG, RATE_DEG_S = 30.0, 17.47                                            # go2_t17_select (T15)
 FORBIDDEN = ("anymal", "t15", "holdout", "sealed")
@@ -150,12 +159,22 @@ def hazard(s):
 
 def check_schedule(s):
     wait = s["period"] - (s["checks"] - 1) * s["every"]
-    need(s["first"] >= H and wait > 0 and 0 < s["fire_prob"] < 1 and s["windows"] < len(COMMANDS), f"bad schedule {s}")
+    need(s["first"] >= H and wait > 0 and 0 < s["fire_prob"] < 1 and s["windows"] < len(COMMANDS) and name_of(s) in LISTS, f"bad schedule {s}")
     return wait
 
 
-def order(seed, env, episode, windows):
-    return np.random.default_rng([seed, env, episode]).permutation(len(COMMANDS))[:windows + 1]
+def name_of(s):
+    return s.get("commands", "gentle")                                        # plans written before the hard list have no name
+
+
+def order(seed, env, episode, windows, commands="gentle"):
+    g, C = np.random.default_rng([seed, env, episode]), LISTS[commands]
+    if commands == "gentle":
+        return g.permutation(len(C))[:windows + 1]
+    out = [int(g.integers(len(C)))]
+    while len(out) <= windows:
+        out.append(int(g.choice(np.flatnonzero(np.linalg.norm(C[:, :2] - C[out[-1], :2], axis=1) >= JUMP))))
+    return np.array(out)
 
 
 def rank_in(ref, value, cmd):
@@ -183,12 +202,13 @@ class Collector:
         self.S, self.A = np.zeros((num_envs, H, 45), np.float32), np.zeros((num_envs, H, 12), np.float32)
         self.age, self.episode = np.zeros(num_envs, int), np.zeros(num_envs, int)
         self.changed, self.since = np.full(num_envs, -1), np.zeros(num_envs, int)     # last window with a change; steps on this command
-        self.orders = np.stack([order(seed, n, 0, s["windows"]) for n in range(num_envs)])
+        self.list, self.used = LISTS[name_of(s)], np.zeros(num_envs, int)     # used: changes in this episode
+        self.orders = np.stack([order(seed, n, 0, s["windows"], name_of(s)) for n in range(num_envs)])
         self.cmd = self.orders[:, 0].copy()
 
     @property
     def command(self):
-        return COMMANDS[self.cmd]
+        return self.list[self.cmd]
 
     def observe(self, state, action, done):
         """The state after the step (reset robots: ignored), the action that was applied, and the reset flags."""
@@ -200,8 +220,8 @@ class Collector:
         self.since += 1
         for n in np.flatnonzero(done):
             self.episode[n] += 1
-            self.orders[n] = order(self.seed, n, self.episode[n], self.s["windows"])
-            self.cmd[n], self.age[n], self.since[n], self.changed[n] = self.orders[n, 0], 0, 0, -1
+            self.orders[n] = order(self.seed, n, self.episode[n], self.s["windows"], name_of(self.s))
+            self.cmd[n], self.age[n], self.since[n], self.changed[n], self.used[n] = self.orders[n, 0], 0, 0, -1, 0
 
     def due(self):
         """[(env, window, check)] of the robots at a check that have not changed in this window."""
@@ -217,9 +237,10 @@ class Collector:
         n, k, m = self.due()
         if not len(n):
             return n
-        old, new = self.cmd[n], self.orders[n, k + 1]
+        entry = k + 1 if name_of(self.s) == "gentle" else self.used[n] + 1
+        old, new = self.cmd[n], self.orders[n, entry]
         xa = np.concatenate([self.A[n, 1:], np.asarray(action, np.float32)[n, None]], 1)
-        val = {q: np.asarray(f(self.S[n], xa, COMMANDS[old], COMMANDS[new]), float) for q, f in self.signals.items()}
+        val = {q: np.asarray(f(self.S[n], xa, self.list[old], self.list[new]), float) for q, f in self.signals.items()}
         need(all(v.shape == n.shape and np.isfinite(v).all() for v in val.values()), "a signal is not finite")
         score = draw[n] if self.ref is None else rank_in(self.ref, val[self.arm], old)
         thr = self.thr[k, m]
@@ -231,12 +252,13 @@ class Collector:
         rnd = lambda v: [float(x) for x in v]
         self.save(dict(t=self.t, utc=datetime.now(timezone.utc).isoformat(), env=n.tolist(), episode=self.episode[n].tolist(),
                        age=self.age[n].tolist(), since=self.since[n].tolist(), window=k.tolist(), check=m.tolist(), old=old.tolist(),
-                       next=new.tolist(), random=rnd(draw[n]), **{q: rnd(v) for q, v in val.items()}, score=rnd(score),
+                       next=new.tolist(), entry=entry.tolist(), random=rnd(draw[n]), **{q: rnd(v) for q, v in val.items()}, score=rnd(score),
                        threshold=[None if np.isinf(x) else float(x) for x in thr], fired=fire.tolist(),
                        action=np.asarray(action, np.float32)[n[fire]].tolist()))
         f = n[fire]
         need((self.since[f] >= np.where(self.changed[f] < 0, self.s["first"], self.wait)).all(), "waiting time broken")
         self.cmd[f], self.changed[f], self.since[f] = new[fire], k[fire], 0
+        self.used[f] += 1
         self.made += len(f)
         if self.quota is not None and self.made >= self.quota and self.reached is None:
             self.reached = self.t
@@ -341,11 +363,17 @@ def match(runs):
                                   old_command_use=np.bincount(c["old"][f].astype(int), minlength=len(COMMANDS)).tolist())
         if r["changes"] != e["changes"]:
             problems.append(f"{h['arm']}: the log holds {r['changes']} changes, the end line {e['changes']}")
-        seq = [order(h["seed"], n, ep, h["plan"]["schedule"]["windows"])[k + 1] for n, ep, k in
-               zip(*(c[q][f].astype(int) for q in ("env", "episode", "window")))]
+        s, (n, ep, k) = h["plan"]["schedule"], (c[q][f].astype(int) for q in ("env", "episode", "window"))
+        if name_of(s) == "gentle":
+            entry = k + 1
+        else:                                                                 # the log is in the order of time: 1, 2, ... in each episode
+            seen, entry = {}, []
+            for key in zip(n, ep):
+                seen[key] = seen.get(key, 0) + 1
+                entry.append(seen[key])
+        seq = [order(h["seed"], a, b, s["windows"], name_of(s))[e] for a, b, e in zip(n, ep, entry)]
         if (np.array(seq, int) != c["next"][f]).any():
             problems.append(f"{h['arm']}: a command is not the one of the fixed order")
-        s = h["plan"]["schedule"]
         if (c["since"][f] < np.where(c["since"][f] == c["age"][f], s["first"], check_schedule(s))).any():
             problems.append(f"{h['arm']}: a waiting time is too short")
         if e["shortfall"]:
@@ -366,7 +394,30 @@ def match(runs):
             for k in ("count", "age", "since", "commands"):
                 if g[k] > TOL[k]:
                     problems.append(f"{a} vs {b}: {k} gap {g[k]:.3f} > {TOL[k]}")
-    return dict(rows=rows, gaps=gaps), problems
+    return dict(rows=rows, gaps=gaps, commands=name_of(runs[0][0]["plan"]["schedule"]), **shared(runs)), problems
+
+
+def shared(runs):
+    """Two numbers beside the table, not judged (orders 11.4). rank: mean rank of each signal at the changes of an arm, among the checks of
+    the arm random with the same present command (0.5 = nothing special). overlap: share of an arm's changed windows (robot, episode,
+    window) that the other arm changed too, and the share expected if the other arm had chosen its windows by chance."""
+    by, rank, both = {h["arm"]: c for h, _, c in runs if h["arm"] != "none"}, {}, {}
+    if "random" in by:
+        r = by["random"]
+        ref = {q: [np.sort(r[q][r["old"] == i]) for i in range(len(COMMANDS))] for q in SIGNALS if q in r}
+        for a, c in by.items():
+            f = c["fired"].astype(bool) & np.isin(c["old"], np.unique(r["old"]))
+            rank[a] = {q: float(rank_in(v, c[q][f], c["old"][f].astype(int)).mean()) if f.any() else None for q, v in ref.items()}
+    keys = lambda c, m: set(zip(*(c[q][m].astype(int).tolist() for q in ("env", "episode", "window"))))
+    hit = {a: keys(c, c["fired"].astype(bool)) for a, c in by.items()}
+    seen = {a: keys(c, np.ones(len(c["t"]), bool)) for a, c in by.items()}
+    count = lambda x: np.bincount([w[2] for w in x], minlength=99)
+    for a in by:
+        for b in by:
+            if a != b and hit[a]:
+                rate = count(hit[b]) / np.maximum(count(seen[b]), 1)
+                both[f"{a} in {b}"] = dict(share=len(hit[a] & hit[b]) / len(hit[a]), chance=float(np.mean([rate[w[2]] for w in hit[a]])))
+    return dict(rank=rank, overlap=both)
 
 
 def check_trace(path, header, end, c, action, signals):
@@ -380,19 +431,19 @@ def check_trace(path, header, end, c, action, signals):
         tr = {k: z[k] for k in ("next_state", "action", "command", "done", "time_out")}
     if meta["checkpoint_sha256"] != header["policy_sha256"] or meta["seed"] != header["seed"]:
         p.append("policy or seed of the recording differ from the log")
-    f, t, n = c["fired"].astype(bool), c["t"], c["env"].astype(int)
+    f, t, n, C = c["fired"].astype(bool), c["t"], c["env"].astype(int), LISTS[name_of(header["plan"]["schedule"])]
     cmd = tr["command"][..., :3]
     seen = np.argwhere((np.abs(np.diff(cmd, axis=0)) > 1e-6).any(-1) & ~tr["done"][:-1]) + [1, 0]
     if set(map(tuple, seen.tolist())) != set(zip(t[f].tolist(), n[f].tolist())):
         p.append(f"{len(seen)} command changes in the recording, {int(f.sum())} in the log, or at other steps")
-    elif not (np.array_equal(cmd[t, n], COMMANDS[np.where(f, c["next"], c["old"]).astype(int)])
-              and np.array_equal(cmd[t - 1, n], COMMANDS[c["old"].astype(int)])):
+    elif not (np.array_equal(cmd[t, n], C[np.where(f, c["next"], c["old"]).astype(int)])
+              and np.array_equal(cmd[t - 1, n], C[c["old"].astype(int)])):
         p.append("the commands of the recording differ from the log")
     last = tr["action"][t, n].copy()
     last[f] = action
     diff = {}
     for q, fn in signals.items():
-        again = offline_signal(tr, fn, np.stack([t, n], 1), last, COMMANDS[c["next"].astype(int)])
+        again = offline_signal(tr, fn, np.stack([t, n], 1), last, C[c["next"].astype(int)])
         diff[q] = float(np.abs(again - c[q]).max() / np.median(np.abs(c[q])))
         if diff[q] > TOL["replay"]:
             p.append(f"{q}: the live values differ from the recording by {diff[q]:.1e}")
@@ -446,12 +497,14 @@ def text(res, falls, diff, problems):
     for a, r in res["rows"].items():
         L.append(f"{a:8s} {r['changes']:7d} {str(r['quota']):>6s} {r['shortfall']:6d}  {str(r['reached_at_step']):>13s}  {f(r['age_mean_s']):>15s}  "
                  f"{f(r['since_mean_s']):>26s} / {f(r['since_min_s'])}  {falls[a]:5d}  {r['per_window']}")
-    names = " ".join(f"{f:g}/{w:+g}" for f, _, w in COMMANDS)
-    L += [f"commands (forward m/s / turn rad/s): {names}"]
+    names = " ".join(f"{x:.2g}/{y:.2g}/{w:+.2g}" for x, y, w in LISTS[res["commands"]])
+    L += [f"commands, list {res['commands']} (forward m/s / sideways m/s / turn rad/s): {names}"]
     for a, r in res["rows"].items():
         L.append(f"  {a:8s} new {r['new_command_use']}  left {r['old_command_use']}")
     L.append(f"gaps (0 = equal; limits: {', '.join(f'{k} {TOL[k]}' for k in ('count', 'age', 'since', 'commands'))}; old_commands is shown, not judged)")
     L += [f"  {k}: " + ", ".join(f"{q} {v:.3f}" for q, v in g.items()) for k, g in res["gaps"].items()]
+    L += [f"  rank of the signal at the change (0.5 = chance), {a}: " + ", ".join(f"{q} {f(v)}" for q, v in r.items()) for a, r in res["rank"].items()]
+    L += [f"  changed windows of {k}: {v['share']:.2f} shared, {v['chance']:.2f} by chance" for k, v in res["overlap"].items()]
     L += [f"  live value against the recording, {a}: " + ", ".join(f"{q} {v:.1e}" for q, v in d.items()) for a, d in diff.items()]
     return "\n".join(L + [f"  PROBLEM: {p}" for p in problems] + ["MATCH TABLE: " + ("NOT EQUAL" if problems else "EQUAL")])
 

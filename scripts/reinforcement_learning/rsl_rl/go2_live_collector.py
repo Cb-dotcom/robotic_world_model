@@ -8,7 +8,8 @@ check with the signal values, flushed to disk before the command changes.
 
   go2_live_collector.py --arm ARM --model wm.pt --normalizer norm.npz [--plan plan.json] <options of the recorder:
       --task --checkpoint --num_envs --num_steps --seed --friction-scale --headless --out>
-Without --plan: only the arm random, no quota = the DEVELOPMENT recording for `go2_live_arms.py calibrate`.
+Without --plan: only the arm random, no quota = the DEVELOPMENT recording for `go2_live_arms.py calibrate`; --commands chooses its
+list (gentle or hard). With a plan the list is the plan's.
 Done = the last line of the output is "[live] done"; the exit code of the simulator is not reliable.
 """
 import argparse
@@ -21,9 +22,12 @@ pa.add_argument("--arm", required=True, choices=("none", "random", "motion", "un
 pa.add_argument("--model", type=Path, required=True)
 pa.add_argument("--normalizer", type=Path, required=True)
 pa.add_argument("--plan", type=Path)
+pa.add_argument("--commands", choices=("gentle", "hard"))
 own, rest = pa.parse_known_args()
 if own.plan is None and own.arm != "random":
     pa.error("without --plan only the arm random (development recording) is allowed")
+if own.plan and own.commands:
+    pa.error("the plan names the command list; --commands is only for the development recording")
 if any(x.startswith("--cmd_resample_s") for x in rest):
     pa.error("the collector sets the commands; --cmd_resample_s is not allowed")
 # Whatever the simulator draws itself (resets, heading controller, standing robots) is overwritten after every step, before the
@@ -47,7 +51,7 @@ def main():
     for p in (own.model, own.normalizer, own.plan, a.checkpoint, a.out):
         p is None or live.allowed(p)
     live.need("Unitree-Go2" in a.task, "Go2 only")
-    plan = json.loads(own.plan.read_text()) if own.plan else dict(schedule=live.SCHEDULE)
+    plan = json.loads(own.plan.read_text()) if own.plan else dict(schedule=dict(live.SCHEDULE, commands=own.commands or "gentle"))
     log, state, load = live.log_path(a.out), {}, side_load()
 
     def make_env(env, clip_actions=None):
