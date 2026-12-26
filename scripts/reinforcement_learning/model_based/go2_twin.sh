@@ -30,7 +30,7 @@ case $MACHINE in
 esac
 H24=$P2/t16_horizon_1205_1533/h24/wm.pt NORM=$P2/t16_1203/prepare/data/go2_norm.npz CAL=$P2/a4_d1_cal3/probe.npz PROBE=$P2/a4_d1_probe3/probe.npz
 ROUND0=$P2/go2_round0_1118/round0_s2_seed101.npz HELD=$P2/a4_d6b_1123/data/r0/withheld.json
-JOBS='go2_t[0-9]*[a-z]*_launch.py|go2_d8_launch.py|go2_d8_qualify_cells.py|eval_episode_stats.py|go2_t16_horizon_pilot.py|e1_train.py|record_pre_reset_transitions.py|go2_stop_retrain.py|go2_branch_record.py|fit_reset_per_head.py'
+JOBS='go2_t[0-9]*[a-z]*_launch.py|go2_d8_launch.py|go2_d8_qualify_cells.py|eval_episode_stats.py|go2_t16_horizon_pilot.py|e1_train.py|record_pre_reset_transitions.py|go2_stop_retrain.py|go2_branch_record.py|fit_reset_per_head.py|go2_sisters.sh'
 [[ $APPROVAL =~ [^[:space:]] && $APPROVAL != *"<"* ]] || refuse "no approval text, or a placeholder with '<'"
 ! grep -qE "$JOBS" <<< "$APPROVAL" || refuse "the approval text names a project script; write it without file names"
 [[ $EXPECT =~ ^[0-9a-f]{12,40}$ ]] || refuse "set EXPECT to the commit (12 or more digits)"
@@ -47,7 +47,7 @@ jobs_() {   # T37TRAIN: a training of T37. OTHER: any other project job that is 
   local p c own=" $([ -z "$P" ] || pgrep -g "$P" | tr '\n' ' ') "; T37TRAIN="" OTHER=""
   for p in $(pgrep -f "$JOBS"); do
     c=$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline") || continue
-    [[ $own != *" $p "* && $c == *python* && $c != *pytest* ]] || continue
+    [[ $own != *" $p "* && ( $c == *python* || $c == *go2_sisters.sh* ) && $c != *pytest* ]] || continue
     if [[ "$(readlink "/proc/$p/cwd")/" == "${WS:-/none}"/wt/t37/* || $c == *t37_replication* ]]; then [[ $c != *e1_train.py* ]] || T37TRAIN=${c:0:120}; else OTHER=${c:0:120}; fi
   done
 }

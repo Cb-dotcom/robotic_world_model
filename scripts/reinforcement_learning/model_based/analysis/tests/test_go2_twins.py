@@ -392,7 +392,7 @@ def test_laptop_heat_and_direct_start(stand):
 def fake_job(stand, script, cwd):
     """A process whose command line and folder look like a project job."""
     cwd.mkdir(parents=True, exist_ok=True)
-    return subprocess.Popen(["bash", "-c", f"exec -a '/x/python3 {script}' sleep 120"], cwd=cwd)
+    return subprocess.Popen(["bash", "-c", f"exec -a '{script if ' ' in script else '/x/python3 ' + script}' sleep 120"], cwd=cwd)
 
 
 def test_workstation_t37_and_other_jobs(stand):
@@ -401,7 +401,8 @@ def test_workstation_t37_and_other_jobs(stand):
     rc, text = stand.run()
     assert rc == 2 and "12 of 12" in text and not stand.trained()
     (stand.t37 / "11.json").write_text("{}")
-    for script, where, rc_, said in (("e1_train.py", "wt/t37", 2, "T37 trains"), ("go2_branch_record.py", "wt/sisters", 2, "another project job runs"), ("eval_episode_stats.py", "wt/t37", 0, "recipe OK")):
+    for script, where, rc_, said in (("e1_train.py", "wt/t37", 2, "T37 trains"), ("go2_branch_record.py", "wt/sisters", 2, "another project job runs"),
+                                   ("bash go2_sisters.sh record", "wt/sisters", 2, "another project job runs"), ("eval_episode_stats.py", "wt/t37", 0, "recipe OK")):
         j = fake_job(stand, script, stand.ws / where)
         try:
             time.sleep(0.2)
