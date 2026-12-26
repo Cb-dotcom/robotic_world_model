@@ -207,7 +207,7 @@ def test_refused(box, env, args, why):
     assert rc == 2 and why in out and not calls and not list(box.base.glob("sisters_rec_*")), out
 
 
-@pytest.mark.parametrize("proc", ["9 python go2_t34_launch.py --out x", "9 python go2_branch_record.py --mode level", "9 python x/e1_train.py", "9 python eval_episode_stats.py --task x",
+@pytest.mark.parametrize("proc", ["9 python go2_t34_launch.py --out x", "9 python go2_branch_record.py --mode level", "9 python x/e1_train.py", "9 python x/fit_reset_per_head.py --epochs 1", "9 python eval_episode_stats.py --task x",
                                   "8 python go2_t37_launch.py\n9 python x/e1_train.py"])
 def test_refused_while_a_project_job_runs(box, proc):
     (box.d / "procs").write_text(proc + "\n")

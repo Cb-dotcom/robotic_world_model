@@ -17,7 +17,7 @@ CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd); cd "$CODE" || ex
 UP=$WS/Uncertainty-Aware-Robotic-World-Model-Go2/upstream; RSL=$UP/rsl_rl_rwm P2=$UP/robotic_world_model/logs/p2 BASE=$CODE/logs/p2
 TOOL=scripts/reinforcement_learning/model_based/analysis/go2_sisters.py REC=scripts/reinforcement_learning/rsl_rl/go2_branch_record.py
 # every project GPU job (the list of go2_branch_record.sh); the brackets keep a search from finding itself
-JOBS='[g]o2_t[0-9]*[a-z]*_launch.py|[g]o2_d8_launch.py run|[g]o2_d8_qualify_cells.py|[e]val_episode_stats.py|[g]o2_t16_horizon_pilot.py|[e]1_train.py|[r]ecord_pre_reset_transitions.py|[g]o2_stop_retrain.py'
+JOBS='[g]o2_t[0-9]*[a-z]*_launch.py|[g]o2_d8_launch.py run|[g]o2_d8_qualify_cells.py|[e]val_episode_stats.py|[g]o2_t16_horizon_pilot.py|[e]1_train.py|[r]ecord_pre_reset_transitions.py|[g]o2_stop_retrain.py|[f]it_reset_per_head.py|[f]it_world_model_go2_pilot'
 [[ $EXPECT =~ ^[0-9a-f]{12,40}$ ]] || refuse "set EXPECT to the commit (12 or more digits)"
 [[ $(git rev-parse HEAD) == "$EXPECT"* ]] && [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$CODE is not a clean $EXPECT"
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] || refuse "rsl_rl_rwm is not 6b4eaf6ed352"
