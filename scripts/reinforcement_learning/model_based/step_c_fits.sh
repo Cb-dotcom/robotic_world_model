@@ -13,6 +13,7 @@
 #   own0, own1, own2   own-data test (orders 17.14 C): closed on the three pools of go2_own_data_pool.py (OWN=<folder>), 20 % of the draws from
 #               the new episodes, half of these tilted. The pools are checked first (balance; no recording in training and test).
 #   own2n       own2 with natural drawing: every window counts the same
+#   own25, own50   own2 with 25 % and 50 % of the walkers' own falls, filled up with s2 (orders 17.18 E; go2_own_data_dose.py, OWN=<its folder>)
 # Run it in the container, from the worktree that holds this file (committed, clean):
 #   bash scripts/reinforcement_learning/model_based/step_c_fits.sh check                          CPU, no approval
 #   SEEDS=<seed> bash scripts/reinforcement_learning/model_based/step_c_fits.sh draws           CPU: the real 300 updates drawn and counted, no fit
@@ -39,7 +40,7 @@ arm() {   # $1 arm -> its options
     3w)        echo "$mixed --reach-fall --event-weight 24";;
     4|5)       echo "$mixed --reach-fall --fall-share ${SHARE:-0}";;      # SHARE: read from 3w's record before the fit
     today_eq)  echo "--forecast-groups 24 --startup-forecast 8 --match-target-rows 1,4,8,24";;
-    own[012])  echo "$mixed --reach-fall --new-segments ${NEW:-NEW}";;      # NEW: the pool's own list of new episodes
+    own[012]|own25|own50) echo "$mixed --reach-fall --new-segments ${NEW:-NEW}";;      # NEW: the pool's own list of new episodes
     own2n)     echo "$mixed --reach-fall";;
     startup24) echo "--forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall";;
     *) return 1;;
@@ -91,7 +92,7 @@ fi
 HEAD=$(git -C "$WT" rev-parse HEAD)
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = "$RSL_EXPECT" ] || die "$RSL is not at $RSL_EXPECT"
 for x in $ARMS; do arm "$x" > /dev/null || die "unknown arm $x"; done
-pool_of() { local x; case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; own?|own2n) x=${1%n}; echo "${OWN:-}/arm${x#own}";; *) echo "$POOL";; esac; }
+pool_of() { local x; case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; own?|own2n|own25|own50) x=${1%n}; echo "${OWN:-}/arm${x#own}";; *) echo "$POOL";; esac; }
 for f in "$H24" "$NORM"; do [ -f "$f" ] || die "missing $f"; done
 sha256sum "$H24" | grep -q "^$H24_SHA" || die "$H24 is not H24 ($H24_SHA)"
 sha256sum "$NORM" | grep -q "^$NORM_SHA" || die "$NORM is not the T16 normalizer ($NORM_SHA)"
@@ -116,7 +117,8 @@ PYIN
 done
 if [[ " $ARMS " == *" own"* ]]; then
   [ -n "${OWN:-}" ] || die "give OWN, the folder of go2_own_data_pool.py"
-  CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/go2_own_data_pool.py" check --out "$OWN" || die "the own-data pools are not as planned"
+  CHECK=go2_own_data_pool.py; [ ! -f "$OWN/dose.json" ] || CHECK=go2_own_data_dose.py
+  CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/$CHECK" check --out "$OWN" || die "the own-data pools are not as planned"
 fi
 if [[ " $ARMS " == *" 4 "* && " $ARMS " == *" 5 "* ]]; then
 CUDA_VISIBLE_DEVICES="" "$PY" - "$POOL4" "$POOL5" "$HERE" <<'PYEQ' || die "the pools of models 4 and 5 are not equal"
@@ -171,7 +173,7 @@ SAME = ("script_sha256", "init_sha256", "norm_sha256", "aux_sha256", "lr", "max_
         "match_target_rows", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
 OTHER_POOL = {"startup_minibatches", "startup_sha256", "startup_segments_sha256", "event_weight", "fall_share", "reach_fall"}
 MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
-       "own0": set(), "own1": set(), "own2": set(), "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
+       "own0": set(), "own1": set(), "own2": set(), "own25": set(), "own50": set(), "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
 print("per step length 1 / 4 / 8 / 24 / startup")
 for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
     p, tag = json.load(open(f)), os.path.basename(os.path.dirname(f))
@@ -187,7 +189,7 @@ for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
         n = [sum(v[k] for v in p["new_draws"].values()) for k in range(3)]
         print(f"   standard draws: old {n[0] / sum(n):.4f}, calm new {n[1] / sum(n):.4f}, tilted new {n[2] / sum(n):.4f}")
     print(f"   peak GPU memory: {p.get('peak_gpu_mib') or 0:.0f} MiB")
-    if t23 is not None and arm not in ("4", "5", "own0", "own1", "own2", "own2n"):
+    if t23 is not None and arm not in ("4", "5", "own0", "own1", "own2", "own2n", "own25", "own50"):
         same = all(p[k] == t23[k] for k in ("standard_windows", "startup_windows"))
         same &= p["reach_fall"] or p["device"] == "cpu" or p["starts_sha256"] == t23["starts_sha256"]     # GPU against GPU
         assert same, f"{tag}: the rows are not those of T23's block 1 refit"
@@ -244,7 +246,7 @@ if [ "$MODE" = check ]; then
   export CUDA_VISIBLE_DEVICES=""
   OUT=$WT/logs/step_c/check_$(date -u +%m%d_%H%M%S); mkdir -p "$OUT"
   "$PY" -m pytest -q -p no:cacheprovider "$HERE/analysis/tests/test_go2_step_c_trainer.py" \
-    "$HERE/analysis/tests/test_go2_new_share.py" "$HERE/analysis/tests/test_go2_own_data_pool.py" "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" > "$OUT/tests.log" 2>&1 \
+    "$HERE/analysis/tests/test_go2_new_share.py" "$HERE/analysis/tests/test_go2_own_data_pool.py" "$HERE/analysis/tests/test_go2_own_data_dose.py" "$HERE/analysis/tests/test_go2_t16_horizon_pilot.py" "$HERE/analysis/tests/test_go2_t25_fit_pair.py" > "$OUT/tests.log" 2>&1 \
     || { tail -5 "$OUT/tests.log"; die "tests failed ($OUT/tests.log)"; }
   tail -1 "$OUT/tests.log"
   ! tail -1 "$OUT/tests.log" | grep -q skipped || die "a test was skipped (is commit e69441f in this repository?)"
