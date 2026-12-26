@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Orders 17.14 F, go2_gain_table.py: where does START's own data repair the model, and which signal of H24 finds these windows?
+# Orders 17.14 F and 17.21 G, go2_gain_table.py: where does START's own data repair the model, and which signal of H24 finds these windows?
 # Workstation container, CPU only, read only, no download, no project lock.
 #   CODE=<checkout> bash <checkout>/scripts/reinforcement_learning/model_based/analysis/go2_gain_table.sh
-# Writes one new folder $CODE/logs/p2/gain_table_<UTC>/: tests.log, run.log, result/gain_table.txt, result/gain_table.json, result/rows.npz.
+# Writes one new folder $CODE/logs/p2/gain_table_<UTC>/: tests.log, run.log, result/gain_table.txt, result/gain_table.json, result/rows.npz, result/rows_calm.npz.
 # The last lines printed here are the whole table.
 # Exit: 0 done; 2 refused (a file, record or hash is not what it must be); 1 any other failure; 8 tests failed; 9 a file, hash or folder is
 # wrong (nothing was run). No number is printed unless it is 0.
@@ -31,7 +31,7 @@ e22c64e5773edd1efe25fe06383a639790f973932d0c864fae565205a843a996  analysis/go2_c
 961031c3ebeea731867e07ad2b9b27d0839f7865ba1dfd7cfb1c72e1697c3e69  analysis/go2_fresh_data.py
 223a348b0f9c39e81ef12daca443ed4fbf170f84fad1a3ad73e9cdd5e7d719e7  analysis/go2_g0_gate.py
 14b3f1b4a3b538c04a086b0a01053eb9d556b8682d09c1417011c3134ca25637  analysis/go2_g0_replay.py
-7b76a6e44b767b5ce8aa15353805b5e14d9bdfcf76230054f82108b7eabcf724  analysis/go2_gain_table.py
+7b17a8e7daf2e8b021132f179ad00d832a00d40f1749555e9924e5784baef4a0  analysis/go2_gain_table.py
 f79b643f966f88ded9b1882e6ff5a52e4b434c3c9400f3a3f2d4cda752b303ac  analysis/go2_p3_endings.py
 a7ad364b5886c9bd3f2ef25718911ead2d56fa3e77f20406b46f3c84c708e78e  analysis/go2_signal_command.py
 46fc1d09e46437006eb97ba8588a4cdf655f4b90a44302eba4cf31ac465b86d7  analysis/go2_signal_tests.py
@@ -47,7 +47,7 @@ a53524397819552d620c3edbfb9b9fd70d5d7503aa030d6f4321dbe17ce36b12  analysis/polic
 3f97f059e986f8152ce610a3d97432cae82ce15ae5a3357272d0c47435d2d4af  analysis/tests/test_e16.py
 8b8e8dabad00817dde9c38d2245b4ef3cc8a63265bf9de1b0917e8a96c639169  analysis/tests/test_go2_c0_check.py
 614703838abb251847a4d866357e4a30805a6faf2cf6d646b871ce7258b128da  analysis/tests/test_go2_g0.py
-8ad17edeb9007d0a435bcb4887e8e005fba1c483f9e13e67f52d4e00f35b4dc1  analysis/tests/test_go2_gain_table.py
+8f3821b259b2dffe4b17548650237361b9be2ca74efead940bb923a6fb22d1e1  analysis/tests/test_go2_gain_table.py
 0fc90211bdf8e89b6cd8eab457f842af95f3a8e3f536d8fb979b5e3f901e6c0d  analysis/tests/test_go2_signal_tests.py
 904df9d09b46c5d948944d2bfd91ce93b96931b974502fca2c8a80ce8e767897  configs/anymal_d_flat_cfg.py
 d33440cd3232ef5ecdc598ef81ab8fbdd501c264db3268fffbf36261437d0499  configs/base_cfg.py
@@ -74,16 +74,16 @@ echo "ok; code $(git -C "$CODE" rev-parse --short HEAD); out $O"
 
 echo "== 2. tests on made-up data (about a minute)"
 (cd "$CODE" && nice -n 10 "$PY" -m pytest -q -p no:cacheprovider -p no:typeguard $AN/tests/test_go2_gain_table.py) > "$O/tests.log" 2>&1
-grep "^9 passed, 1 skipped" "$O/tests.log" || { tail -25 "$O/tests.log"; echo "GAIN TABLE EXIT 8"; exit 8; }
+grep "^10 passed, 1 skipped" "$O/tests.log" || { tail -25 "$O/tests.log"; echo "GAIN TABLE EXIT 8"; exit 8; }
 
-echo "== 3. real recordings, CPU, about an hour; progress in $O/run.log"
+echo "== 3. real recordings, CPU, about two hours; progress in $O/run.log"
 (cd "$CODE" && nice -n 10 "$PY" "$AN/go2_gain_table.py" --out "$O/result") > "$O/run.log" 2>&1
 RC=$?
 if [ $RC != 0 ]; then                                                           # python.sh turns every non-zero exit into 1
   tail -5 "$O/run.log" | cut -c1-600
   if grep -q "^gain table: REFUSED" "$O/run.log"; then RC=2; fi
 else
-  cat "$O/result/gain_table.txt" && sha256sum "$O/result/gain_table.json" "$O/result/rows.npz" || RC=1
+  cat "$O/result/gain_table.txt" && sha256sum "$O/result/gain_table.json" "$O/result/rows.npz" "$O/result/rows_calm.npz" || RC=1
 fi
 echo "$O ($(date -u +%H:%M) UTC)"
 echo "GAIN TABLE EXIT $RC"

@@ -4,17 +4,21 @@ in H24 find these windows? CPU, read only; writes only --out (a new folder). Eve
 
 MODELS   go2_fresh_data.bind, unchanged: H24, Old 1-6 (old data only), Mixed 1-6 (old data + START), in six pairs of equal settings.
 WINDOWS  START x0.30, only recordings that no Old and no Mixed model trained on or set its stop output with (go2_fresh_data.recordings,
-         by sha256; the whole recording is out, also when only a slice of it was used). Finished episodes from a physical reset; start rows
-         50, 75, 100, ... with 8 more recorded rows; at most 4,000 per recording, drawn once.
-         MAIN = where the live collector may act: >= 50 rows after the start and >= 110 after a command change. All windows: second table,
-         without a verdict.
-GAIN     |tilt error| (deg) after 8 own steps on the recorded actions (go2_signal_tests.errors), Old b minus Mixed b, mean of the six pairs.
+         by sha256; the whole recording is out, also when only a slice of it was used). Finished episodes from a physical reset.
+         MAIN (17.21 G, row 111): the live collector chooses WHEN to give a new command. So: every recorded command change with the last row
+         before it >= 50 rows after the start and >= 110 after the change before; at most 600 per recording, drawn once. The signal is read in
+         that last row, the gain in the 75 rows (1.5 s) after the change; an episode that ends sooner counts with the rows it has.
+         CALM, second table, no verdict: start rows 50, 75, 100, ... with 8 more rows, at least 110 after a change; at most 2,000 per recording.
+GAIN     |tilt error| (deg) of the model's own steps on the recorded actions, Old b minus Mixed b, mean of the six pairs. MAIN: mean over the rows
+         after the change. CALM: after 8 steps (go2_signal_tests.errors).
          The same for the horizontal speed error is printed without a verdict.
 SIGNALS  one step of H24 at the start row (32 recorded rows, the action taken now), as the collector reads them. Frozen list of 17.14 E:
            small models   H24 against the mean of four small models trained here on the old data (walkers 3 to 6 of T16's pool, x0.30)
            mirror check   H24 against its own answer on the mirrored input
            four together  these two, weight noise 0.04 and the geometry check; logistic weights fitted on s2 only (recordings 913, 914)
            five heads     REFERENCE only: PPO's disagreement, the collector's signal of today
+           surprise       (17.20 H1) |tilt error| of H24 now, after repeating the last 8 real steps by itself. A measured error, not a guess.
+                          Same bar as the others, but never the signal of the arm "unsure": if it wins, it becomes a fifth arm
          Definitions, seeds and training settings are those of the first race of these signals; the test compares the numbers.
 CHOSEN   the quarter of the windows with the highest value among windows with a similar command (nine groups: forward and sideways speed
          cut at -1/3 and 1/3 m/s). A quarter = the collector's chance of 0.25; the groups stand for its ranking inside one command.
@@ -34,8 +38,8 @@ PART 2   each chosen window against up to 5 nearest windows of other episodes wi
 BOTH     NOT DECIDED if the mean gain itself has its lower 95 % bound <= 0 or fewer than 20 episodes: then there is nothing to rank.
 NAMED    the signal for the arm "unsure": the largest share among those that are better in part 1; if none is, the largest mean gain in the
          chosen windows among the three candidates. The reference is never named; the text says if it was higher.
-INTERVALS 2,000 resamples of whole episodes, choice and partners held fixed. Three candidates are read, so the verdicts use 98.3 % intervals
-         (0.05 / 3). The two parts are two questions and are not corrected for each other.
+INTERVALS 2,000 resamples of whole episodes, choice and partners held fixed. Three candidates and surprise are read, so the verdicts use 98.75 % intervals
+         (0.05 / 4). The two parts are two questions and are not corrected for each other.
 
 LIMITS   Both groups start from H24; the intervals hold for the choice of episodes, not for chance in training (only the six pairs show it).
          The Mixed pools were collected without a choice. The table says where START's data helped, not that MORE rows from there help more.
@@ -58,12 +62,13 @@ fd, st, t33, need, tilt = fs.fd, fs.st, fs.t33, fs.need, fs.tilt
 SEGMENTS = fs.T23 + "/prepare/r1/data/segments"                               # T16's pool under the same names; o1 (START) is not read
 SEGMENTS_SHA = "59dcea395e0b15712e0cb81db4ba50adee9c56d2883f1f2edce604573f7524a7"
 OLD_WALKERS = ("f030k3", "f030k4", "f030k5", "f030k6")
-FIRST, EVERY, AFTER_CHANGE, STEPS, CAP, BATCH = 50, 25, 110, 8, 4000, 1024
+FIRST, EVERY, AFTER_CHANGE, STEPS, CAP, BATCH = 50, 25, 110, 8, 2000, 1024
+AFTER, CHANGES = 75, 600
 QUARTER, BAR, MIN_EP, PARTNERS, COVER, BALANCE, TILTED = 0.25, 0.05, 20, 5, 0.80, 0.10, 10.0
 SAME = dict(tilt=(0.5, 0.05), rate=(3.0, 0.1), forward=(0.5, 0), sideways=(0.5, 0), turn=(0.5, 0))        # at least, share of the value
 FOUR = ("small models", "weight noise", "mirror check", "geometry check")
-CANDIDATES, REFERENCE, SIMPLE = ("small models", "mirror check", "four together"), "five heads", ("motion", "tilt")
-LEVEL = 100 * (1 - 0.05 / len(CANDIDATES))
+CANDIDATES, REFERENCE, SURPRISE, SIMPLE = ("small models", "mirror check", "four together"), "five heads", "surprise", ("motion", "tilt")
+LEVEL = 100 * (1 - 0.05 / (len(CANDIDATES) + 1))
 PART = [3, 4, 6, 7, 8]                                                        # roll and pitch speed, gravity direction
 
 
@@ -217,28 +222,49 @@ def trace_episodes(tr):
 
 # ----------------------------------------------------------------------------- one recording
 
-def rows_of(name, tr, models, signals, norm, L, rng):
-    """Columns of the drawn windows of one recording. models: {name: model}, without H24."""
+def longer(e):
+    """The episode with AFTER repeated last rows, so that a roll may pass its end; those rows are never scored."""
+    e = copy.copy(e)
+    e.S, e.A, e.feat = (np.concatenate([v, np.repeat(v[-1:], AFTER, 0)]) for v in (e.S, e.A, e.feat))
+    return e
+
+
+def errors_after(X, eps, s, norm, tilt_deg):
+    """Mean |tilt error| (deg) and speed error (m/s) of the mean of the copies over the rows that the episode really has."""
+    e = np.stack([st.errors(X, eps, s, norm, tilt_deg, h) for h in range(1, AFTER + 1)], 2)
+    real = np.arange(AFTER) < np.array([eps[i].L - j for i, j in s])[:, None]
+    return (e * real).sum(2) / real.sum(1)
+
+
+def rows_of(name, tr, h24, models, signals, norm, L, rng, changes):
+    """Columns of the drawn windows of one recording: before every command change, or calm windows. models: {name: model}, without H24."""
     eps, has_cmd = L.gc.episodes_of(tr, norm, name)
     need(has_cmd and "episode_step" in tr, f"{name}: no command or no age recorded")
     fresh = [i for i, e in enumerate(eps) if int(tr["episode_step"][e.first, e.env]) == 1]
-    since = {i: sc.command_times(eps[i].feat[:, :3])[1] for i in fresh}
-    s = [(i, j) for i in fresh for j in range(FIRST, eps[i].L - STEPS + 1, EVERY)]
+    times = {i: sc.command_times(eps[i].feat[:, :3]) for i in fresh}
+    may = lambda i, j: j >= FIRST and (times[i][1][j] == j or times[i][1][j] >= AFTER_CHANGE)              # the collector may act here
+    s = [(i, int(c) - 1) for i in fresh for c in times[i][0]] if changes else [(i, j) for i in fresh for j in range(FIRST, eps[i].L - STEPS + 1, EVERY)]
+    s = [x for x in s if may(*x)]
     if not s:
         return None
-    s = [s[k] for k in np.sort(rng.permutation(len(s))[:CAP])]
+    s = [s[k] for k in np.sort(rng.permutation(len(s))[:CHANGES if changes else CAP])]
     cut = lambda f: np.stack([f(eps[i], j) for i, j in s])
     S = (cut(lambda e, j: e.S[j - 32:j]) * norm["state_std"] + norm["state_mean"]).astype(np.float32)
     A = (cut(lambda e, j: e.A[j - 31:j + 1]) * norm["action_std"] + norm["action_mean"]).astype(np.float32)
-    now, cmd, age, last = S[:, -1].astype(np.float64), cut(lambda e, j: e.feat[j, :3]), np.array([j for _, j in s]), np.array([since[i][j] for i, j in s])
-    d = dict(cluster=np.array([eps[i].cluster for i, _ in s], object), age=age, inside=(last == age) | (last >= AFTER_CHANGE), tilt=tilt(now),
+    now, cmd = S[:, -1].astype(np.float64), cut(lambda e, j: e.feat[j, :3])
+
+    def error(sd, eps, s, steps, score):
+        heads = fs.make_heads(sd, norm)
+        got = [score(st.tc.closed_roll(sd, heads, None, eps, s[c:c + BATCH], steps, fs.H)[0], eps, s[c:c + BATCH]) for c in range(0, len(s), BATCH)]
+        return [np.concatenate(v) for v in zip(*got)]
+    at = lambda X, eps, s: st.errors(X, eps, s, norm, L.q.tilt_deg, STEPS)
+    d = dict(cluster=np.array([eps[i].cluster for i, _ in s], object), age=np.array([j for _, j in s]), since=np.array([times[i][1][j] for i, j in s]), tilt=tilt(now),
              rate=st.sel.tilt_rate(now[:, 6:9], now[:, 3:6]), motion=st.sel.cue(now), forward=cmd[:, 0], sideways=cmd[:, 1], turn=cmd[:, 2], **signals(S, A))
+    d[SURPRISE] = error(h24, eps, [(i, j - STEPS) for i, j in s], STEPS, at)[0]
+    d["falls"] = np.array([changes and eps[i].kind == "fall" and eps[i].L - j - 1 <= AFTER for i, j in s])
+    go, eps = [(i, j + changes) for i, j in s], [longer(e) for e in eps] if changes else eps
     for m, sd in models.items():
-        heads, err = fs.make_heads(sd, norm), []
-        for c in range(0, len(s), BATCH):
-            X = st.tc.closed_roll(sd, heads, None, eps, s[c:c + BATCH], STEPS, fs.H)[0]
-            err.append(st.errors(X, eps, s[c:c + BATCH], norm, L.q.tilt_deg, STEPS))
-        d[f"tilt {m}"], d[f"speed {m}"] = (np.concatenate(v) for v in zip(*err))
+        d[f"tilt {m}"], d[f"speed {m}"] = error(sd, eps, go, AFTER if changes else STEPS, (lambda X, e, s: errors_after(X, e, s, norm, L.q.tilt_deg)) if changes else at)
     need(all(np.isfinite(v).all() for k, v in d.items() if k != "cluster"), f"{name}: a number is not finite", ValueError)
     return d
 
@@ -320,11 +346,11 @@ def verdict(xs, word, usable=True):
 def score(d, what="tilt"):
     """Both parts on the windows d."""
     G = np.column_stack([d[f"{what} Old {b}"] - d[f"{what} Mixed {b}"] for b in fd.BLOCKS])
-    t, group, both = Table(d["cluster"], G), groups(d), (*CANDIDATES, REFERENCE)
+    t, group, both = Table(d["cluster"], G), groups(d), (*CANDIDATES, SURPRISE, REFERENCE)
     ci, n = interval(t.all[1:], 95), len(set(d["cluster"]))
     can = ci[0] > 0 and n >= MIN_EP
     pick = {k: chosen(d[k], group).astype(float) for k in (*SIMPLE, *both)}
-    out = dict(windows=len(G), episodes=n, gain=dict(v=float(t.all[0]), ci=ci, pairs=G.mean(0).tolist()), can_rank=bool(can), signals={},
+    out = dict(windows=len(G), episodes=n, falls=int(d["falls"].sum()), gain=dict(v=float(t.all[0]), ci=ci, pairs=G.mean(0).tolist()), can_rank=bool(can), signals={},
                share={k: dict(v=float(x[0]), ci=interval(x[1:], 95), mean=float(t.mean(w)[0])) for k, w in pick.items() for x in [t.share(w)]})
     for k in both:
         over = {q: t.extra(pick[k], pick[q]) for q in SIMPLE}
@@ -334,8 +360,8 @@ def score(d, what="tilt"):
         out["signals"][k] = dict(over=over, match=m, same=same, shared_with_motion=float(pick[k] @ pick["motion"] / pick[k].sum()),
                                  part1=verdict(over.values(), "BETTER THAN MOTION AND TILT", can),
                                  part2=verdict([same], "HIGHER THAN RANDOM", can and m["good"]))
-    won = [k for k in CANDIDATES if out["signals"][k]["part1"].startswith("BETTER")]
-    out.update(won=won, named=max(won or CANDIDATES, key=lambda k: out["share"][k]["mean"]))
+    won = [k for k in (*CANDIDATES, SURPRISE) if out["signals"][k]["part1"].startswith("BETTER")]
+    out.update(won=won, named=max([k for k in won if k != SURPRISE] or CANDIDATES, key=lambda k: out["share"][k]["mean"]))
     return out
 
 
@@ -346,7 +372,7 @@ iv = lambda x, f="{:+.2f}": (f + " [" + f + ", " + f + "]").format(x["v"], *x["c
 
 def part1(r, verdicts=True):
     g = r["gain"]
-    T = [f"  {r['windows']} windows, {r['episodes']} episodes; mean gain {iv(g, '{:+.4f}')}; pairs " + " ".join(f"{v:+.4f}" for v in g["pairs"]),
+    T = [f"  {r['windows']} windows, {r['episodes']} episodes, {r['falls']} falls inside; mean gain {iv(g, '{:+.4f}')}; pairs " + " ".join(f"{v:+.4f}" for v in g["pairs"]),
          "  a blind choice has a share of 0.25; " + "; ".join(f"{k} {iv(r['share'][k], '{:.2f}')}" for k in SIMPLE)]
     for k, x in r["signals"].items():
         T.append(f"  {k:14s} share {iv(r['share'][k], '{:.2f}')} | minus motion {iv(x['over']['motion'])} ({x['over']['motion']['pairs']}/6) | minus tilt "
@@ -356,10 +382,10 @@ def part1(r, verdicts=True):
 
 def text(res, recs, falls):
     used, main_ = [x for x in recs if not x["left_out"]], res["main"]
-    T = ["GAIN TABLE (orders 17.14 F). START x0.30. Rules fixed before the run (docstring). Gain = error of the old-data model minus its Mixed partner",
+    T = ["GAIN TABLE (orders 17.14 F, 17.21 G). START x0.30. Rules fixed before the run (docstring). Gain = error of the old-data model minus its Mixed partner",
          f"USED {len(used)} recordings that no compared model used, {falls} falls; LEFT OUT {len(recs) - len(used)} (see the json)",
-         f"[ ] = 95 % for shares and mean gains, {LEVEL:.1f} % for differences (three candidates); (n/6) = pairs with a higher gain",
-         "PART 1, MAIN: tilt error after 8 own steps (deg), windows where the collector may act. Share of the gain in the chosen quarter", *part1(main_),
+         f"[ ] = 95 % for shares and mean gains, {LEVEL:.1f} % for differences (three candidates and surprise); (n/6) = pairs with a higher gain",
+         "PART 1, MAIN: signal in the last row before a command change, tilt error (deg) in the 1.5 s after it. Share of the gain in the chosen quarter", *part1(main_),
          "PART 2, MAIN: the chosen windows against random ones with the same tilt, tilt speed and command. Extra share (0 = no difference)"]
     if not main_["can_rank"]:
         T.append("  NOTHING TO RANK: the mean gain is not surely above 0, or there are too few episodes")
@@ -368,14 +394,15 @@ def text(res, recs, falls):
         T.append(f"  {k:14s} " + (f"{iv(s)} ({s['pairs']}/6)" if s else "no partner") + f" | {'reference' if k == REFERENCE else x['part2']} | match "
                  f"{'good' if m['good'] else 'NOT GOOD ENOUGH'}: {m['covered']:.2f} have a partner ({m['covered_tilted']} of {m['tilted']} above {TILTED:.0f} deg), with {m['gain']:.2f} of the gain; "
                  "off (SD) " + " ".join(f"{q} {v:+.2f}" for q, v in m["off"].items()) + f" | {x['shared_with_motion']:.2f} also chosen by motion")
-    T += ["NO VERDICT: all windows from 1 s after a start, tilt error", *part1(res["all"], False), "NO VERDICT: main windows, error of the horizontal speed (m/s)", *part1(res["speed"], False)]
+    T += ["NO VERDICT, CALM: windows without a command change, tilt error after 8 steps", *part1(res["calm"], False), "NO VERDICT: main windows, error of the horizontal speed (m/s)", *part1(res["speed"], False)]
     n, best = main_["named"], main_["share"]
-    T.append("LIMIT: the intervals cover the choice of episodes, not chance in training. Three candidates were read; the differences are corrected for that.")
+    T.append("LIMIT: the intervals cover the choice of episodes, not chance in training. Three candidates and surprise were read; the differences are corrected for that.")
     if best[REFERENCE]["mean"] > best[n]["mean"]:
         T.append("NOTE: the reference (five heads) has a higher mean gain than the named signal.")
-    T.append("PART 1: " + "; ".join(f"{k} {main_['signals'][k]['part1']}" for k in CANDIDATES))
-    T.append("PART 2 (this counts for uncertainty): " + "; ".join(f"{k} {main_['signals'][k]['part2']}" for k in CANDIDATES))
-    return T + [f"NAMED FOR THE ARM UNSURE: {n} ({'won part 1' if main_['won'] else 'no signal won part 1; this one has the highest mean gain'})"]
+    T.append("PART 1: " + "; ".join(f"{k} {main_['signals'][k]['part1']}" for k in (*CANDIDATES, SURPRISE)))
+    T.append("PART 2 (this counts for uncertainty): " + "; ".join(f"{k} {main_['signals'][k]['part2']}" for k in (*CANDIDATES, SURPRISE)))
+    T.append(f"SURPRISE as a fifth arm of the live test: {'YES' if SURPRISE in main_['won'] else 'no'}")
+    return T + [f"NAMED FOR THE ARM UNSURE: {n} ({'won part 1' if n in main_['won'] else 'no signal won part 1; this one has the highest mean gain'})"]
 
 
 # ----------------------------------------------------------------------------- main
@@ -411,26 +438,27 @@ def main(argv=None):
             sds[n], h, norm, _ = L.rp.load_model(m["path"], str(inp["t16_norm"][0]), "cpu")
             need(h == fs.H, f"{n}: history {h}")
         load = lambda x: L.q.load(st.allowed(x["path"]))
-        signals = Signals(sds.pop("H24"), L, norm, old_episodes(SEGMENTS, SEGMENTS_SHA), [e for x in s2 for e in trace_episodes(load(x)[0])])
+        h24 = sds.pop("H24")
+        signals = Signals(h24, L, norm, old_episodes(SEGMENTS, SEGMENTS_SHA), [e for x in s2 for e in trace_episodes(load(x)[0])])
         print(f"signals ready, {time.time() - t0:.0f} s", flush=True)
-        parts, rng = [], np.random.default_rng(t33.SEED)
+        parts, rng = dict(changes=[], calm=[]), np.random.default_rng(t33.SEED)
         for x in used:
             tr, meta = load(x)
             need(abs(float(meta["step_dt"]) - fs.DT) < 1e-9, f"{x['name']}: another time step")
-            d = rows_of(x["name"], tr, sds, signals, norm, L, rng)
-            parts += [d] if d else []
-            print(f"  {x['name']}: {len(d['age']) if d else 0} windows, {time.time() - t0:.0f} s", flush=True)
-        need(parts, "no window")
-        d = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
-        inside = {k: v[d["inside"]] for k, v in d.items()}
-        need(len(inside["age"]), "no window where the collector may act")
-        res = dict(main=score(inside), all=score(d), speed=score(inside, "speed"))
+            for kind, got in parts.items():
+                d = rows_of(x["name"], tr, h24, sds, signals, norm, L, rng, kind == "changes")
+                got += [d] if d else []
+                print(f"  {x['name']}: {len(d['age']) if d else 0} {kind}, {time.time() - t0:.0f} s", flush=True)
+        need(all(parts.values()), "no command change or no calm window")
+        d, calm = ({k: np.concatenate([p[k] for p in v]) for k in v[0]} for v in parts.values())
+        res = dict(main=score(d), calm=score(calm), speed=score(d, "speed"))
         T = text(res, recs, sum(x["falls"] for x in used))
         out.mkdir(parents=True)
-        np.savez_compressed(out / "rows.npz", **dict(d, cluster=d["cluster"].astype(str)))
+        for n, v in (("rows", d), ("rows_calm", calm)):
+            np.savez_compressed(out / f"{n}.npz", **dict(v, cluster=v["cluster"].astype(str)))
         (out / "gain_table.json").write_text(json.dumps(dict(
             tool_sha256=st.sha(__file__), recordings=recs, s2=s2, segments_sha256=SEGMENTS_SHA, results=res, wall_s=time.time() - t0,
-            limits=dict(bar=BAR, quarter=QUARTER, level=LEVEL, same=SAME, partners=PARTNERS, cover=COVER, balance=BALANCE, every=EVERY, cap=CAP),
+            limits=dict(bar=BAR, quarter=QUARTER, level=LEVEL, same=SAME, partners=PARTNERS, cover=COVER, balance=BALANCE, every=EVERY, cap=CAP, after=AFTER, changes=CHANGES),
             models={n: {k: v for k, v in m.items() if k != "manifest"} for n, m in models.items()}), indent=1, default=float))
         (out / "gain_table.txt").write_text("\n".join(T) + "\n")
         print("\n".join(T))

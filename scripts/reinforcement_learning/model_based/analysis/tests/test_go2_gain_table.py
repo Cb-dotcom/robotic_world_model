@@ -27,7 +27,7 @@ def table(n=12000, seed=0, size=1.0, noise=0.3, hidden=1.0):
     for b in gt.fd.BLOCKS:
         d[f"tilt Mixed {b}"] = np.abs(g.normal(0, noise, n))
         d[f"tilt Old {b}"] = d[f"tilt Mixed {b}"] + gain + g.normal(0, noise, n)
-    return dict(d, **{"small models": h, "mirror check": d["tilt"] + g.normal(0, 0.5, n), "four together": g.normal(size=n), "five heads": h + g.normal(0, 1, n)})
+    return dict(d, **{"small models": h, "mirror check": d["tilt"] + g.normal(0, 0.5, n), "four together": g.normal(size=n), "five heads": h + g.normal(0, 1, n), "surprise": g.normal(size=n), "falls": np.zeros(n, bool)})
 
 
 def test_planted_signals_get_their_readings():
@@ -58,7 +58,7 @@ def test_nothing_to_rank_and_the_named_signal_without_a_winner():
     d["small models"], d["five heads"] = d["four together"].copy(), d["small models"]            # only the reference is good
     r = gt.score(d)
     assert r["won"] == [] and r["named"] == "mirror check"                       # nearly the tilt: the best of the three, never the reference
-    T = gt.text(dict(main=r, all=r, speed=r), [dict(left_out=None), dict(left_out="x")], 5)
+    T = gt.text(dict(main=r, calm=r, speed=r), [dict(left_out=None), dict(left_out="x")], 5)
     assert T[-1].startswith("NAMED FOR THE ARM UNSURE: mirror check (no signal won") and any(x.startswith("NOTE: the reference") for x in T)
 
 
@@ -69,7 +69,7 @@ def test_verdict():
     for bad in (x(0.049, 0.001, 0.2), x(0.1, 0.0, 0.2), x(0.1, 0.05, 0.2, 5)):
         assert gt.verdict([good, bad], "W") == "NOT DECIDED"
     assert gt.verdict([good, x(0.01, -0.02, 0.049)], "W") == "NOT SHOWN" and gt.verdict([x(0.01, -0.02, 0.05)], "W") == "NOT DECIDED"
-    assert gt.LEVEL == pytest.approx(98.333, abs=1e-3)
+    assert gt.LEVEL == pytest.approx(98.75, abs=1e-3)
 
 
 def test_choice_is_a_quarter_inside_each_command_group():
@@ -171,8 +171,8 @@ def test_end_to_end_and_what_is_refused(world, tmp_path, capsys, monkeypatch):
     assert rc == 0, t
     lines = (tmp_path / "o/gain_table.txt").read_text().splitlines()
     assert len(lines) < 45 and lines[-1].startswith("NAMED FOR THE ARM UNSURE: ") and "USED 2 recordings that no compared model used, 6 falls; LEFT OUT 1" in t
-    j, z = json.loads((tmp_path / "o/gain_table.json").read_text()), np.load(tmp_path / "o/rows.npz")
-    assert j["results"]["all"]["windows"] == len(z["age"]) > j["results"]["main"]["windows"] == z["inside"].sum() > 0 and set(MODELS) == {k[5:] for k in z.files if k[:5] == "tilt "}
+    j, z, c = json.loads((tmp_path / "o/gain_table.json").read_text()), np.load(tmp_path / "o/rows.npz"), np.load(tmp_path / "o/rows_calm.npz")
+    assert j["results"]["calm"]["windows"] == len(c["age"]) > 0 and j["results"]["main"]["windows"] == len(z["age"]) > 0 and set(z["age"]) == {99} and set(MODELS) == {k[5:] for k in z.files if k[:5] == "tilt "}
     assert go("o")[0] == 2 and go("sealed_o")[0] == 2
     world.recs[0]["left_out"] = world.recs[1]["left_out"] = "training data"
     rc, t = go("p")
@@ -199,7 +199,8 @@ def test_rows_are_the_recorded_ones_and_errors_the_known_ones(world):
         return real(S, A)
     s2 = [e for x in world.s2 for e in gt.trace_episodes(L.q.load(x[2])[0])]
     real = gt.Signals(sd, L, norm, gt.old_episodes(gt.SEGMENTS, gt.SEGMENTS_SHA), s2)
-    d = gt.rows_of("r", tr, {"Old 1": load("Old 1")[0]}, signals, norm, L, np.random.default_rng(0))
+    one = {"Old 1": load("Old 1")[0]}
+    d = gt.rows_of("r", tr, sd, one, signals, norm, L, np.random.default_rng(0), False)
     eps = L.gc.episodes_of(tr, norm, "r")[0]
     by = {e.cluster: i for i, e in enumerate(eps)}
     starts = [(by[c], int(j)) for c, j in zip(d["cluster"], d["age"])]
@@ -212,7 +213,30 @@ def test_rows_are_the_recorded_ones_and_errors_the_known_ones(world):
     X = st.roll(load("Old 1")[0], L, None, eps, starts, 8)[0]
     assert np.allclose(d["tilt Old 1"], st.errors(X, eps, starts, norm, L.q.tilt_deg, 8)[0], atol=1e-3)
     assert np.allclose(d["five heads"], st.roll(sd, L, None, eps, starts, 1)[1][:, 0, 0], rtol=1e-4)
-    assert d["inside"].tolist() == [bool((c := gt.sc.command_times(eps[i].feat[:, :3])[1][j]) == j or c >= 110) for i, j in starts]
+    assert all((c := gt.sc.command_times(eps[i].feat[:, :3])[1][j]) == j or c >= 110 for i, j in starts)
+    back = [(i, j - 8) for i, j in starts]
+    assert np.allclose(d["surprise"], st.errors(st.roll(sd, L, None, eps, back, 8)[0], eps, back, norm, L.q.tilt_deg, 8)[0], atol=1e-3)
+    # before a command change: the signal reads the last row before it, the gain the rows after it
+    d = gt.rows_of("r", tr, sd, one, signals, norm, L, np.random.default_rng(0), True)
+    starts = [(by[c], int(j)) for c, j in zip(d["cluster"], d["age"])]
+    assert starts and {j for _, j in starts} == {99}
+    for k, (i, j) in enumerate(starts):
+        e, f = eps[i], eps[i].first
+        assert np.allclose(seen["S"][k, -1], tr["state"][f + 99, e.env], atol=1e-5) and np.allclose(seen["A"][k, -1], tr["action"][f + 99, e.env], atol=1e-5)
+        assert d["forward"][k] == pytest.approx(tr["command"][f + 99, e.env, 0]) and (tr["command"][f + 99, e.env] != tr["command"][f + 100, e.env]).any()
+        n = min(gt.AFTER, e.L - 100)
+        X = st.roll(one["Old 1"], L, None, eps, [(i, 100)], n)[0]
+        want = np.mean([st.errors(X, eps, [(i, 100)], norm, L.q.tilt_deg, h)[0][0] for h in range(1, n + 1)])
+        assert d["tilt Old 1"][k] == pytest.approx(want, rel=1e-3) and d["falls"][k] == (e.kind == "fall" and e.L - 100 <= gt.AFTER)
+
+
+def test_a_real_surprise_is_a_fifth_arm_and_never_the_unsure_signal():
+    d = table()
+    d["surprise"], d["small models"] = d["small models"], d["surprise"]
+    r = gt.score(d)
+    assert r["won"] == ["surprise"] and r["named"] in gt.CANDIDATES
+    T = gt.text(dict(main=r, calm=r, speed=r), [dict(left_out=None)], 5)
+    assert "SURPRISE as a fifth arm of the live test: YES" in T and "no signal won" in T[-1]
 
 
 @pytest.mark.skipif(not (RACE and LOGS), reason="GAIN_RACE and GAIN_LOGS are not set")
