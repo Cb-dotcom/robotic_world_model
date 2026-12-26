@@ -232,6 +232,17 @@ def test_t37_may_test_beside_us_but_not_train(box):
     assert calls[0] == "ON2001_r1 7341" and "NOT RECORDED (no time left" in out, out
 
 
+def test_t37s_recordings_may_run_beside_us_but_not_a_recorder_of_others(box):
+    ps = "8 1 python go2_t37_launch.py --out x\n9 8 bash python.sh record_pre_reset_transitions.py\n10 9 python record_pre_reset_transitions.py --task x\n"
+    (box.d / "procs").write_text(ps.replace("8 1 ", "8 ").replace("9 8 ", "9 ").replace("10 9 ", "10 "))
+    (box.d / "ps").write_text(ps)
+    rc, out, calls = box("record", OK, MAX="101")
+    assert calls[0] == "ON2001_r1 7341" and "NOT RECORDED (no time left" in out, out
+    (box.d / "ps").write_text(ps.replace("9 8 bash", "9 1 bash"))              # the same program, not started by T37
+    rc, out, calls = box("record", OK)
+    assert rc == 2 and "a project job runs: 9" in out, out
+
+
 def test_refused_without_memory_or_with_a_changed_policy(box):
     (box.d / "free").write_text("8191")
     rc, out, calls = box("record", OK)

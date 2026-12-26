@@ -6,7 +6,7 @@
 # Writes $CODE/logs/p2/sisters_rec_<UTC>/ and sisters_read_<UTC>/. A second `record` takes only the recordings that are still missing.
 #
 # BESIDE T37 (17.19 B). T37 only tests now. This script never touches it, its lock or its script. Allowed beside us: T37's launcher and the
-# evaluator that this launcher started, and only while T37's folder shows 12 of 12 trainings. Anything else of the project (a training, a recorder, another
+# evaluator and the recorder that this launcher started, and only while T37's folder shows 12 of 12 trainings. Anything else of the project (a training, a recorder, another
 # evaluator) refuses the start, and ends our recording within about TICK seconds. So does less than 3 GB of free GPU memory.
 # Exit: 0 done (record: all six are there); 1 a failure; 2 refused, nothing was recorded; 3 stopped or no time left, some walkers are missing.
 set -uo pipefail
@@ -47,7 +47,7 @@ of_t37() { local p=$1; while [ "${p:-0}" -gt 1 ]; do p=$(ps -o ppid= -p "$p" | t
 busy() { local p line; while read -r p line; do
     if trained; then
       if grep -q "$T37" <<< "$line"; then continue; fi
-      if grep -q "[e]val_episode_stats.py" <<< "$line" && of_t37 "$p"; then continue; fi
+      if grep -qE "[e]val_episode_stats.py|[r]ecord_pre_reset_transitions.py" <<< "$line" && of_t37 "$p"; then continue; fi
     fi
     [ -d "/proc/$p" ] || [ -n "${FAKE_PROCS:-}" ] || continue                  # it ended while we looked
     echo "$p $line" | cut -c1-150; return
