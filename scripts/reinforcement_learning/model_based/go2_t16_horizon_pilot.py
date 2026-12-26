@@ -59,6 +59,8 @@ Step C repair arms (#23, 23 Dec 2026), all off by default (then the sampler, the
 The record's "groups" gives updates, windows, rows, target rows, drawn fall rows and different falls per group.
 <output>.falls.csv: one row per fall of the pool: rows, and per group the windows that have it as a target and how often it was
 drawn. --draws-only: the same draws and records, no training and no model.
+--resume-state PATH  every --save-interval updates, except the last, save weights, optimizer and random states there; if the file
+  exists, continue from it. The draws before it are repeated without training, so the record and draws_sha256 are those of an unbroken run.
 """
 from __future__ import annotations
 
@@ -256,6 +258,8 @@ def main():
     p.add_argument("--new-segments", default=None, help="own-data test: json with the calm and the tilted new episodes; fixes their draw share")
     p.add_argument("--draws-only", action="store_true", help="draw and count, do not train, write no model")
     p.add_argument("--backward-per-head", action="store_true", help="one backward per head: same gradient, less memory")
+    p.add_argument("--resume-state", default=None, help="save the full training state here and continue from it")
+    p.add_argument("--save-interval", type=int, default=250)
     p.add_argument("--state-loss", choices=F.STATE_LOSSES, default="mse")
     p.add_argument("--open-spread", type=float, default=None, help="upper limit of the predicted spread before the fit")
     a = p.parse_args()
@@ -392,7 +396,17 @@ def main():
     sd.train()
     t0, n_startup, log = time.time(), 0, []
     n_std_draws = n_event_draws = 0
+    ident = {**{k: v for k, v in vars(a).items() if k not in ("data", "startup_segments", "norm", "init", "output", "resume_state", "new_segments")},
+             "script_sha256": F.sha256_file(__file__), "starts": starts_sha, "startup": startup_sha,
+             "files": [None if x is None else F.sha256_file(x) for x in (a.norm, a.init, a.new_segments)]}
+    state = None if a.draws_only else F.load_training_state(a.resume_state, ident, sd, optimizer)
+    first_it = 0 if state is None else state["it"]
     for it in range(a.iterations):
+        if state is not None and it == first_it:
+            log, t0 = state["log"], time.time() - state["elapsed"]
+            for k, v in state["sums"].items():
+                tally[k].update(v)
+            print(f"[pilot] RESUMED after update {first_it} from {a.resume_state}", flush=True)
         tot = 0.0
         for mb in range(a.num_mini_batches):
             f = a.forecast
@@ -422,7 +436,7 @@ def main():
             for k, v in dict(updates=1, windows=n, rows=n * seq_len, target_rows=n * (seq_len - hist), fall_rows=len(hit),
                              fall_windows=0 if g is not None else int(is_fall[f][ids.numpy()].sum())).items():
                 tally[f if g is None else "startup"][k] += v
-            if a.draws_only:
+            if a.draws_only or it < first_it:
                 continue
             batch = store[ids.to(dev)]
             s_b, a_b = batch[:, :, s0:a0], batch[:, :, a0:a1]
@@ -447,11 +461,17 @@ def main():
             tot += float(loss.item())
             for k, v in dict(loss=float(loss), grad_norm=float(grad_norm)).items():
                 tally[f if g is None else "startup"][k] += v
+        if it < first_it:
+            continue
         if (it + 1) % a.log_interval == 0 or it + 1 == a.iterations:
             spi = (time.time() - t0) / (it + 1)
             log.append(dict(it=it + 1, state_loss=tot / a.num_mini_batches, s_per_it=spi))
             print(f"[pilot] it {it + 1}/{a.iterations} state_loss={tot / a.num_mini_batches:.4f} ({spi:.2f} s/it) "
                   f"startup_minibatches={n_startup}", flush=True)
+        if a.resume_state and not a.draws_only and (it + 1) % a.save_interval == 0 and it + 1 < a.iterations:
+            F.save_training_state(a.resume_state, ident, sd, optimizer, it=it + 1, elapsed=time.time() - t0, log=log,
+                                  sums={k: dict(loss=t["loss"], grad_norm=t["grad_norm"]) for k, t in tally.items()})
+            print(f"[pilot] state saved after update {it + 1}", flush=True)
     wall = time.time() - t0
     peak = torch.cuda.max_memory_reserved(dev) / 2**20 if str(dev).startswith("cuda") else None
     print("[pilot] peak GPU memory " + ("none (CPU)" if peak is None else f"{peak:.0f} MiB"))

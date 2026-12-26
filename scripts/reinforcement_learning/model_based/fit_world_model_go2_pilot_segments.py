@@ -18,6 +18,9 @@ Optional (all default to the original behaviour):
                       batches; ~12 GB less GPU memory for 1.2M windows).
   --state_loss KIND   mse (default, ETH's sampled MSE) or gaussian_nll (ETH's own NLL branch of
                       compute_regression_loss; plan v6 C5).
+  --backward_per_head one backward per head: same draws and gradient (up to float summation order), less memory.
+  --resume_state PATH every --save_interval updates, except the last, save weights, optimizer and random states there;
+                      if the file exists, continue from it (refused when the options, the data or the code differ).
   manifest.csv may carry a ``num_envs`` column (default 64 when absent): each file is
   env-major with rows == steps * num_envs.
 """
@@ -363,6 +366,37 @@ def build_startup_groups(segs, names, state_dim, action_dim, history_horizon, fo
     return groups
 
 
+def save_training_state(path, ident, model, optimizer, **more):
+    """Everything an unbroken run would carry into the next update; written whole or not at all."""
+    state = dict(ident=ident, model=model.state_dict(), optimizer=optimizer.state_dict(), **more,
+                 python_rng=random.getstate(), numpy_rng=np.random.get_state(), torch_rng=torch.get_rng_state(),
+                 cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [])
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as f:
+        torch.save(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_training_state(path, ident, model, optimizer):
+    """The saved state, put back into model, optimizer and random generators; None without a file."""
+    if path is None or not os.path.exists(path):
+        return None
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    bad = sorted(k for k in set(ident) | set(state["ident"]) if ident.get(k) != state["ident"].get(k))
+    if bad:
+        raise SystemExit(f"{path} belongs to another fit: {bad} differ")
+    model.load_state_dict(state["model"], strict=True)
+    optimizer.load_state_dict(state["optimizer"])
+    random.setstate(state["python_rng"])
+    np.random.set_state(state["numpy_rng"])
+    torch.set_rng_state(state["torch_rng"])
+    if state["cuda_rng"]:
+        torch.cuda.set_rng_state_all(state["cuda_rng"])
+    return state
+
+
 def main():
     p = argparse.ArgumentParser(description="Boundary-aware Go2 pilot world-model fit.")
     p.add_argument("--data", required=True, help="segments_clean_terms directory containing manifest.csv")
@@ -400,6 +434,8 @@ def main():
                         "per minibatch, drawn with probability = startup windows / all windows")
     p.add_argument("--state_loss", choices=STATE_LOSSES, default="mse",
                    help="state regression loss: mse (default) or ETH's gaussian_nll branch (plan v6 C5)")
+    p.add_argument("--backward_per_head", action="store_true", help="one backward per head: same gradient, less memory")
+    p.add_argument("--resume_state", type=str, default=None, help="save the full training state here and continue from it")
     args = p.parse_args()
     t_wall_start = time.time()
 
@@ -619,8 +655,15 @@ def main():
     c0 = e0 + ext_dim
     t0 = c0 + contact_dim
 
-    n_startup = 0
-    for it in range(args.iterations):
+    n_startup, first_it = 0, 0
+    ident = {**{k: v for k, v in vars(args).items() if k not in ("data", "output", "norm_stats", "startup_segments", "resume_state")},
+             "script_sha256": provenance["script_sha256"], "data": [(d["name"], d["sha256"]) for d in provenance["data_files"]],
+             "norm": extra_ckpt.get("norm_stats_sha256"), "startup": (provenance["startup"] or {}).get("segments_json_sha256")}
+    state = load_training_state(args.resume_state, ident, sd, optimizer)
+    if state is not None:
+        first_it, n_startup, t_start = state["it"], state["n_startup"], time.time() - state["elapsed"]
+        print(f"[fit] RESUMED after update {first_it} from {args.resume_state}", flush=True)
+    for it in range(first_it, args.iterations):
         sums = {k: 0.0 for k in keys}
         nb = 0
 
@@ -645,6 +688,20 @@ def main():
                 term_b = batch[:, :, t0:t0 + term_dim]
 
                 sd.reset()
+
+                def w(weight, loss):
+                    return weight * loss if loss is not None else 0.0
+
+                if args.backward_per_head:
+                    total = [0.0] * len(keys)
+                    for i in range(ensemble_size):      # sd.compute_loss(bootstrap=True) head by head, same random draws
+                        b = torch.randint(0, s_b.shape[0], (s_b.shape[0],), device=sd.device)
+                        parts = (*sd.compute_state_loss(sd.state_heads[i], s_b[b], a_b[b]),
+                                 *sd.compute_auxiliary_loss(sd.auxiliary_heads[i], s_b[b], a_b[b], None, c_b[b], term_b[b]))
+                        (sum(w(loss_weights[k], x) for k, x in zip(keys, parts)) / ensemble_size / chunks).backward()
+                        total = [t + x.detach() / ensemble_size for t, x in zip(total, parts)]
+                    state_loss, sequence_loss, bound_loss, kl_loss, extension_loss, contact_loss, termination_loss = total
+                    continue
                 (
                     state_loss,
                     sequence_loss,
@@ -654,9 +711,6 @@ def main():
                     contact_loss,
                     termination_loss,
                 ) = sd.compute_loss(s_b, a_b, ext_b, c_b, term_b, bootstrap=True)
-
-                def w(weight, loss):
-                    return weight * loss if loss is not None else 0.0
 
                 loss = (
                     w(loss_weights["state"], state_loss)
@@ -713,6 +767,9 @@ def main():
                 },
                 args.output,
             )
+            if args.resume_state and it + 1 < args.iterations:
+                save_training_state(args.resume_state, ident, sd, optimizer, it=it + 1, n_startup=n_startup, elapsed=time.time() - t_start)
+                print(f"[fit] state saved after update {it + 1}", flush=True)
 
     if str(device).startswith("cuda"):
         print(f"[fit] cuda peak_allocated_mb={torch.cuda.max_memory_allocated(torch.device(device)) / 2**20:.0f} "
