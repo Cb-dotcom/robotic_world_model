@@ -1,0 +1,9 @@
+# The queue of 26 December (W2, W4, W6). name | needs | MiB | minutes | sha256 of the script | script | arguments      (go2_queue.sh explains the fields)
+# W6 is NOT READY: it needs the sampler of the own-falls family. It comes later as a new line with its own approval.
+w2_restore | sisters | 8192 | 60 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | restore
+w2_sisters | w2_restore | 8192 | 180 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | sisters_sim
+w4_ON8201 | - | 8192 | 180 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousin ON8201
+w4_ON8202 | w4_ON8201 | 8192 | 180 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousin ON8202
+w4_OFF8203 | w4_ON8201 | 8192 | 180 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousin OFF8203
+w4_recordings | w4_ON8201,w4_ON8202,w4_OFF8203 | 8192 | 90 | 44ed66fbfe9e | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousins_rec
+w6_later | w4_recordings | 8192 | 960 | - | wt/ws-queue/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | 
