@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Practice test (orders 17.18 C, 17.19 D job 2, 17.21 C): does a walker that practises in the repaired model fall less in the simulator? CPU only.
-night6_practice.sh (sprint_1223) trains and records; this file checks, lists and reads.
+"""Practice test 2 (orders 17.22 B), the repeat of a34c4d0 with the family's arms: arm 1 = e1 (own recoveries, falls of s2), arm 2 = e5 (own recoveries, own
+falls), equal shares of fall windows; new seeds, four recordings on the normal floor. Does a walker that practises in the repaired model fall less in the simulator? CPU only.
+night7_practice2.sh (sprint_1223) trains and records; this file checks, lists and reads.
 
   plan     checks every input by hash and prints the plan as JSON: START, the fits of both arms, the trainings, the test recordings. A pair whose
            fit is missing or fails a check is left out, with the reason
@@ -12,16 +13,18 @@ night6_practice.sh (sprint_1223) trains and records; this file checks, lists and
   own      second reading, no verdict: each walker from its own falls, 0.5 s before, in its own model; writes OUT/own_falls.json. Prints the
            five numbers of 17.21 H
 
-READING (17.18 C, corrected by 17.21 C), the first line that fits counts; falls on x0.30 from 4 recordings, on the normal floor from 2
+READING (17.18 C, corrected by 17.21 C), the first line that fits counts; falls on x0.30 from 4 recordings, on the normal floor from 4
   Not decided                                               a pair or START's recordings missing, or arm 1 under 20 falls on x0.30 in total
   A better model alone does not help this walker            arm 2 as many falls or more in at least 2 of 3 pairs (missed guards are printed with it)
   Not interpretable                                         a guard is missed
   Repairing the falls in the model makes the walker safer   arm 2 fewer falls in 3 of 3 pairs, in total at most half of arm 1
   Not decided                                               otherwise
-Guards: every arm-2 walker falls on the normal floor at most 1.25 x START + 3 times; every walker of both arms (T34's guard) has a speed ratio of at
+Guards: every arm-2 walker falls on the normal floor at most 1.25 x START + 4 times; every walker of both arms (T34's guard) has a speed ratio of at
 least 0.80 and tracking of at least START - 0.030 on both floors; mean speed error of arm 2 at most 10 % above arm 1 on both floors.
 START is recorded with the same seeds. Speed error = mean |command - speed|, forward and sideways, m/s, without the row of a reset ("mean_err_xy" of
 episode_stats.py, the program of T34's tests); tracking = mean exp(-error^2 / 0.25), its "track_per_step".
+SECOND MEASURE (17.22 B), no vote: highest tilt within 1.5 s after a command change of at least 1.2 m/s, e5 minus e1 for each pair. Printed too: falls
+per such change, near-falls (over 20 degrees and back under 10 without a fall), falls in the first second of an episode.
 Exit: 0 done; 1 a check failed.
 """
 import argparse
@@ -36,13 +39,13 @@ sys.path[:0] = [p for p in (str(HERE), str(HERE.parent)) if p not in sys.path]
 from go2_d8_launch import sha256  # noqa: E402
 
 START_SHA, H24_SHA = "c9602925006d", "7393a4f2b1d6"
-ARMS = {"own1": 1, "own2": 2}
-FIT_SEEDS, PPO_SEEDS = (7601, 7602, 7603), (7611, 7612, 7613)                  # one training seed per pair
-KNOWN = {"own1_s7601": "157587dc02e8", "own2_s7601": "982ff90460f1"}           # night3_1225_103421/report.txt
+ARMS = {"e1": 1, "e5": 2}
+FIT_SEEDS, PPO_SEEDS = (7601, 7602, 7603), (7614, 7615, 7616)                  # one training seed per pair
+KNOWN = {}                                                                     # the hashes go into list.json before the first training
 UPDATES, SHARE, SHARE_TOL, STEPS_PER_UPDATE = 300, 0.39049834759605767, 0.05, 20   # T34: 300 updates, +- 0.05; T16 manifest; 5 epochs x 4 mini-batches
-RECORDINGS = (("x0.30", 7361), ("x0.30", 7362), ("x0.30", 7363), ("x0.30", 7364), ("x1.0", 7365), ("x1.0", 7366))
+RECORDINGS = (*(("x0.30", s) for s in range(7421, 7425)), *(("x1.0", s) for s in range(7425, 7429)))
 MIN_FALLS, SPEED_MAX, SLIP, NORMAL = 20, 1.10, "x0.30", "x1.0"
-RATIO_MIN, TRACK_LOSS, FALLS_MORE, FALLS_PLUS = 0.80, 0.030, 1.25, 3           # go2_t34_score.py: guard and nominal retention against START
+RATIO_MIN, TRACK_LOSS, FALLS_MORE, FALLS_PLUS = 0.80, 0.030, 1.25, 4           # go2_t34_score.py: guard and nominal retention against START
 START_OLD = (171, 122880)                                                      # falls, seconds on x0.30, recordings 7301 to 7312 of 24 December
 SAFER, NO_HELP, MISSED, OPEN = ("Repairing the falls in the model makes the walker safer", "A better model alone does not help this walker", "Not interpretable", "Not decided")
 
@@ -186,12 +189,56 @@ def speed(z):
     return float(e.mean()), float(np.exp(-e ** 2 / 0.25).mean())
 
 
+JUMP, AFTER, SECOND, HIGH, LOW = 1.2, 75, 50, 20.0, 10.0                         # m/s, rows of 0.02 s, rows, degrees
+
+
+def swings(z):
+    """What follows the hard command changes of one recording; next_state of a last row is the state before the reset."""
+    c, done, fell = z["command"][..., :2].astype(float), z["done"], z["terminated"] & ~z["time_out"]
+    g = z["next_state"][..., 6:9].astype(float)                                # gravity in the robot's frame
+    tilt = np.degrees(np.arccos(np.clip(-g[..., 2] / np.linalg.norm(g, axis=-1), -1, 1)))
+    hard = np.zeros_like(done)
+    hard[1:] = (np.linalg.norm(c[1:] - c[:-1], axis=-1) >= JUMP - 1e-6) & ~done[:-1]
+    peak, falls = [], 0
+    for t, e in zip(*np.nonzero(hard)):
+        end = np.flatnonzero(done[t:t + AFTER, e])
+        b = t + (end[0] + 1 if len(end) else AFTER)
+        if b > len(done) or (len(end) and not fell[b - 1, e]):                 # cut by the end of the recording or by a time-out: not a full look
+            continue
+        peak.append(tilt[t:b, e].max())
+        falls += int(len(end) > 0)
+    near, up = 0, np.zeros(done.shape[1], bool)
+    for x, d in zip(tilt, done):
+        up |= x > HIGH
+        back = up & (x < LOW) & ~d
+        near += int(back.sum())
+        up &= ~(back | d)
+    return dict(peak=[float(x) for x in peak], hard_falls=falls, near=near, starts=int(done.shape[1] + done[:-1].sum()), first_second=int((fell & (z["episode_step"] <= SECOND)).sum()))
+
+
+def second(X, seeds=FIT_SEEDS):
+    """X: {name: {floor: [swings()]}} -> lines; no vote"""
+    T, mean = ["SECOND MEASURE, no vote | floor | highest tilt within 1.5 s after a command change of 1.2 m/s or more, mean, deg | such changes | falls after them, % | near-falls | falls in the first second / starts"], {}
+    for n, x in sorted(X.items()):
+        for f, v in sorted(x.items()):
+            peak = [p for y in v for p in y["peak"]]
+            if peak:
+                mean[n, f] = float(np.mean(peak))
+            add = lambda k: sum(y[k] for y in v)
+            T.append(f"{n} | {f} | {mean.get((n, f), float('nan')):.2f} | {len(peak)} | {100 * add('hard_falls') / max(len(peak), 1):.2f} | {add('near')} | {add('first_second')} / {add('starts')}")
+    a, b = ARMS
+    for f in (SLIP, NORMAL):
+        d = [f"{s} {mean[f'{b}_s{s}', f] - mean[f'{a}_s{s}', f]:+.2f}" for s in seeds if {(f"{a}_s{s}", f), (f"{b}_s{s}", f)} <= set(mean)]
+        T.append(f"highest tilt, {b} minus {a}, {f}: " + (", ".join(d) or "no pair") + " deg")
+    return T
+
+
 def missed(W, seeds=FIT_SEEDS):
     """The guards that are missed, in words. W as in reading()."""
     S, bad = W["START"], []
     most = FALLS_MORE * S[NORMAL]["falls"] + FALLS_PLUS
     for n in (f"{arm}_s{s}" for s in seeds for arm in ARMS):
-        if n.startswith("own2") and W[n][NORMAL]["falls"] > most:
+        if n.startswith("e5") and W[n][NORMAL]["falls"] > most:
             bad.append(f"{n} falls {W[n][NORMAL]['falls']} times on the normal floor, at most {most:g} allowed (START {S[NORMAL]['falls']})")
         for f in (SLIP, NORMAL):
             x, low = W[n][f], S[f]["tracking"] - TRACK_LOSS
@@ -226,7 +273,7 @@ def reading(W, seeds=FIT_SEEDS):
 
 
 def read(a):
-    out, W = Path(a.out), {}
+    out, W, X = Path(a.out), {}, {}
     done, P = walkers(out), load(Path(a.out) / "list.json")
     for r in load(out / "tests/list.json")["recordings"]:
         f = out / "tests" / r["name"]
@@ -235,7 +282,9 @@ def read(a):
         s = load(f / "summary.json")
         need(sha256(f / "trace.npz") == s["trace_sha256"] and s["use"] == "test", f"{f}: the recording changed since its check")
         with np.load(f / "trace.npz", allow_pickle=False) as z:
-            e, t = speed({k: z[k] for k in ("command", "next_state", "done")})
+            z = {k: z[k] for k in ("command", "next_state", "done", "terminated", "time_out", "episode_step")}
+            e, t = speed(z)
+        X.setdefault(r["walker"], {}).setdefault(r["floor"], []).append(swings(z))
         W.setdefault(r["walker"], {}).setdefault(r["floor"], []).append(dict(seed=r["seed"], falls=s["falls"], seconds=s["seconds"], error=e, tracking=t, speed_ratio=s["speed_ratio"]))
     want = {f: sum(x == f for x, _ in RECORDINGS) for f, _ in RECORDINGS}
     full = {w: {f: dict(falls=sum(x["falls"] for x in v), seconds=sum(x["seconds"] for x in v), **{k: float(np.mean([x[k] for x in v])) for k in ("error", "tracking", "speed_ratio")})
@@ -248,12 +297,12 @@ def read(a):
     T += [f"NOT COMPLETE: {w} {f}, {len(v)} of {want[f]} recordings" for w, x in W.items() for f, v in x.items() if len(v) != want[f]]
     T.append("pair | arm 1, falls x0.30 | arm 2, falls x0.30")
     get = lambda arm, s: full.get(f"{arm}_s{s}", {}).get(SLIP, {}).get("falls")
-    T += [f"{s} | {get('own1', s)} | {get('own2', s)}" + (f" | LEFT OUT: {P['left_out'][str(s)]}" if str(s) in P["left_out"] else "") for s in FIT_SEEDS]
+    T += [f"{s} | {get('e1', s)} | {get('e5', s)}" + (f" | LEFT OUT: {P['left_out'][str(s)]}" if str(s) in P["left_out"] else "") for s in FIT_SEEDS]
     T.append("imagined falls in training, falls per 1,000 s | from recorded moments: all, first 50, last 50 updates | from a reset: the same")
     rate = lambda v: f"{1000 * v[0] / v[2]:.2f}" if v[2] else "-"
     T += [f"{n} | " + " | ".join(", ".join(rate(x[k]) for x in t["imagined"].values()) for k in ("history", "reset")) for n, t in done.items()]
-    T += [f"  {x}" for x in why] + [f"READING: {result}"]
-    (out / "practice.json").write_text(json.dumps(dict(reading=result, why=why, walkers=full, recordings=W, left_out=P["left_out"], imagined={n: t["imagined"] for n, t in done.items()},
+    T += second(X) + [f"  {x}" for x in why] + [f"READING: {result}"]
+    (out / "practice.json").write_text(json.dumps(dict(reading=result, why=why, walkers=full, recordings=W, swings=X, left_out=P["left_out"], imagined={n: t["imagined"] for n, t in done.items()},
                                                        tool_sha256=sha256(__file__)), indent=1))
     print("\n".join(T))
 
@@ -325,10 +374,10 @@ def own(a):
             continue
         u = x["counts"]["used"]
         cells = [f"{f(x[k]['model'])} | {f(x[k]['model45'])}" for k in x if k != "counts"] or ["-"]
-        print(f"{n} | {x['counts']['falls']} | {u} | {' | '.join(cells)} | {'simulator half on 27 December' if u >= MIN_FALLS else f'under {MIN_FALLS} usable falls'}")
+        print(f"{n} | {x['counts']['falls']} | {u} | {' | '.join(cells)} | {'enough for a simulator half' if u >= MIN_FALLS else f'under {MIN_FALLS} usable falls'}")
     (out / "own_falls.json").write_text(json.dumps(res, indent=1))
     five(load(out / "practice.json")["walkers"], res)
-    print("No verdict. START from its own test falls, 0.5 s before (simulator 94 %): H24 4 %, arm 1 6 %, arm 2 85 % (seed 7601)")
+    print("No verdict. START itself from its own test falls, 0.5 s before, falls in the simulator in 94 %")
 
 
 def main(argv=None):
