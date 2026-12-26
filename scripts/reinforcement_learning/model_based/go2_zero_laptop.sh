@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Two Go2 walkers from random weights in the learned model H24 on a laptop GPU, one night: penalty 1, then penalty 0; same
+# seed, same start data. Then the last three saved walkers of each arm in the simulator and in the model, and the report
+# (analysis/go2_zero_eval.py holds the readings and their limits).
+#   APPROVAL='<the approval, word for word>' COMMIT=<commit of this worktree> ASSET=<e16_s2_check.npz> \
+#     nohup bash go2_zero_laptop.sh > go2_zero.out 2>&1 &
+# Order: input check, memory check (3 updates with the real size), arm 1, arm 2, simulator tests, model test, report.
+# After the first 50 updates of arm 1 the time is projected: if both arms and all tests do not fit in 5 hours (or before
+# 08:00), it stops. Guards as in the other laptop nights: 23:00 to 08:00, charger, 87 C, one GPU job at a time, 6144 MiB
+# free (it waits up to 45 minutes), new output folder, report.txt. Nothing to resume: a new try starts from zero.
+# One night only: refused if an earlier run already started its training.
+# Exit: 0 done (read the report), 1 error, 2 refused, 3 stopped by a limit.
+set -uo pipefail
+ROOT=${ROOT:-/mnt/UbuntuData/go2_sprint} CONDA=${CONDA:-$HOME/miniforge3}
+WT=${WT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)} FIRST_NIGHT=2026-12-24
+UP=${UP:-$HOME/Desktop/Robotics_Masters_UniGe/Sem2/CoGaR/Uncertainty-Aware-Robotic-World-Model-Go2/upstream}
+AC=${AC:-$(ls -d /sys/class/power_supply/A* | head -1)/online} TICK=${TICK:-10} MAX=${MAX:-18000}
+MB=$WT/scripts/reinforcement_learning/model_based RL=$WT/scripts/reinforcement_learning/rsl_rl
+P2=${P2:-$ROOT/from_workstation/Uncertainty-Aware-Robotic-World-Model-Go2/upstream/robotic_world_model/logs/p2}
+H24=$P2/t16_horizon_1205_1533/h24/wm.pt T16=$P2/t16_1203/prepare/data START=${START:-$ROOT/go2_zero_inputs/start_data}
+# 2,500 updates of 4,096 x 100: the "paper" preset, as in the earlier run from zero (3001) and as planned for T16 lane b.
+# Seed 1000: the seed of both. Share of reset starts: startup_reset_share of the T16 manifest.
+ITERS=2500 SEED=1000 SHARE=0.39049834759605767 LAST="2400 2450 2499"
+REST=${REST:-2700}      # seconds kept for the second start-up and all tests: an estimate, never measured
+refuse() { echo "GO2ZERO REFUSED: $*"; exit 2; }
+[ -n "${APPROVAL:-}" ] || refuse "no approval text (APPROVAL)"
+[[ ${COMMIT:-} =~ ^[0-9a-f]{7,40}$ ]] || refuse "set COMMIT to the commit of this worktree"
+[ -f "${ASSET:-}" ] || refuse "the asset trace e16_s2_check.npz is missing (ASSET)"
+ASSET=$(readlink -f "$ASSET")
+for f in "$H24" "$T16/manifest.json" "$T16/reset_states.npz" "$START/start_data.json" "$P2/a4_d1_cal3/probe.npz"; do [ -f "$f" ] || refuse "missing $f"; done
+night() { local H=$((10#${HOUR:-$(date +%H)})); [ $H -ge 23 ] || [ $H -lt 8 ] || refuse "it is $H h; the laptop GPU is allowed from 23:00 to 08:00"; }
+night
+[[ ! ${NIGHT_OF:-$(date -d '8 hours ago' +%F)} < $FIRST_NIGHT ]] || refuse "the first allowed night is $FIRST_NIGHT"
+exec 9> "$ROOT/laptop_gpu.lock"; flock -n 9 || refuse "another night job holds the lock"
+! grep -qs "^GO2ZERO TRAINING STARTED" "$ROOT"/go2_zero_run_*/report.txt || refuse "an earlier run used the approved night"
+[ "$(cat "$AC")" = 1 ] || refuse "the charger is not connected"
+[[ $(git -C "$WT" rev-parse HEAD) == "$COMMIT"* ]] && [ -z "$(git -C "$WT" status --porcelain --untracked-files=no)" ] || refuse "$WT is not a clean $COMMIT"
+[ "$(git -C "$UP/rsl_rl_rwm" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] || refuse "rsl_rl_rwm is not 6b4eaf6ed352"
+[ "$(git -C "$UP/IsaacLab" rev-parse --short=12 HEAD)" = 3c6e67bb5c7a ] || refuse "IsaacLab is not 3c6e67bb5c7a"
+gpu() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits | tr -dc 0-9; }
+for ((i = 0; ; i++)); do
+  F=$(gpu memory.free) R=${MEM:-$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)}
+  { [ "${F:-0}" -lt 6144 ] || [ "$R" -lt 6144 ]; } || break
+  [ $i -lt ${MEM_TRIES:-45} ] || refuse "after 45 minutes only ${F:-0} MiB of GPU memory and $R MiB of memory available (6144 needed)"
+  echo "$(date +%H:%M) waiting for memory: GPU ${F:-0} MiB, normal $R MiB free (6144 needed)"; sleep "${WAIT:-60}"
+done
+night
+O=$ROOT/go2_zero_run_$(date +%m%d_%H%M%S); mkdir "$O" || refuse "$O exists"
+cd "$O" || exit 1; exec > >(tee -a "$O/report.txt") 2>&1
+END=$(( $(date +%s) + MAX )); E8=$(date -d "08:00" +%s); [ "$E8" -gt "$(date +%s)" ] || E8=$(date -d "tomorrow 08:00" +%s); [ "$END" -lt "$E8" ] || END=$E8
+set +u; source "$CONDA/etc/profile.d/conda.sh"; conda activate env_isaaclab_src; set -u
+export PYTHONPATH="$WT/source/mbrl:$UP/rsl_rl_rwm" PYTHONUNBUFFERED=1 WANDB_MODE=offline ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES PRIVACY_CONSENT=Y CUDA_VISIBLE_DEVICES=0
+[[ "$(python -c 'import importlib.util as u; print(u.find_spec("mbrl").origin)')" == "$WT"/* ]] || { echo "GO2ZERO ERROR: mbrl is not the one of $WT"; exit 1; }
+echo "GO2ZERO start $(date '+%F %H:%M') code $COMMIT, $ITERS updates per arm, seed $SEED, stops at $(date -d @$END +%H:%M), GPU free $F MiB, memory $R MiB, out $O"
+echo "approval as given by the caller: $APPROVAL"
+
+PID=; trap '[ -z "$PID" ] || kill -TERM -$PID 2>/dev/null; echo "GO2ZERO STOPPED by a signal"; exit 3' INT TERM HUP
+pace() {   # projected end after the first 50 updates of arm 1, from the times in its log (updates 10 to 49)
+  local f; f=$(ls "$O"/logs/offline/go2_flat/*_7501/imagination_log.jsonl 2>/dev/null) || return 0
+  [ "$(wc -l < "$f")" -ge 50 ] || return 0
+  PACED=1
+  local a b; a=$(sed -n '10s/.*"time": \([0-9.]*\).*/\1/p' "$f") b=$(sed -n '50s/.*"time": \([0-9.]*\).*/\1/p' "$f")
+  NEED=$(awk -v a="$a" -v b="$b" -v n="$ITERS" -v r="$REST" 'BEGIN{s = (b - a) / 40; printf "%.2f %d", s, s * (2 * n - 50) + r}')
+  echo "first 50 updates: ${NEED% *} s per update; both arms and the tests need $(( ${NEED#* } / 60 )) more minutes, $(( (END - $(date +%s)) / 60 )) are left"
+  [ $(( $(date +%s) + ${NEED#* } )) -le $END ] || why="both arms and their tests do not fit in the time"
+}
+guard() {   # guard NAME command...: runs it in its own process group and ends that group when a limit is reached
+  local name=$1 hot=0 t max=0 t0; t0=$(date +%s); why=""; shift
+  setsid "$@" > "$O/$name.log" 2>&1 9>&- & PID=$!
+  while kill -0 $PID 2>/dev/null; do
+    sleep "$TICK"; t=$(gpu temperature.gpu); t=${t:-0}; [ "$t" -le $max ] || max=$t
+    if [ "$t" -gt 87 ]; then hot=$((hot + 1)); else hot=0; fi
+    [ $hot -lt 3 ] || why="GPU above 87 C ($t C)"
+    [ "$(cat "$AC")" = 1 ] || why="charger unplugged"
+    [ "$(date +%s)" -lt $END ] || why="time limit"
+    [ "$name" != train_pen1 ] || [ -n "${PACED:-}" ] || pace
+    [ -z "$why" ] || { kill -TERM -$PID 2>/dev/null; sleep "$TICK"; kill -KILL -$PID 2>/dev/null; break; }
+  done
+  wait $PID; RC=$?; PID=
+  echo "$name: exit $RC, $(( $(date +%s) - t0 )) s, hottest $max C"
+  [ -z "$why" ] || { echo "GO2ZERO STOPPED in $name: $why. Nothing to resume; finished files stay in $O"; exit 3; }
+}
+fail() { echo "GO2ZERO ERROR: $1"; tail -n 15 "$O/$2.log" | cut -c1-300; exit 1; }
+train() {   # train NAME RUN PENALTY extra...: no initial policy = random weights
+  local name=$1 run=$2 w=$3; shift 3
+  guard "$name" python "$MB/e1_train.py" --wm-checkpoint "$H24" --penalty-weight "$w" --reward-contract s2 --asset-trace "$ASSET" \
+    --start-data "$START" --startup-resets "$T16/reset_states.npz" --startup-share $SHARE --lazy-start-data "$@" \
+    paper_warm "$run" go2_flat --seed $SEED --record-imagination
+  D=$(ls -d "$O"/logs/offline/go2_flat/*_"$run" 2>/dev/null)
+  [ $RC = 0 ] && grep -q "^Training completed" "$O/$name.log" && [ -f "$D/imagination_log.jsonl" ] || fail "$name did not finish" "$name"
+}
+guard inputs python "$MB/analysis/go2_zero_eval.py" inputs --wm "$H24" --t16-data "$T16" --start-data "$START" --asset-trace "$ASSET" --pose-ref "$P2/a4_d1_cal3/probe.npz"
+[ $RC = 0 ] && grep "^INPUTS OK" "$O/inputs.log" || fail "the inputs are not the planned ones" inputs
+train memory_check 7500 -1.0 --max-iterations 3
+PEAK=$(sed -n '$s/.*"gpu_peak_mib": \([0-9]*\).*/\1/p' "$D/imagination_log.jsonl")
+echo "memory check: peak ${PEAK:-unknown} MiB of $F MiB free GPU memory"
+[ -n "$PEAK" ] && [ $((PEAK + 1024)) -le "$F" ] || { echo "GO2ZERO STOPPED: less than 1024 MiB of GPU memory would be left"; exit 3; }
+echo "GO2ZERO TRAINING STARTED $(date +%H:%M)"
+WALKERS=()
+for arm in "pen1 7501 -1.0" "pen0 7502 0.0"; do
+  read -r tag run w <<< "$arm"
+  train "train_$tag" "$run" "$w"
+  [ "$(wc -l < "$D/imagination_log.jsonl")" = $ITERS ] || fail "train_$tag: not $ITERS recorded updates" "train_$tag"
+  cp "$D/imagination_log.jsonl" "$O/${tag}_imagination.jsonl"
+  for it in $LAST; do
+    [ -f "$D/policy_$it.pt" ] || fail "no walker policy_$it.pt" "train_$tag"
+    echo "walker ${tag}_$it $(sha256sum "$D/policy_$it.pt")"; WALKERS+=("${tag}_$it=$D/policy_$it.pt")
+  done
+done
+for w in "${WALKERS[@]}"; do   # 1,024 robots x 1,024 steps of 0.02 s; same episodes and commands as the model test
+  n=sim_${w%%=*}
+  guard "$n" python "$RL/eval_episode_stats.py" --task Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0 --checkpoint "${w#*=}" \
+    --num_envs 1024 --num_steps 1024 --seed 180 --std .5 --no_push --cmd_resample_s 10 --headless --out_csv "$O/$n.csv" \
+    env.episode_length_s=5.12 env.commands.base_velocity.heading_command=false
+  # the simulator's exit code is not reliable, so the result file decides
+  [ -s "$O/${n}_summary.json" ] || fail "no result for $n" "$n"
+done
+guard model python "$MB/analysis/go2_zero_eval.py" model --folder "$O" --wm "$H24" --t16-data "$T16" --start-data "$START" --asset-trace "$ASSET" "${WALKERS[@]/#/--walker=}"
+[ -s "$O/model.json" ] || fail "no model test" model
+python "$MB/analysis/go2_zero_eval.py" report --folder "$O" || { echo "GO2ZERO ERROR: no report"; exit 1; }
+echo "GO2ZERO END $(date +%H:%M) exit 0 -> $O"

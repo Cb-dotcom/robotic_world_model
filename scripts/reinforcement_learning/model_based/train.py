@@ -113,7 +113,9 @@ class ModelBasedExperiment:
         self.env: BaseEnv = self.env_cls(num_envs, max_episode_length, step_dt, reward_term_weights, self.device, uncertainty_penalty_weight, observation_noise, command_resample_interval_range, event_interval_range)
 
 
-    def prepare_data(self, dataset_root, dataset_folder, file_data_size, batch_data_size, state_data_mean=None, state_data_std=None, action_data_mean=None, action_data_std=None, init_data_ratio=0.0, num_eval_trajectories=100, num_visualizations=2, len_eval_trajectory=400, state_idx_dict=None):
+    def prepare_data(self, dataset_root, dataset_folder, file_data_size, batch_data_size, state_data_mean=None, state_data_std=None, action_data_mean=None, action_data_std=None, init_data_ratio=0.0, num_eval_trajectories=100, num_visualizations=2, len_eval_trajectory=400, state_idx_dict=None, lazy_start_data=False):
+        """lazy_start_data: gather the start windows on demand from the loaded rows (the fitter's LazyWindows) instead
+        of storing every window; same windows, same order, same draws."""
         self.normalization_contract = resolve_normalization(
             getattr(self, "wm_checkpoint", {}),
             {"state_data_mean": state_data_mean, "state_data_std": state_data_std,
@@ -141,6 +143,7 @@ class ModelBasedExperiment:
                 state_data_std=None,
                 action_data_mean=None,
                 action_data_std=None,
+                lazy=False,
                 ):
                 self.history_horizon = history_horizon
                 self.forecast_horizon = forecast_horizon
@@ -158,6 +161,19 @@ class ModelBasedExperiment:
                             "Data/num_terminations": len(reset_indices),
                             }
                     )
+                if lazy:
+                    from fit_world_model_go2_pilot_segments import LazyWindows
+                    seq_len = history_horizon + forecast_horizon
+                    flagged = termination_data.flatten() != 0
+                    flagged[0] = False      # as in the loop below: any() reads row index 0 as "no termination"
+                    before = torch.cat([flagged.new_zeros(1, dtype=torch.long), flagged.cumsum(0)])
+                    count = max(state_data.shape[1] - seq_len + 1, 0)
+                    starts = (before[seq_len - 1:][:count] == before[:count]).nonzero().squeeze(-1)
+                    self.state_data, self.action_data, self.extension_data, self.contact_data, self.termination_data = (
+                        LazyWindows(x[0], starts, seq_len)
+                        for x in (state_data, action_data, extension_data, contact_data, termination_data))
+                    print(f"[Start data] lazy: {len(starts)} windows over {state_data.shape[1]} rows", flush=True)
+                    return
                 valid_indices = []
                 for i in range(state_data.shape[1] - history_horizon - forecast_horizon + 1):
                     if not any(reset_indices[(reset_indices >= i) & (reset_indices < i + history_horizon + forecast_horizon - 1)]):
@@ -170,7 +186,7 @@ class ModelBasedExperiment:
                 self.termination_data = torch.cat([termination_data[:, i:i + history_horizon + forecast_horizon, :] for i in valid_indices], dim=0)
 
             def __len__(self):
-                return len(self.state_data)
+                return self.state_data.shape[0]
 
             def __getitem__(self, idx):
                 return self.state_data[idx], self.action_data[idx], self.extension_data[idx], self.contact_data[idx], self.termination_data[idx]
@@ -186,11 +202,12 @@ class ModelBasedExperiment:
                 return state_data, action_data
             
             def sample_batch(self, batch_size, normalized=True):
-                idx = torch.randint(0, len(self.state_data), (batch_size,))
+                idx = torch.randint(0, len(self), (batch_size,))
+                state_data, action_data = (x[idx][:, :self.history_horizon] for x in (self.state_data, self.action_data))
                 if normalized:
-                    return self.state_data[idx, :self.history_horizon], self.action_data[idx, :self.history_horizon]
+                    return state_data, action_data
                 else:
-                    return self.denormalize(self.state_data[idx, :self.history_horizon], self.action_data[idx, :self.history_horizon])
+                    return self.denormalize(state_data, action_data)
             
         self.dataset = SystemDynamicsDataset(
             self.history_horizon,
@@ -201,6 +218,7 @@ class ModelBasedExperiment:
             contact_data,
             termination_data,
             **stats,
+            lazy=lazy_start_data,
             )
         # init env dataset
         self.env.set_dataset(self.dataset)
@@ -299,6 +317,10 @@ class ModelBasedExperiment:
     
     def train_policy(self, log_dir, num_steps_per_env, save_interval, max_iterations, export_dir):
         print(f"[Train Policy] Training policy for {max_iterations} iterations.")
+        recorder = None
+        if getattr(args_cli, "record_imagination", False):
+            from imagination_recorder import ImaginationRecorder
+            recorder = ImaginationRecorder(self.env, os.path.join(log_dir, "imagination_log.jsonl"))
         policy_training = PolicyTraining(
             log_dir,
             env=self.env,
@@ -308,6 +330,7 @@ class ModelBasedExperiment:
             save_interval=save_interval,
             max_iterations=max_iterations,
             export_dir=export_dir,
+            recorder=recorder,
             )
         policy_training.current_learning_iteration = self.policy_learning_iteration
         policy_training.learn()
@@ -328,7 +351,7 @@ def run_experiment(config: BaseConfig):
     model_experiment.prepare_algorithm(**config.policy_algorithm_config.to_dict())
     if getattr(args_cli, "init_policy_optimizer", False):
         model_experiment.continue_optimizer(args_cli.init_policy_checkpoint)
-    model_experiment.prepare_data(**config.data_config.to_dict())
+    model_experiment.prepare_data(**config.data_config.to_dict(), lazy_start_data=getattr(args_cli, "lazy_start_data", False))
     data_cfg = config.data_config
     write_run_args(
         log_dir, args_cli, config,
