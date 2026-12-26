@@ -27,7 +27,11 @@ READING (17.14 C, bar of 17.17 C), fixed before any fit. Numbers of arm 2 are me
   Both lines are read only with three seeds or more (17.15 A). With one or two the numbers are printed and "no verdict yet, 3 seeds needed".
 --more-test: another walker on x0.30 (START's sisters, 17.15 B). Printed beside the others in every table, never part of the reading.
 
-Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--start-own-falls DIR --tools DIR] [--more-pull NAME=FILES] [--more-test NAME=NPZ[,NPZ]]
+--dose DIR: the folder of go2_own_data_dose.py; --fits then also holds own25_s<seed> / own50_s<seed> (arm 2 with a part of the own falls, orders 17.18 E).
+         Instead of the reading: 0, 25, 50 and 100 % of the own falls side by side, START and 7101 apart. One seed, description only, no verdict.
+--fits may be a folder of links <arm>_s<seed> into several fits folders.
+
+Usage: go2_own_data_read.py --fits DIR --pools DIR --h24 PT --norm NPZ --out NEW [--same-moments DIR --tools DIR] [--start-own-falls DIR --tools DIR] [--more-pull NAME=FILES] [--more-test NAME=NPZ[,NPZ]] [--dose DIR]
 Exit: 0 done, 1 error.
 """
 import argparse
@@ -51,6 +55,7 @@ import go2_upright_pull as up  # noqa: E402
 H, OWN, LEAD, MIN_FALL = 32, 8, 10, 52
 WALKERS = ("START", "7101")                       # the two of the reading; s2 is printed beside them
 KINDS = ("fall", "recovery", "walking")
+DOSE = ("own25", "own50")
 
 
 # ----------------------------------------------------------------------------- windows
@@ -191,6 +196,32 @@ def reading(test, train, recovery, gap):
     return out + [f"old bar 0.90, no verdict: test falls {a:.2f} {said(a)}, training falls {b:.2f} {said(b)}"]
 
 
+def own_falls(pools, new):
+    """{walker: falls of START and 7101} in the list new.json of one arm; the last number of an episode is its fall label."""
+    last = lambda n: float((pools / "parts/tilted_own" / f"{n}.csv").read_text().rstrip().rsplit(",", 1)[1])
+    names = json.loads(new.read_text())["tilted"]
+    return {w: sum(last(n) > 0.5 for n in names if n.startswith(f"{w}s")) for w in WALKERS}
+
+
+def dose_table(seed, falls, R, stop, alone, start, pulls, iv, points):
+    """0, 25, 50 and 100 % of the own falls side by side; falls {arm: own_falls()}. Numbers only."""
+    T = [f"HOW MUCH OWN DATA, seed {seed}: test numbers as above. One seed, description only, no verdict"]
+    for w in WALKERS:
+        T.append(f"  {w}: its own falls in the new data | kept | recovery error / H24 | walking error / H24 | falls detected, false stops | "
+                 + ("alone from its own falls, 0.5 s before" if w == "START" else "alone from the same moments") + ": simulator / model / difference | upright pull at step 1, recoveries (deg/s)")
+        for arm in ("H24", "own1", *DOSE, "own2"):
+            n = arm if arm == "H24" else f"{arm}_s{seed}"
+            if n not in R:
+                continue
+            x, v = R[n]["test", w], stop[n, w]
+            one = start.get(n) if w == "START" else alone.get(n, {}).get(w)
+            pull = pulls[w][n].get("recovery")
+            T.append(f"  {n:12s} {falls.get(arm, {}).get(w, 0):3d} | {iv(x['kept'])} | " + " | ".join(iv(x[k] / R["H24"]["test", w][k]) if k in x else "none" for k in ("recovery", "walking"))
+                     + f" | {v[0] / max(v[1], 1):.2f}, {v[2] / max(v[3], 1):.3f} | {points(one) if one else 'not given'} | "
+                     + ("{:+.1f} [{:+.1f}, {:+.1f}]".format(*pull["steps"][min(pull["steps"])]) if pull else "none"))
+    return T
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for x in ("--fits", "--pools", "--h24", "--norm", "--out"):
@@ -200,6 +231,7 @@ def main(argv=None):
     p.add_argument("--start-own-falls", default=None, help="folder of the finished test from START's own falls (pick, sim)")
     p.add_argument("--more-pull", action="append", default=[], help="another walker for the upright table only: name=recordings")
     p.add_argument("--more-test", action="append", default=[], help="another walker in every test table: name=recordings (npz, x0.30, test only)")
+    p.add_argument("--dose", default=None, help="folder of go2_own_data_dose.py, for the arms own25 and own50")
     a = p.parse_args(argv)
     out = Path(a.out)
     if out.exists():
@@ -216,16 +248,24 @@ def main(argv=None):
     if set(more) & set(P.WALKERS):
         raise SystemExit("--more-test: START, 7101 and s2 come from the pools")
     P.separate(sum(pools["train"].values(), []), pools["test"] + sum(more.values(), []))
+    if a.dose and json.loads((Path(a.dose) / "dose.json").read_text())["pools_sha256"] != P.sha256(Path(a.pools) / "pools.json"):
+        raise SystemExit("--dose was not made from these pools")
     paths = {"H24": a.h24}
     for f in sorted(Path(a.fits).glob("own*_s*/stop/reload_ok")):
         d, rec = f.parents[1], json.loads((f.parents[1] / "wm.pt.pilot.json").read_text())
         arm = d.name.split("_s")[0]
-        if rec["new_segments_sha256"] not in (None, P.sha256(Path(a.pools) / f"arm{arm[3]}/new.json")) or rec["draws_only"]:
+        if arm in DOSE and not a.dose:
+            raise SystemExit(f"{d.name} needs --dose")
+        new = Path(a.dose) / f"arm{arm[3:]}/new.json" if arm in DOSE else Path(a.pools) / f"arm{arm[3]}/new.json"
+        if rec["new_segments_sha256"] not in (None, P.sha256(new)) or rec["draws_only"]:
             raise SystemExit(f"{d.name} was not fitted on these pools")
         paths[d.name] = str(d / "stop/wm_stop.pt")
     arms = {arm: [n for n in paths if n.split("_s")[0] == arm] for arm in ("own0", "own1", "own2", "own2n")}
     if not (arms["own1"] and arms["own2"]):
         raise SystemExit("arm 1 and arm 2 are needed")
+    seeds = sorted({n.split("_s")[1] for n in paths if n.split("_s")[0] in DOSE})
+    if any(f"{arm}_s{s}" not in paths for s in seeds for arm in ("own1", "own2")):
+        raise SystemExit("arm 1 and arm 2 of the same seed are needed beside own25 and own50")
     models = {}
     for n, path in paths.items():
         sd, hist, norm, _ = rp.load_model(path, a.norm, "cpu")
@@ -273,7 +313,7 @@ def main(argv=None):
     both = lambda part, k: lambda n: np.mean([R[n][part, w][k] for w in WALKERS], 0)
     T = ["OWN-DATA TEST. Models: " + ", ".join(f"{n} {P.sha256(x)[:12]}" for n, x in paths.items())]
     for part in ("test", "training"):
-        T.append(f"KEPT ON {part.upper()} FALLS, 8 own steps [95 %, whole episodes]" + (" (arm 2 trained on START and 7101 of them, arms 0 and 1 on s2)" if part == "training" else ""))
+        T.append(f"KEPT ON {part.upper()} FALLS, 8 own steps [95 %, whole episodes]" + (" (arm 2 trained on START and 7101 of them, arms 0 and 1 on s2" + (", own25 and own50 on a part of both" if seeds else "") + ")" if part == "training" else ""))
         show = [w for w in walkers if "fall" in data.get((part, w), {})]
         T.append("  falls: " + ", ".join(f"{w} {len(data[part, w]['fall']['S'])}" for w in show))
         T += [f"  {n:12s} mean of START and 7101 {iv(both(part, 'kept')(n))} | " + " | ".join(f"{w} {iv(R[n][part, w]['kept'])}" for w in show) for n in paths]
@@ -291,7 +331,7 @@ def main(argv=None):
     else:
         T.append("ALONE FROM THE SAME MOMENTS: not given")
     points = lambda v: f"{100 * v['sim']['p']:.0f} / {100 * v['model']['p']:.0f} / {100 * v['gap']['p']:+.0f} [{100 * v['gap']['ci'][0]:+.0f}, {100 * v['gap']['ci'][1]:+.0f}]"
-    T.append("START ALONE FROM ITS OWN FALLS, 0.5 s before (this line enters the reading)" + ("" if start else ": not given"))
+    T.append("START ALONE FROM ITS OWN FALLS, 0.5 s before" + ("" if seeds else " (this line enters the reading)") + ("" if start else ": not given"))
     T += [f"  {n:12s} START {points(v)}" for n, v in start.items()]
     with contextlib.redirect_stdout(io.StringIO()) as said:
         pulls = up.print_table(pull, models)
@@ -307,6 +347,9 @@ def main(argv=None):
            "7101": float(np.mean([alone[n]["7101"]["gap"]["p"] for n in arms["own2"]])) if alone else None}
     d = group("own2", both("test", "kept")) - group("own1", both("test", "kept"))
     E = [f"arm 2 minus arm 1, test falls: {iv(d)}; recovery error of arm 2 / H24 (all pieces of {' and '.join(rec)} together): {ratio:.2f}", *("READING " + x for x in reading(per_seed("test"), per_seed("training"), ratio, gap))]
+    if seeds:                                                                          # the reading belongs to the three-seed test alone
+        falls = {arm: own_falls(Path(a.pools), (Path(a.dose) / f"arm{arm[3:]}" if arm in DOSE else Path(a.pools) / f"arm{arm[3]}") / "new.json") for arm in ("own1", *DOSE, "own2")}
+        E = [t for s in seeds for t in dose_table(s, falls, R, stop, alone, start, pulls, iv, points)]
     print("\n".join(T + E))
     out.mkdir(parents=True, exist_ok=True)
     num = lambda v: [float(v[0]), *(float(x) for x in np.nanpercentile(v[1:], [2.5, 97.5]))]
