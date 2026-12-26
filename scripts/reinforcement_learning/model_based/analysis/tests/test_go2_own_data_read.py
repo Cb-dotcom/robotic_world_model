@@ -57,29 +57,68 @@ def test_kept_and_errors_of_known_models():
     assert R.score(model(2), NORM, d)["kept"][0] == pytest.approx(1, abs=0.02)
 
 
-@pytest.mark.parametrize("test, train, recovery, gap, text", [
-    (0.92, 0.95, 1.05, 0.05, "Missing own tilted data is the cause"),
-    (0.92, 0.95, 1.05, -0.15, "NOT DECIDED: the test falls are kept, but START is -15 points"),
-    (0.92, 0.95, 1.20, 0.05, "NOT DECIDED: the test falls are kept, but the recovery error"),
-    (0.92, 0.95, 1.05, None, "NOT DECIDED: the test falls are kept, but no simulator share"),
-    (0.60, 0.93, 1.0, 0.0, "Still data: more different falls"),
-    (0.80, 0.93, 1.0, 0.0, "Still data: more different falls | Data are a part"),
-    (0.50, 0.70, 1.0, 0.0, "The model does not take them in"),
-    (0.60, 0.80, 1.0, 0.0, "NOT DECIDED: no line")])
-def test_reading_table(test, train, recovery, gap, text):
-    said = lambda seeds: R.reading(dict(own1=dict.fromkeys(seeds, 0.4), own2=dict.fromkeys(seeds, test)), dict(own2=dict.fromkeys(seeds, train)), recovery,
-                                   gap if gap is None else dict(START=gap, **{"7101": 0.0}))[0]
-    assert text in said("123")
+def arms(test, train, seeds="123", one=0.4):
+    """test = (START, 7101, s2), train = (START, 7101) of arm 2; arm 1 has `one` everywhere."""
+    x = lambda v: {w: dict.fromkeys(seeds, k) for w, k in zip(("START", "7101", "s2"), v)}
+    return dict(own1=x([one] * 3), own2=x(test)), dict(own2=x(train))
+
+
+@pytest.mark.parametrize("test, train, recovery, start, text", [
+    ((.85, .86, .90), (.9, .9), 1.05, 0.05, "-> Missing own tilted data is the cause"),      # exactly at the bar
+    ((.84, .95, .90), (.9, .9), 1.05, 0.05, "-> Still data: more different falls | Data are a part"),   # one walker under the bar, the mean over it
+    ((.78, .79, .83), (.9, .9), 1.05, 0.05, "NOT DECIDED: the test falls are kept, but s2 itself is 0.83, under 0.84"),
+    ((.92, .92, .92), (.9, .9), 1.05, -0.15, "NOT DECIDED: the test falls are kept, but START is -15 points"),
+    ((.92, .92, .92), (.9, .9), 1.20, 0.05, "NOT DECIDED: the test falls are kept, but the recovery error"),
+    ((.92, .92, .92), (.9, .9), 1.05, None, "NOT DECIDED: the test falls are kept, but START has no simulator share"),
+    ((.60, .60, .90), (.86, .9), 1.0, 0.0, "-> Still data: more different falls"),
+    ((.60, .60, .90), (.84, .95), 1.0, 0.0, "NOT DECIDED: no line"),                          # one training walker under the bar
+    ((.50, .50, .90), (.70, .70), 1.0, 0.0, "-> The model does not take them in")])
+def test_reading_table(test, train, recovery, start, text):
+    gap = {"START": start, "7101": 0.0}
+    assert text in R.reading(*arms(test, train), recovery, gap)[0]
     for early in ("1", "12"):
-        assert said(early) == f"arm 2: test falls {test:.2f}, training falls {train:.2f} -> no verdict yet, 3 seeds needed"
+        assert R.reading(*arms(test, train, early), recovery, gap)[0].endswith("-> no verdict yet, 3 seeds needed")
+
+
+def test_old_bar_is_only_printed():
+    said = R.reading(*arms((.85, .86, .90), (.95, .95)), 1.0, {"START": 0.0, "7101": 0.0})
+    assert said[-1] == f"old bar 0.90, no verdict: test falls {np.mean([.85, .86]):.2f} not reached, training falls 0.95 reached" and "cause" in said[0]
 
 
 def test_seed_rules():
-    r = lambda a, b: R.reading(dict(own1=dict(zip("123", a)), own2=dict(zip("123", b))), dict(own2=dict(zip("123", b))), 1, None)[1]
+    x = lambda v: {w: dict(zip("123", v)) for w in ("START", "7101", "s2")}
+    r = lambda a, b: R.reading(dict(own1=x(a), own2=x(b)), dict(own2=x(b)), 1, {"START": None, "7101": None})[1]
     assert r([.4], [.45]) == "arm 2 minus arm 1 on test falls: +0.05 (seed 1 +0.05) -> no verdict yet, 3 seeds needed"
     assert r([.4], [.9]).endswith("no verdict yet, 3 seeds needed") and r([.4, .4], [.6, .6]).endswith("no verdict yet, 3 seeds needed")
     assert "OWN TILTED DATA HELP" in r([.4, .4, .4], [.6, .5, .6])
     assert "NOT SHOWN" in r([.4, .4, .4], [.9, .9, .39]) and "NOT SHOWN" in r([.4, .4, .4], [.5, .5, .5])
+
+
+def test_start_own_falls_is_asked_for_every_model(tmp_path, monkeypatch):
+    import json
+    import go2_start_own_falls as so
+    asked, h24 = [], so.sm.p3.H24_SHA
+
+    def main(argv):
+        a = dict(zip(argv[1::2], argv[2::2]))
+        assert argv[0] == "score" and so.sm.p3.H24_SHA == so.st.sha(a["--h24"])
+        asked.append((a["--pick"], a["--sim"], Path(a["--h24"]).name))
+        print("FAIL: on purpose")
+        if a["--norm"] == "bad":
+            return 1
+        Path(a["--out"]).mkdir(parents=True)
+        row = {"own": dict(p=len(asked))}
+        (Path(a["--out"]) / "same_moments.json").write_text(json.dumps(dict(table={"0.5 s before": dict(sim=row, model=row, gap=row), "9 rows before": None})))
+        return 0
+    monkeypatch.setattr(so, "main", main)
+    for n in "ab":
+        (tmp_path / n).write_text(n)
+    paths = {n: str(tmp_path / n) for n in "ab"}
+    r = R.start_own(paths, "runs", "tools", "norm", tmp_path / "out")
+    assert asked == [("runs/pick", "runs/sim", "a"), ("runs/pick", "runs/sim", "b")] and r["b"]["gap"]["p"] == 2 and so.sm.p3.H24_SHA == h24
+    with pytest.raises(SystemExit, match="on purpose"):
+        R.start_own(paths, "runs", "tools", "bad", tmp_path / "out2")
+    assert so.sm.p3.H24_SHA == h24
 
 
 def test_same_moments_is_asked_for_every_model(tmp_path, monkeypatch):
