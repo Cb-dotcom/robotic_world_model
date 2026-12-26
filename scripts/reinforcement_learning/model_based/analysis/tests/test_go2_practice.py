@@ -17,25 +17,54 @@ import go2_practice as p  # noqa: E402
 
 
 def table(one, two, slow=(1.0, 1.0)):
-    w = {}
+    row = lambda falls, error: dict(falls=falls, seconds=1000.0, error=error, tracking=.92, speed_ratio=.9)
+    w = {"START": {"x0.30": row(57, .1), "x1.0": row(2, .08)}}
     for s, a, b in zip(p.FIT_SEEDS, one, two):
-        w[f"own1_s{s}"] = {"x0.30": dict(falls=a, error=.1), "x1.0": dict(falls=0, error=.08)}
-        w[f"own2_s{s}"] = {"x0.30": dict(falls=b, error=.1 * slow[0]), "x1.0": dict(falls=0, error=.08 * slow[1])}
+        w[f"own1_s{s}"] = {"x0.30": row(a, .1), "x1.0": row(0, .08)}
+        w[f"own2_s{s}"] = {"x0.30": row(b, .1 * slow[0]), "x1.0": row(0, .08 * slow[1])}
     return w
 
 
 @pytest.mark.parametrize("one,two,slow,want", [
     ((20, 20, 20), (10, 10, 10), (1.1, 1.1), p.SAFER), ((20, 20, 20), (10, 10, 11), (1, 1), p.OPEN), ((20, 20, 20), (0, 0, 20), (1, 1), p.OPEN),
-    ((20, 20, 20), (1, 1, 1), (1.11, 1), p.OPEN), ((20, 20, 20), (1, 1, 1), (1, 1.11), p.OPEN), ((20, 20, 20), (20, 25, 0), (1, 1), p.NO_HELP),
-    ((20, 20, 20), (20, 19, 19), (1, 1), p.OPEN), ((7, 6, 6), (0, 0, 0), (1, 1), p.OPEN), ((7, 6, 6), (9, 9, 9), (1, 1), p.OPEN), ((7, 7, 6), (0, 0, 0), (1, 1), p.SAFER)])
+    ((20, 20, 20), (1, 1, 1), (1.11, 1), p.MISSED), ((20, 20, 20), (1, 1, 1), (1, 1.11), p.MISSED), ((20, 20, 20), (20, 25, 0), (1, 1), p.NO_HELP),
+    ((20, 20, 20), (20, 25, 0), (1.2, 1), p.NO_HELP), ((20, 20, 20), (20, 19, 19), (1, 1), p.OPEN), ((7, 6, 6), (0, 0, 0), (1.2, 1), p.OPEN),
+    ((7, 6, 6), (9, 9, 9), (1, 1), p.OPEN), ((7, 7, 6), (0, 0, 0), (1, 1), p.SAFER)])
 def test_reading(one, two, slow, want):
     assert p.reading(table(one, two, slow))[0] == want
 
 
-def test_a_missing_pair_or_floor_is_not_decided():
-    w = table((20,) * 3, (0,) * 3)
-    del w["own1_s7603"]["x1.0"]
-    assert p.reading(w)[0] == p.OPEN and p.reading({k: v for k, v in table((20,) * 3, (0,) * 3).items() if "7602" not in k})[0] == p.OPEN
+@pytest.mark.parametrize("walker,floor,key,met,miss", [
+    ("own2_s7602", "x1.0", "falls", 5, 6),                                      # START 2 falls: at most 1.25 x 2 + 3 = 5.5
+    *((w, f, k, met, miss) for w in ("own1_s7601", "own2_s7603") for f in ("x0.30", "x1.0") for k, met, miss in (("speed_ratio", .80, .799), ("tracking", .89, .8899)))])
+def test_each_guard_stops_safer(walker, floor, key, met, miss):
+    w = table((20,) * 3, (1,) * 3)
+    w[walker][floor][key] = met
+    assert p.reading(w) == (p.SAFER, p.reading(w)[1]) and "all guards are met" in p.reading(w)[1]
+    w[walker][floor][key] = miss
+    result, why = p.reading(w)
+    assert result == p.MISSED and sum(x.startswith(f"GUARD MISSED: {walker}") for x in why) == 1
+
+
+def test_normal_floor_falls_of_arm_1_do_not_vote():
+    w = table((20,) * 3, (1,) * 3)
+    w["own1_s7601"]["x1.0"]["falls"] = 50
+    assert p.reading(w)[0] == p.SAFER
+
+
+def test_a_missing_pair_floor_or_start_is_not_decided():
+    full = table((20,) * 3, (0,) * 3)
+    no_floor = {k: dict(v) for k, v in full.items()}
+    del no_floor["own1_s7603"]["x1.0"]
+    for w in (no_floor, *({k: v for k, v in full.items() if x not in k} for x in ("7602", "START"))):
+        assert p.reading(w)[0] == p.OPEN
+
+
+def test_five_numbers(capsys):
+    p.five(table((20,) * 3, (4,) * 3), {"own1_s7601": {"counts": {}, "0.5 s before": dict(model=dict(p=.06))}, "own2_s7601": dict(error="no recording")})
+    said = capsys.readouterr().out.splitlines()
+    assert [x[0] for x in said[1:]] == list("12345") and "own1_s7601 6 %." in said[1] and "START 57.00" in said[2] and "own2_s7603 4.00" in said[2]
+    assert "START 2, 0.900, 0.9200" in said[3] and "not measured" in said[4] and "not measured" in said[5]
 
 
 def test_speed_is_that_of_the_t34_tests():
@@ -102,6 +131,10 @@ def test_plan(tmp_path, monkeypatch, capsys):
     j = json.loads(capsys.readouterr().out)
     assert [(t["name"], t["ppo_seed"]) for t in j["trainings"]] == [("own1_s7601", 7611), ("own2_s7601", 7611), ("own2_s7602", 7612), ("own1_s7602", 7612)]
     assert list(j["left_out"]) == ["7603"] and len({t["run"] for t in j["trainings"]}) == 4
+    three = fits(tmp_path / "three", 7603)                                      # 7601, 7602 and 7603 lie in three runs
+    assert p.main(a(one, two, three)) == 0
+    j = json.loads(capsys.readouterr().out)
+    assert len(j["trainings"]) == 6 and j["left_out"] == {} and [Path(t["model"]).parts[-4] for t in j["trainings"]] == ["one"] * 2 + ["two"] * 2 + ["three"] * 2
     fits(one, 7603)
     (one / "own1_s7603/stop/reload_ok").unlink()
     assert p.main(a(one, two)) == 0 and "reload_ok" in json.loads(capsys.readouterr().out)["left_out"]["7603"]
@@ -125,7 +158,7 @@ def test_trainings_are_checked_and_the_pair_differs_only_in_the_model(data, tmp_
     with np.load(data / "t16/go2_norm.npz") as z:
         other = fake_go2_wm(tmp_path / "wm2.pt", {k: z[k] for k in z.files}, seed=1)
     T = [dict(name=f"{arm}_s7601", arm=arm, fit_seed=7601, ppo_seed=7611, run=76010 + k, model=str(m), model_sha256=p.sha256(m)) for (arm, k), m in zip(p.ARMS.items(), (data / "wm.pt", other))]
-    (out / "list.json").write_text(json.dumps(dict(start=str(start), trainings=T, recordings=p.RECORDINGS, left_out={})))
+    (out / "list.json").write_text(json.dumps(dict(start=str(start), start_sha256=p.sha256(start), trainings=T, recordings=p.RECORDINGS, left_out={})))
     monkeypatch.setattr(p, "UPDATES", 3), monkeypatch.setattr(p, "SHARE_TOL", 1.0)
     real = p.load
     monkeypatch.setattr(p, "load", lambda f: dict(real(f), git=dict(dirty=False)) if Path(f).name == "run_args.json" else real(f))      # this tree may hold open edits
@@ -146,7 +179,10 @@ def test_trainings_are_checked_and_the_pair_differs_only_in_the_model(data, tmp_
     assert sum(v[2] for v in got["imagined"]["all"].values()) == pytest.approx(3 * 16 * 40 * .02)
     assert p.main(["tests", "--out", str(out)]) == 0, capsys.readouterr().err
     r = json.loads((out / "tests/list.json").read_text())["recordings"]
-    assert len(r) == 10 and {x["use"] for x in r} == {"test"} and [(x["floor"], x["seed"]) for x in r[::2]] == list(p.RECORDINGS) and len({x["name"] for x in r}) == 10
+    assert len(r) == 18 == len({x["name"] for x in r}) and {x["use"] for x in r} == {"test"}
+    for w in ("START", "own1_s7601", "own2_s7601"):                             # the same six seeds for every walker
+        assert [(x["floor"], x["seed"]) for x in r if x["walker"] == w] == list(p.RECORDINGS)
+    assert r[0]["versions"][0]["checkpoint"] == str(start) and [s for f, s in p.RECORDINGS if f == "x1.0"] == [7365, 7366]
     f = Path(got["run_dir"]) / "run_args.json"
     f.write_text(json.dumps(dict(json.loads(f.read_text()), seed=1)))
     assert p.main(["tests", "--out", str(out)]) == 1 and "also differ in ['seed']" in capsys.readouterr().err
@@ -183,6 +219,7 @@ def test_own_falls_is_the_model_half_of_the_known_test(data, tmp_path, monkeypat
         (out / f"tests/own1_s7601_x0.30_seed{s}/summary.json").write_text("{}")
     for n in ("own1_s7601", "own2_s7601"):                                      # arm 2 has no recording: said, and the other one still read
         (out / f"trained/{n}.json").write_text(json.dumps(dict(policy=str(w), policy_sha256=p.sha256(w), model=str(data / "wm.pt"))))
+    (out / "practice.json").write_text(json.dumps(dict(walkers={})))
     assert p.main(["own", "--out", str(out), "--norm", str(data / "t16/go2_norm.npz"), "--tools", TOOLS]) == 0
     r = json.loads((out / "own_falls.json").read_text())
     assert r["own1_s7601"]["counts"]["used"] == r["own1_s7601"]["0.5 s before"]["moments"] > 5, capsys.readouterr().out
