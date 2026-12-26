@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Practice test (orders 17.18 C, 17.19 D job 2): does a walker that practises in the repaired model fall less in the simulator? CPU only.
+night6_practice.sh (sprint_1223) trains and records; this file checks, lists and reads.
+
+  plan     checks every input by hash and prints the plan as JSON: START, the fits of both arms, the trainings, the test recordings. A pair whose
+           fit is missing or fails a check is left out, with the reason
+  trained  checks one finished training against the plan (300 updates, START's optimizer continued, penalty 1, start states, imagined falls logged)
+           and writes OUT/trained/NAME.json; only then it counts
+  tests    checks that the two trainings of a pair differ only in the model, and writes OUT/tests/list.json for night2_recordings.py (test only)
+  read     falls, pairs, speed error, imagined falls, the READING; writes OUT/practice.json
+  own      second reading, no verdict: each walker from its own falls, 0.5 s before, in its own model; writes OUT/own_falls.json
+
+READING (fixed in 17.18 C), falls on x0.30, 4 recordings per walker
+  Repairing the falls in the model makes the walker safer   arm 2 fewer falls in 3 of 3 pairs, in total at most half of arm 1, and speed error at most
+                                                            10 % higher on both floors (mean of the three walkers of each arm)
+  A better model alone does not help this walker            arm 2 as many falls or more in at least 2 of 3 pairs
+  Not decided                                               otherwise, arm 1 under 20 falls in total, or a pair missing
+Speed error = mean |command - speed|, forward and sideways, m/s, without the row of a reset: "mean_err_xy" of episode_stats.py, the program of T34's
+tests. T34's own guard was the tracking number of the same program, mean exp(-error^2 / 0.25); it is printed beside it, without a vote.
+Exit: 0 done; 1 a check failed.
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [p for p in (str(HERE), str(HERE.parent)) if p not in sys.path]
+from go2_d8_launch import sha256  # noqa: E402
+
+START_SHA, H24_SHA = "c9602925006d", "7393a4f2b1d6"
+ARMS = {"own1": 1, "own2": 2}
+FIT_SEEDS, PPO_SEEDS = (7601, 7602, 7603), (7611, 7612, 7613)                  # one training seed per pair
+KNOWN = {"own1_s7601": "157587dc02e8", "own2_s7601": "982ff90460f1"}           # night3_1225_103421/report.txt
+UPDATES, SHARE, SHARE_TOL, STEPS_PER_UPDATE = 300, 0.39049834759605767, 0.05, 20   # T34: 300 updates, +- 0.05; T16 manifest; 5 epochs x 4 mini-batches
+RECORDINGS = (("x0.30", 7361), ("x0.30", 7362), ("x0.30", 7363), ("x0.30", 7364), ("x1.0", 7365))
+MIN_FALLS, SPEED_MAX, SLIP = 20, 1.10, "x0.30"
+START_OLD = (171, 122880)                                                      # falls, seconds on x0.30, recordings 7301 to 7312 of 24 December
+SAFER, NO_HELP, OPEN = ("Repairing the falls in the model makes the walker safer", "A better model alone does not help this walker", "Not decided")
+
+
+def need(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def load(path):
+    return json.loads(Path(path).read_text())
+
+
+# ---------------------------------------------------------------------------------------------------------- plan
+def fit(folders, arm, seed):
+    """The checked model of one fit, or ValueError with the reason."""
+    tag = f"{arm}_s{seed}"
+    d = [Path(f) / tag for f in folders if (Path(f) / tag).is_dir()]
+    need(len(d) == 1, f"{tag}: {len(d)} folders, 1 expected")
+    d = d[0]
+    for f in ("wm.pt", "wm.pt.pilot.json", "stop/option1.json", "stop/wm_stop.pt", "stop/reload_ok"):      # reload_ok: step_c_fits.sh reloaded the model
+        need((d / f).is_file(), f"{tag}: no {f}")
+    pilot, stop, h = load(d / "wm.pt.pilot.json"), load(d / "stop/option1.json"), sha256(d / "stop/wm_stop.pt")
+    need(pilot["seed"] == seed and pilot["iterations"] == 300 and pilot["init_sha256"].startswith(H24_SHA), f"{tag}: not 300 updates from H24 with seed {seed}")
+    need(stop["wm_sha256"] == sha256(d / "wm.pt") and stop["model_sha256"] == h, f"{tag}: the stop calibration belongs to another model")
+    need(h.startswith(KNOWN.get(tag, "")), f"{tag}: {h[:12]} is not {KNOWN.get(tag)}")
+    table = d.parent / "table.txt"                                             # written by step_c_fits.sh only when the arms of the seed match
+    lines = [x for x in (table.read_text().splitlines() if table.is_file() else ()) if x.startswith(f"seed {seed}: ") and " matched (" in x]
+    need(lines and set(ARMS) <= set(lines[-1].split(" matched (")[1].split(")")[0].split(", ")), f"seed {seed}: no record that the pair matches")
+    return dict(model=str((d / "stop/wm_stop.pt").resolve()), model_sha256=h)
+
+
+def plan(a):
+    import contextlib
+    import go2_zero_eval as ze
+    with contextlib.redirect_stdout(sys.stderr):                               # stdout is the plan
+        ze.check_inputs(a.h24, a.t16_data, a.start_data, a.asset, a.pose_ref)
+    need(sha256(a.start).startswith(START_SHA), f"{a.start} is not START ({START_SHA})")
+    q = load(Path(a.t16_data) / "manifest.json")["startup_reset_share"]
+    need(q == SHARE, f"the share of reset starts is {q}, not {SHARE}")
+    trainings, left_out = [], {}
+    for block, (seed, ppo) in enumerate(zip(FIT_SEEDS, PPO_SEEDS), 1):
+        try:
+            pair = [dict(name=f"{arm}_s{seed}", arm=arm, fit_seed=seed, ppo_seed=ppo, run=10 * seed + k, **fit(a.fits, arm, seed)) for arm, k in ARMS.items()]
+            need(pair[0]["model_sha256"] != pair[1]["model_sha256"], f"seed {seed}: both arms hold the same model")
+        except (ValueError, KeyError) as e:
+            left_out[str(seed)] = f"{type(e).__name__}: {e}" if isinstance(e, KeyError) else str(e)
+            continue
+        trainings += pair if block % 2 else pair[::-1]                         # which arm trains first (cool laptop) changes from pair to pair
+    need(trainings, f"no pair can be trained: {left_out}")
+    print(json.dumps(dict(start=str(Path(a.start).resolve()), start_sha256=sha256(a.start), h24_sha256=sha256(a.h24), updates=UPDATES, startup_share=SHARE,
+                          trainings=trainings, left_out=left_out, use="test", recordings=RECORDINGS, tool_sha256=sha256(__file__)), indent=1))
+
+
+# ------------------------------------------------------------------------------------------------------- trained
+def imagined(rows, kinds=("history", "reset")):
+    """Imagined falls by kind of start: {part: {kind: [falls, falls in the first second, robot-seconds]}}."""
+    return {part: {k: [sum(r[f"{k}_{c}"] for r in x) for c in ("falls", "falls_early", "seconds")] for k in kinds}
+            for part, x in (("all", rows), ("first 50 updates", rows[:50]), ("last 50 updates", rows[-50:]))}
+
+
+def trained(a):
+    import re
+    from go2_t23_launch import adam_steps
+    out, P = Path(a.out).resolve(), load(Path(a.out) / "list.json")
+    t = next(t for t in P["trainings"] if t["name"] == a.name)
+    runs = list(out.glob(f"logs/offline/go2_flat/*_{t['run']}"))
+    need(len(runs) == 1, f"{len(runs)} run folders for {a.name}, 1 expected")
+    run, text = runs[0], (out / f"train_{a.name}.log").read_text(errors="replace")
+    it0, steps0, lr0 = adam_steps(P["start"])
+    last, n = it0 + UPDATES - 1, UPDATES
+    done = re.findall(r"^Training completed\. Policy saved to logs/offline/go2_flat/([^/\s]+)\.$", text, re.M)
+    need(done == [run.name], f"no unique completion record: {done}")
+    its = [int(i) for i in re.findall(r"Learning iteration (\d+)/\d+", text)]
+    need(its == list(range(it0, last + 1)), f"{len(its)} updates in the log, wanted {n} from {it0} on")
+    for part in ("[go2] reward contract s2: 16 terms", f"[d6] startup resets: share {SHARE!r}", "warm_start_resets= True", "; saved optimizer",
+                 f"learning rate {lr0:.6e}, Adam steps {sorted(steps0)}"):
+        need(part in text, f"the log lacks '{part}'")
+    frac = [float(x) for x in re.findall(r"Mean episode startup_reset_fraction:\s*([-+0-9.eE]+)", text)]
+    share = sum(frac) / max(len(frac), 1)
+    need(len(frac) >= n / 2 and abs(share - SHARE) <= SHARE_TOL, f"share of reset starts {share:.3f} in {len(frac)} updates, wanted {SHARE:.3f} +- {SHARE_TOL} (T34)")
+    r = load(run / "run_args.json")
+    want = {"seed": t["ppo_seed"], "mode": "paper_warm", "task": "go2_flat"}
+    need({k: r[k] for k in want} == want and r["resolved_config"]["environment_config"]["uncertainty_penalty_weight"] == -1.0
+         and r["world_model_checkpoint"]["sha256"] == t["model_sha256"] and r["git"]["dirty"] is False and r["args"]["init_policy_optimizer"] is True,
+         "run_args.json is not the planned training")
+    policy = run / f"policy_{last}.pt"
+    it, steps, _ = adam_steps(policy)
+    need(it == last and steps == {s + STEPS_PER_UPDATE * n for s in steps0}, f"{policy.name}: update {it}, optimizer steps {sorted(steps)}")
+    log = [json.loads(x) for x in (run / "imagination_log.jsonl").read_text().splitlines()]
+    need([x["iteration"] for x in log] == its, "the record of the imagined falls is not complete")
+    res = dict(t, run_dir=str(run), policy=str(policy), policy_sha256=sha256(policy), startup_share=share, imagined=imagined(log),
+               gpu_peak_mib=log[-1].get("gpu_peak_mib"), seconds_per_update=(log[-1]["time"] - log[0]["time"]) / (n - 1))
+    (out / "trained").mkdir(exist_ok=True)
+    tmp = out / "trained" / f"{a.name}.tmp"
+    tmp.write_text(json.dumps(res, indent=1))
+    tmp.rename(tmp.with_suffix(".json"))                                       # whole or not there: this file says that the training is kept
+    print(f"TRAINED {a.name} {res['policy_sha256']}; peak GPU memory {res['gpu_peak_mib']} MiB, {res['seconds_per_update']:.2f} s per update; imagined falls: "
+          + "; ".join(f"{k} starts {v[0]} ({v[1]} in the first second) in {v[2]:.0f} s" for k, v in res["imagined"]["all"].items()))
+
+
+def walkers(out):
+    """The finished trainings by name; a policy that changed since then is an error."""
+    got = {f.stem: load(f) for f in sorted((Path(out) / "trained").glob("*.json"))}
+    for n, t in got.items():
+        need(sha256(t["policy"]) == t["policy_sha256"], f"{n}: the walker changed since its training")
+    return got
+
+
+# --------------------------------------------------------------------------------------------------------- tests
+def flat(x, at=""):
+    return {k2: v2 for k, v in x.items() for k2, v2 in (flat(v, f"{at}{k}.").items() if isinstance(v, dict) else [(at + k, v)])}
+
+
+def tests(a):
+    P, W = load(Path(a.out) / "list.json"), walkers(a.out)
+    need(list(sorted(W)) == sorted(t["name"] for t in P["trainings"]), f"trained: {sorted(W)}")
+    only = {"created_utc", "run_num", "args.run_num", "resolved_config.model_architecture_config.resume_path", "world_model_checkpoint.path",
+            "world_model_checkpoint.sha256"}
+    recordings = []
+    for seed in sorted({t["fit_seed"] for t in W.values()}):
+        x, y = (flat(load(Path(W[f"{arm}_s{seed}"]["run_dir"]) / "run_args.json")) for arm in ARMS)
+        bad = [k for k in sorted(set(x) | set(y)) if k not in only and x.get(k, "-") != y.get(k, "-")]
+        need(not bad, f"seed {seed}: the two trainings also differ in {bad[:5]}")
+        recordings += [dict(name=f"{w['name']}_{floor}_seed{s}", walker=w["name"], floor=floor, seed=s, use="test",
+                            versions=[dict(version=int(Path(w["policy"]).stem.split("_")[1]), checkpoint=w["policy"], sha256=w["policy_sha256"], robots=[0, 256])])
+                       for floor, s in P["recordings"] for w in (W[f"{arm}_s{seed}"] for arm in ARMS)]
+    new = json.dumps(dict(recordings=recordings), indent=1)
+    f = Path(a.out) / "tests" / "list.json"
+    f.parent.mkdir(exist_ok=True)
+    need(not f.exists() or f.read_text() == new, f"{f} holds another list")
+    f.write_text(new)
+
+
+# ---------------------------------------------------------------------------------------------------------- read
+def speed(z):
+    """(mean error in m/s, mean tracking) over all rows without a reset, as episode_stats.EpisodeStats."""
+    e = np.linalg.norm(z["command"][..., :2].astype(float) - z["next_state"][..., :2], axis=-1)[~z["done"]]
+    return float(e.mean()), float(np.exp(-e ** 2 / 0.25).mean())
+
+
+def reading(W, seeds=FIT_SEEDS):
+    """W: {name: {floor: dict(falls, error) or missing}}. Returns (reading, reasons)."""
+    names = [f"{arm}_s{s}" for s in seeds for arm in ARMS]
+    if any(f not in W.get(n, {}) for n in names for f in (SLIP, "x1.0")):
+        return OPEN, ["not all three pairs are complete"]
+    one, two = ([W[f"{arm}_s{s}"][SLIP]["falls"] for s in seeds] for arm in ARMS)
+    err = {f: [np.mean([W[f"{arm}_s{s}"][f]["error"] for s in seeds]) for arm in ARMS] for f in (SLIP, "x1.0")}
+    fewer, slower = sum(b < a for a, b in zip(one, two)), [f for f, (a, b) in err.items() if b > SPEED_MAX * a + 1e-12]
+    why = [f"arm 2 has fewer falls in {fewer} of 3 pairs", f"total {sum(two)} against {sum(one)}",
+           *(f"speed error {f}: {b:.4f} against {a:.4f} m/s, {100 * (b / a - 1):+.1f} %" for f, (a, b) in err.items())]
+    if sum(one) < MIN_FALLS:
+        return OPEN, [f"arm 1 has under {MIN_FALLS} falls in total", *why]
+    if fewer == 3 and 2 * sum(two) <= sum(one) and not slower:
+        return SAFER, why
+    return (NO_HELP if fewer <= 1 else OPEN), why
+
+
+def read(a):
+    out, W = Path(a.out), {}
+    done, P = walkers(out), load(Path(a.out) / "list.json")
+    for r in load(out / "tests/list.json")["recordings"]:
+        f = out / "tests" / r["name"]
+        if not (f / "summary.json").is_file():
+            continue
+        s = load(f / "summary.json")
+        need(sha256(f / "trace.npz") == s["trace_sha256"] and s["use"] == "test", f"{f}: the recording changed since its check")
+        with np.load(f / "trace.npz", allow_pickle=False) as z:
+            e, t = speed({k: z[k] for k in ("command", "next_state", "done")})
+        W.setdefault(r["walker"], {}).setdefault(r["floor"], []).append(dict(seed=r["seed"], falls=s["falls"], seconds=s["seconds"], error=e, tracking=t, speed_ratio=s["speed_ratio"]))
+    want = {f: sum(x == f for x, _ in RECORDINGS) for f, _ in RECORDINGS}
+    full = {w: {f: dict(falls=sum(x["falls"] for x in v), seconds=sum(x["seconds"] for x in v), **{k: float(np.mean([x[k] for x in v])) for k in ("error", "tracking", "speed_ratio")})
+                for f, v in x.items() if len(v) == want[f]} for w, x in W.items()}
+    result, why = reading(full)
+    T = ["walker | floor | falls | seconds | falls per 1,000 s | speed error m/s | tracking (T34's guard) | speed ratio"]
+    T += [f"{w} | {f} | {x['falls']} | {x['seconds']:.0f} | {1000 * x['falls'] / x['seconds']:.2f} | {x['error']:.4f} | {x['tracking']:.4f} | {x['speed_ratio']:.3f}"
+          for w, v in sorted(full.items()) for f, x in sorted(v.items())]
+    T.append(f"START, old recordings, other seeds | x0.30 | {START_OLD[0]} | {START_OLD[1]} | {1000 * START_OLD[0] / START_OLD[1]:.2f}")
+    T += [f"NOT COMPLETE: {w} {f}, {len(v)} of {want[f]} recordings" for w, x in W.items() for f, v in x.items() if len(v) != want[f]]
+    T.append("pair | arm 1, falls x0.30 | arm 2, falls x0.30")
+    get = lambda arm, s: full.get(f"{arm}_s{s}", {}).get(SLIP, {}).get("falls")
+    T += [f"{s} | {get('own1', s)} | {get('own2', s)}" + (f" | LEFT OUT: {P['left_out'][str(s)]}" if str(s) in P["left_out"] else "") for s in FIT_SEEDS]
+    T.append("imagined falls in training, falls per 1,000 s | from recorded moments: all, first 50, last 50 updates | from a reset: the same")
+    rate = lambda v: f"{1000 * v[0] / v[2]:.2f}" if v[2] else "-"
+    T += [f"{n} | " + " | ".join(", ".join(rate(x[k]) for x in t["imagined"].values()) for k in ("history", "reset")) for n, t in done.items()]
+    T += [f"  {x}" for x in why] + [f"READING: {result}"]
+    (out / "practice.json").write_text(json.dumps(dict(reading=result, why=why, walkers=full, recordings=W, left_out=P["left_out"], imagined={n: t["imagined"] for n, t in done.items()},
+                                                       tool_sha256=sha256(__file__)), indent=1))
+    print("\n".join(T))
+
+
+# ----------------------------------------------------------------------------------------------------------- own
+def own_falls(traces, policy, model, norm, tools):
+    """One walker alone in one model from its own falls: model half of go2_start_own_falls.py, unchanged. What the simulator half returns there (the first
+    noisy observation and action of each run) is here the recorded one: one run."""
+    import go2_start_own_falls as so
+    sm = so.sm
+    parts, counts, state = [], {}, {}
+    for p in traces:
+        with np.load(sm.st.allowed(p), allow_pickle=False) as z:
+            meta = json.loads(str(z["metadata"]))
+            need(meta["checkpoint_sha256"] == sha256(policy), f"{p}: another walker")
+            picks, n = so.select(z, 0.02)
+            counts = {k: counts.get(k, 0) + v for k, v in n.items()}
+            if picks:
+                rows, env, t0 = sm.rows_of(z, picks, Path(p).parent.name), *(np.array([x[k] for x in picks]) for k in (1, 2))
+                parts.append(dict(rows, first_obs=z["policy_observation"][t0, env], first_action=z["action"][t0, env]))
+    if not parts:
+        return dict(counts=counts)
+    m = {k: np.concatenate([x[k] for x in parts]) for k in parts[0]}
+    runs = {k: m.pop(k)[None, None] for k in ("first_obs", "first_action")}
+    opt = sm.t33.load_opt(tools)
+    t31, L = opt.load_t31(str(Path(tools) / "t31_rekap.py")), opt.lib(str(HERE.parent))
+    sd, _, norm, _ = L.rp.load_model(model, norm, "cpu")
+    meta["moments"] = dict(name=Path(policy).stem, walkers=dict(own=dict(path=str(policy), sha256=sha256(policy))))
+    keep = {k: getattr(sm, k) for k in ("WALKERS", "BEFORE", "RUNS")}
+    vars(sm).update(WALKERS=("own",), BEFORE=so.KINDS, RUNS=1)
+    try:
+        d = sm.in_model(m, meta, runs, sd, L, norm, lambda eps, s: sm.st.gate(t31, sd, L, eps, s, norm, state))
+    finally:
+        vars(sm).update(keep)
+    need(state.get("gate"), "the check of the model loop did not run")
+    res = dict(counts=counts)
+    for kind in so.KINDS:
+        q = m["group"] == kind
+        res[kind] = dict(moments=int(q.sum()), **sm.p3.shares({c: d[c][0, q] for c in ("model", "model45")}, m["episode"][q]))
+    return res
+
+
+def own(a):
+    out, res = Path(a.out), {}
+    f = lambda v: f"{100 * v['p']:.0f} [{100 * v['ci'][0]:.0f}, {100 * v['ci'][1]:.0f}]"
+    print("walker, own falls on x0.30, own model | falls | usable | falls in the model from 0.5 s before, % | tilt over 45 deg, % | the same, 9 rows before")
+    for n, w in walkers(out).items():
+        traces = [out / "tests" / f"{n}_x0.30_seed{s}" / "trace.npz" for floor, s in RECORDINGS if floor == SLIP]
+        traces = [t for t in traces if (t.parent / "summary.json").is_file()]
+        try:
+            need(traces, "no recording")
+            x = res[n] = own_falls(traces, w["policy"], w["model"], a.norm, a.tools)
+        except Exception as e:                                                 # one walker without a number must not hide the others
+            res[n] = dict(error=f"{type(e).__name__}: {e}")
+            print(f"{n} | NO NUMBER: {res[n]['error']}")
+            continue
+        u = x["counts"]["used"]
+        cells = [f"{f(x[k]['model'])} | {f(x[k]['model45'])}" for k in x if k != "counts"] or ["-"]
+        print(f"{n} | {x['counts']['falls']} | {u} | {' | '.join(cells)} | {'simulator half on 27 December' if u >= MIN_FALLS else f'under {MIN_FALLS} usable falls'}")
+    (out / "own_falls.json").write_text(json.dumps(res, indent=1))
+    print("No verdict. START from its own test falls, 0.5 s before (simulator 94 %): H24 4 %, arm 1 6 %, arm 2 85 % (seed 7601)")
+
+
+def main(argv=None):
+    pa = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = pa.add_subparsers(dest="mode", required=True)
+    for mode, names in dict(plan=("start", "h24", "t16-data", "start-data", "asset", "pose-ref"), trained=("out", "name"), tests=("out",), read=("out",),
+                            own=("out", "norm", "tools")).items():
+        s = sub.add_parser(mode)
+        for n in names:
+            s.add_argument(f"--{n}", required=True)
+        if mode == "plan":
+            s.add_argument("--fits", required=True, nargs="+")
+    a = pa.parse_args(argv)
+    try:
+        dict(plan=plan, trained=trained, tests=tests, read=read, own=own)[a.mode](a)
+        return 0
+    except (ValueError, KeyError, OSError) as e:
+        print(f"PRACTICE {a.mode}: FAIL: {e if isinstance(e, ValueError) else repr(e)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
