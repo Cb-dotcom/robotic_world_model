@@ -68,9 +68,10 @@ def split_check(out, held_out):
 
 
 def prepare_multistage(sources, out, frac=0.1, seed=101, reset_torque="zero", probes=(), normalizer=None,
-                       rule=T16_RULE, start_text=T16_START_TEXT):
+                       rule=T16_RULE, start_text=T16_START_TEXT, whole=()):
     """sources: [(tag, sub, recording path)]; probes: recordings that must not occur in any output; normalizer: None
-    (none written) or "fresh"."""
+    (none written) or "fresh"; whole: tags of which no episode is withheld (go2_branch_record.py branches share their
+    history rows, so they are split by robot into a train and a probe file before this step)."""
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"{out} exists")
@@ -83,11 +84,14 @@ def prepare_multistage(sources, out, frac=0.1, seed=101, reset_torque="zero", pr
         raise ValueError(f"sources need distinct tags and folders: {tags} {subs}")
     if {"segments", "start_data"} & set(subs):
         raise ValueError("a source folder may not be named segments or start_data")
+    if set(whole) - set(tags):
+        raise ValueError(f"no such source tag: {sorted(set(whole) - set(tags))}")
     src_sha = [sha256(p) for _, _, p in sources]
     if len(set(src_sha)) != len(src_sha) or {sha256(p) for p in probes} & set(src_sha):
         raise ValueError("a recording is listed twice, or a probe is one of the fitting sources")
     out.mkdir(parents=True)
-    src = {tag: sp.prepare_source(path, out / sub, tag, frac, seed, reset_torque) for tag, sub, path in sources}
+    src = {tag: sp.prepare_source(path, out / sub, tag, 0.0 if tag in whole else frac, seed, reset_torque)
+           for tag, sub, path in sources}
     seg = out / "segments"
     seg.mkdir()
     lines, startup = ["name,steps,rows,num_envs"], []
@@ -150,6 +154,8 @@ def prepare_multistage(sources, out, frac=0.1, seed=101, reset_torque="zero", pr
         outputs=outputs, code_sha256=sha256(__file__),
         source_order=[dict(tag=t, sub=s, source_index=i) for i, (t, s, _) in enumerate(sources)],
         probes=[dict(path=str(p), sha256=sha256(p)) for p in probes], normalizer=norm, split_check_ok=check["ok"])
+    if whole:
+        result["nothing_withheld_from"] = sorted(whole)
     (out / "manifest.json").write_text(json.dumps(result, indent=1))
     if not check["ok"]:
         raise ValueError(f"held-out rows found in the outputs: {check['groups']}")
@@ -160,6 +166,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--source", action="append", required=True, metavar="TAG:SUB:PATH")
     p.add_argument("--probe", action="append", default=[], type=Path, help="never fitted; checked absent from outputs")
+    p.add_argument("--no-withhold", action="append", default=[], metavar="TAG",
+                   help="fit every episode of this source (branches_train.npz; give branches_probe.npz as --probe)")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--reset-torque", choices=sp.RESET_TORQUE, default="zero", help="D6b: zero")
     p.add_argument("--normalizer", choices=("fresh", "none"), default="fresh",
@@ -170,7 +178,7 @@ def main(argv=None):
         tag, sub, path = s.split(":", 2)
         sources.append((tag, sub, Path(path)))
     r = prepare_multistage(sources, a.out, reset_torque=a.reset_torque, probes=a.probe,
-                           normalizer=None if a.normalizer == "none" else "fresh")
+                           normalizer=None if a.normalizer == "none" else "fresh", whole=a.no_withhold)
     for t, s in r["sources"].items():
         c = s["counts"]
         print(f"[t16-prepare] {t}: {c['training']} training episodes ({c['training_falls']} falls), {c['withheld']} "
