@@ -1,0 +1,3 @@
+# Three more rounds of START's sisters (17.22 D, row 119), added with go2_queue.sh add. TEST ONLY for ever.
+w2_more_rec | sisters | 8192 | 120 | b37f0486f5b2 | wt/ws-queue-more/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | sisters_more
+w2_more_sim | w2_restore,w2_more_rec | 8192 | 180 | b37f0486f5b2 | wt/ws-queue-more/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | sisters_more_sim

@@ -274,3 +274,16 @@ def test_failures_and_time_limits(box):
 def test_no_time_left(box):
     rc, out, calls = box("record", OK, MAX="99")
     assert rc == 3 and not calls and "no time left" in out
+
+
+def test_three_more_rounds_have_their_own_seeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "find", lambda ws: {t: dict(w, checkpoint="p", checkpoint_sha256="0" * 64) for t, w in g.WALKERS.items()})
+    seeds = {}
+    for first in (1, 4):
+        monkeypatch.setattr(g, "FIRST", first)
+        out = tmp_path / f"base{first}" / "sisters_rec_x"
+        out.mkdir(parents=True)
+        g.make_list("ws", out)
+        seeds[first] = [x.split()[:2] for x in (out / "jobs.txt").read_text().splitlines()]
+    assert [int(s) for _, s in seeds[1]] == list(range(7341, 7359)) and [int(s) for _, s in seeds[4]] == list(range(7381, 7399))
+    assert seeds[4][0][0] == "ON2001_r4" and seeds[4][-1][0] == "OFF2003_r6"

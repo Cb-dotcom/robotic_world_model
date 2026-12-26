@@ -38,6 +38,7 @@ USE = "TEST ONLY, for ever: never training data, never used to choose a setting"
 RUN = "logs/p2/t20_penalty_1207_1954"
 WALKERS = {f"{arm}{2000 + k}": dict(run=base + k, seed=2000 + k, penalty_weight=lam, recording_seed=first + k)
            for arm, base, lam, first in (("ON", 5200, -1.0, 7340), ("OFF", 5210, 0.0, 7343)) for k in (1, 2, 3)}
+FIRST = int(os.environ.get("SISTERS_FIRST_ROUND", 1))                           # 4 = three more rounds, seeds 7381 to 7398 (17.22 D, row 119)
 ROUNDS = 3                                                                     # recording r of a walker: seed + 6 (r - 1)
 ROBOTS, STEPS, FRICTION = 256, 2000, 0.30
 H24, NORM = "7393a4f2b1d6", "379d11fc16f5"
@@ -93,9 +94,13 @@ def finished(base):
     return out
 
 
+def rounds():
+    return range(FIRST - 1, FIRST - 1 + ROUNDS)
+
+
 def make_list(ws, out):
     six, done = find(ws), finished(Path(out).parent)
-    walkers = {f"{t}_r{k + 1}": dict(w, walker=t, recording_seed=w["recording_seed"] + 6 * k) for k in range(ROUNDS) for t, w in six.items()}
+    walkers = {f"{t}_r{k + 1}": dict(w, walker=t, recording_seed=w["recording_seed"] + 6 * k + (22 if k >= 3 else 0)) for k in rounds() for t, w in six.items()}
     for tag, w in walkers.items():
         w["recorded_before"] = str(done[tag]) if tag in done else None
     with (Path(out) / "list.json").open("x") as f:

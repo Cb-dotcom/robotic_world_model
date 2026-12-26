@@ -255,7 +255,9 @@ def test_hourly_line(make):
 def test_the_list_names_the_job_script_as_it_is():
     rows = [[y.strip() for y in x.split("|")] for x in (MB / "go2_queue_list.txt").read_text().splitlines() if x[0] != "#"]
     assert [r[0] for r in rows] == ["w2_restore", "w2_sisters", "w4_ON8201", "w4_ON8202", "w4_OFF8203", "w4_recordings", "w6_later"]
-    assert {r[4] for r in rows[:-1]} == {sha(MB / "go2_queue_jobs.sh")[:12]} and rows[-1][4] == "-" and all(int(r[2]) >= 8192 for r in rows)
+    assert {r[4] for r in rows[:-1]} == {"44ed66fbfe9e"} and rows[-1][4] == "-" and all(int(r[2]) >= 8192 for r in rows)      # the first list belongs to the checkout wt/ws-queue
+    more = [[y.strip() for y in x.split("|")] for x in (MB / "go2_queue_lines_w2b.txt").read_text().splitlines() if x[0] != "#"]
+    assert [r[1] for r in more] == ["sisters", "w2_restore,w2_more_rec"] and all(r[4] == sha(MB / "go2_queue_jobs.sh")[:12] and r[5].startswith("wt/ws-queue-more/") for r in more)
 
 
 STUB = r'''#!/bin/bash
@@ -274,6 +276,8 @@ case "$1 $2" in
   *cousins.py*command) for i in $(seq 12); do echo "arg a$i"; done;;
   *cousins.py*trained) N=$(get --name "$@"); [ -f "$O/train/$N.log" ] && grep -q finished "$O/train/$N.log";;
   *made_up_tr.py*) mkdir -p logs/offline/go2_flat/x_8201; [ -e $D/trainer_dies ] || echo finished;;
+  *sisters.py*list) echo "$SISTERS_FIRST_ROUND" > "$O/first_round"; printf 'ON2001_r4 7381 /p\nOFF2003_r6 7398 /q\n' > "$O/jobs.txt";;
+  *sisters.py*summary) touch "$O/$(get --tag "$@")/summary.json";;
   *cousins.py*list) printf 'ON8201_r1 8211 /p\nOFF8203_r2 8216 /q\n' > "$O/recordings/jobs.txt";;
   *cousins.py*summary) touch "$O/recordings/$(get --tag "$@")/summary.json";;
 esac
@@ -337,6 +341,16 @@ def test_sisters_go_on_after_a_broken_start(job):
     assert rc == 0 and "pick --base" not in " ".join(calls), out
     assert [c.split()[1] for c in calls] == ["go2_same_moments_sim.py", "go2_sisters_own.py"] and calls[-1].startswith("gpu= ")
     assert len(list((job.base / "w2_sisters/sim").glob("ON2001_r1.unfinished_*"))) == 1
+
+
+def test_three_more_rounds_of_the_sisters(job):
+    rc, out, calls = job("sisters_more")
+    assert rc == 0, out
+    assert [c.split()[1:3] for c in calls if "made_up_rec" not in c] == [["go2_sisters.py", "list"], ["go2_sisters.py", "summary"], ["go2_sisters.py", "summary"]] and sum(c.startswith("gpu=0 ") for c in calls) == 2
+    assert (job.base / "sisters_rec_more/first_round").read_text() == "4\n" and [c for c in job("sisters_more")[2]] == []      # finished ones stay
+    rc, out, calls = job("sisters_more_sim")
+    assert rc == 0 and f"--base {job.base} --restore {job.base.parents[1].parent}/ws-queue/logs/p2/w2_restore" in calls[0], (out, calls)
+    assert (job.base / "w2_sisters_more/score/same_moments.txt").is_file() and not (job.base / "w2_sisters").exists()
 
 
 def test_cousin_and_recordings(job):

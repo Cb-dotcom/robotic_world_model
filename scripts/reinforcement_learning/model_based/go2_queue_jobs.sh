@@ -3,6 +3,8 @@
 # (memory, time, T37, other jobs). Every part that is finished stays, so a second start goes on where the first one ended.
 #   restore          s2 on x0.30: a saved start runs again as it was recorded (go2_branch_lib.py holds the PASS rule). Anything but PASS = exit 1, and W2 does not run
 #   sisters_sim      START's six sisters from their own falls, 0.5 s before, 16 runs in the simulator, then H24 and the reading (go2_sisters_own.py)
+#   sisters_more     three more rounds of the sisters, 18 recordings, seeds 7381 to 7398, TEST ONLY for ever (17.22 D, row 119)
+#   sisters_more_sim sisters_sim for these 18, with the restore check of the queue's own w2_restore; pooled with the first 18 later, on the laptop
 #   cousin NAME      s2 + 300 updates in H24 with T20's recipe and a new seed (go2_cousins.py)
 #   cousins_rec      two recordings of each cousin on x0.30, FOR TRAINING
 # Exit: 0 done; 1 error; 2 refused.
@@ -28,7 +30,7 @@ record() {   # record FOLDER arguments...
   complete "$1" && return; aside "$1"; echo "== recording $(basename "$1")"
   gpu "$RL/go2_branch_record.py" --num_envs 256 --num_steps 2000 --cmd_resample_s 10 --headless --out "$@"; complete "$1" || fail "the recording $(basename "$1") did not finish"
 }
-SISTERS=$BASE/w2_sisters COUSINS=$BASE/w4_cousins RESTORE=$BASE/w2_restore
+SISTERS=$BASE/w2_sisters FROM=$WS/wt/sisters2/logs/p2 COUSINS=$BASE/w4_cousins RESTORE=$BASE/w2_restore
 mkdir -p "$BASE"
 
 case $JOB in
@@ -42,11 +44,20 @@ restore)
   done
   R=FAIL; case "$(tail -n 1 <<< "$V")" in *": FAIL"*) ;; *": TOO FEW"*) R="NOT DECIDED";; *": PASS"*) R=PASS;; esac
   echo "RESTORE RESULT: $R" | tee "$RESTORE/report.txt"; [ "$R" = PASS ] || fail "the restore check did not pass: no simulator half for the sisters";;
-sisters_sim)
+sisters_more)
+  TOOL=$MB/analysis/go2_sisters.py O=$BASE/sisters_rec_more; export SISTERS_FIRST_ROUND=4
+  [ -f "$O/jobs.txt" ] || { aside "$O"; mkdir "$O"; cpu "$TOOL" list --ws "$WS" --out "$O" && [ -f "$O/jobs.txt" ] || fail "no list of the recordings"; }
+  while read -r TAG SEED POLICY <&7; do
+    [ ! -f "$O/$TAG/summary.json" ] || continue
+    record "$O/$TAG" --mode level --friction-scale 0.30 --seed "$SEED" --checkpoint "$POLICY"
+    cpu "$TOOL" summary --out "$O" --tag "$TAG" && [ -f "$O/$TAG/summary.json" ] || fail "the recording $TAG does not count"
+  done 7< "$O/jobs.txt";;
+sisters_sim|sisters_more_sim)
+  [ "$JOB" = sisters_sim ] || { export SISTERS_FIRST_ROUND=4; SISTERS=$BASE/w2_sisters_more FROM=$BASE RESTORE=$WS/wt/ws-queue/logs/p2/w2_restore; }
   TOOL=$MB/analysis/go2_sisters_own.py; mkdir -p "$SISTERS/sim"
   if [ ! -f "$SISTERS/pick/moments.json" ]; then
     aside "$SISTERS/pick"; echo "== choosing the starts"
-    cpu "$TOOL" pick --base "$WS/wt/sisters2/logs/p2" --restore "$RESTORE" --out "$SISTERS/pick" || fail "no starts"
+    cpu "$TOOL" pick --base "$FROM" --restore "$RESTORE" --out "$SISTERS/pick" || fail "no starts"
   fi
   for f in "$SISTERS"/pick/*.npz; do
     N=$(basename "$f" .npz) O=$SISTERS/sim/$(basename "$f" .npz); complete "$O" && [ -f "$O/runs_$N.npz" ] && continue
@@ -74,6 +85,6 @@ cousins_rec)
     record "$COUSINS/recordings/$TAG" --mode level --friction-scale 0.30 --seed "$SEED" --checkpoint "$POLICY"
     cpu "$TOOL" summary --out "$COUSINS" --tag "$TAG" || fail "the recording $TAG does not count"
   done 7< "$COUSINS/recordings/jobs.txt";;
-*) refuse "job '$JOB' (restore | sisters_sim | cousin NAME | cousins_rec)";;
+*) refuse "job '$JOB' (restore | sisters_sim | sisters_more | sisters_more_sim | cousin NAME | cousins_rec)";;
 esac
 echo "== $JOB $NAME done"

@@ -2,7 +2,7 @@
 """The simulator half of START's sisters (W2, orders 17.20 E, 17.21 G row 109): every sister alone from its own falls, 0.5 s before, 50 steps, 16 runs in
 the simulator and five copies in H24, as for START (go2_start_own_falls.py). CPU only; go2_queue_jobs.sh runs go2_same_moments_sim.py between the two parts.
 
-  pick  --base DIR --restore DIR --out NEW     the starts of all 18 recordings of go2_sisters.py (all must be there, and the restore check must say PASS)
+  pick  --base DIR --restore DIR --out NEW     the starts of all 18 recordings of go2_sisters.py (SISTERS_FIRST_ROUND=4: of the 18 more) (all must be there, and the restore check must say PASS)
   score --pick DIR --sim DIR --tools DIR --h24 PT --norm NPZ --out NEW
 
 THE RECORDINGS ARE TEST ONLY, FOR EVER.
@@ -32,7 +32,7 @@ def pick(a):
     st.allowed(a.base)
     sm.restore_passed(a.restore)
     done = g.finished(a.base)
-    want = [f"{t}_r{k + 1}" for t in g.WALKERS for k in range(g.ROUNDS)]
+    want = [f"{t}_r{k + 1}" for t in g.WALKERS for k in g.rounds()]
     need(sorted(done) == sorted(want), f"{len(done)} of {len(want)} recordings of the sisters are finished; missing: {sorted(set(want) - set(done))}")
     out, files, table, counts, seconds = Path(a.out), [], [], {t: {} for t in g.WALKERS}, 0
     out.mkdir(parents=True)
