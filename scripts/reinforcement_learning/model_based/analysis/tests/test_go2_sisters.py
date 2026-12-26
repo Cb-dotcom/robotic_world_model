@@ -22,16 +22,18 @@ assert os.path.isfile(os.path.dirname(out) + "/list.json"), "recorded before the
 assert (get("--mode"), get("--friction-scale"), get("--num_envs"), get("--num_steps"), get("--cmd_resample_s")) == ("level", "0.30", "256", "2000", "10")
 assert "--headless" in a and e["CUDA_VISIBLE_DEVICES"] == "0" and e["WANDB_MODE"] == "offline"
 open(e["D"] + "/calls", "a").write(f"{tag} {seed}\n")
-if tag == e.get("T37_STARTS_IN"): open(e["D"] + "/procs", "a").write("77 /isaac-sim/kit/python go2_t37_launch.py --out x\n")
+if tag == e.get("T37_STARTS_IN"): open(e["D"] + "/procs", "a").write("77 /isaac-sim/kit/python x/e1_train.py --run 7001\n")
 if tag in (e.get("T37_STARTS_IN"), e.get("HANG")): time.sleep(60)
 if tag == e.get("FAIL"): sys.exit(0)
 if tag == e.get("EATS_MEMORY"): open(e["D"] + "/free", "w").write("8191")
+if tag == e.get("MEMORY_GONE"): open(e["D"] + "/free", "w").write("3071"); time.sleep(60)
 s = np.zeros((100, 256, 45), np.float32); s[..., 8] = -1; z = np.zeros((100, 256), bool); t = z.copy(); t[50, 2] = True
+more = dict(policy_observation=s, previous_action=s[..., :12], command=s[..., :3], sim_time_left=s[..., 0], sim_episode_length=s[..., 0])
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 m = dict(seed=seed, num_envs=256, num_steps=100, step_dt=.02, push_enabled=False, policy_noise=True, side_load=None, command_list=None,
          command_resampling_s=[10.0, 10.0], checkpoint_sha256=sha(get("--checkpoint")), friction_shift=dict(factor=.3, verified=tag != e.get("BAD_FLOOR")))
 os.mkdir(out)
-np.savez(out + "/trace.npz", state=s, next_state=s, action=s[..., :12], contact=s[..., :8] > 1, done=t, terminated=t, time_out=z, metadata=json.dumps(m))
+np.savez(out + "/trace.npz", state=s, next_state=s, action=s[..., :12], contact=s[..., :8] > 1, done=t, terminated=t, time_out=z, metadata=json.dumps(m), **more)
 json.dump(dict(m, trace_sha256=sha(out + "/trace.npz")), open(out + "/trace.json", "w")); json.dump(dict(complete=True), open(out + "/result.json", "w"))
 '''
 
@@ -94,9 +96,24 @@ def test_reading():
     assert v([none, none, wide], [has] * 3) == [N, O, O, Y, N]                 # an open sister keeps "0 of 3" open
     assert v([has, has, "missing"], [[-20.0, -25, -15]] * 3) == [O, O, N, O, O]
     assert v([None] * 3, [None] * 3) == [O] * 5
-    full = {t: dict(x, falls=60, used=60 if t == "ON2001" else 49, kept=[.2, .1, .3], recoveries=9) for t, x in walkers([has] * 3, [none] * 3).items()}
+    full = {t: dict(x, own=dict(falls=60, used=20, share=[.1, 0, .2], share45=[.1, 0, .2]), falls=60, used=60 if t == "ON2001" else 49, kept=[.2, .1, .3], recoveries=9) for t, x in walkers([has] * 3, [none] * 3).items()}
     T = g.text(full)
     assert [("NO VERDICT ON KEPT" in x) for x in T[2:8]] == [False] + [True] * 5
+
+
+def test_own_falls_reading():
+    def say(on, off, few=()):
+        v = {f"{a}{2001 + i}": x for a, xs in (("ON", on), ("OFF", off)) for i, x in enumerate(xs)}
+        return g.own_reading({t: dict(own=dict(used=19 if t in few else 20, share=None if x is None else [x, 0, 1])) for t, x in v.items()}).split(" (")[0]
+    luck, guard, bad, open_ = "START was not luck", "The penalty protects", "START was one unlucky run", "NOT DECIDED"
+    assert say([.25, .1, .9], [0, .25, .6]).startswith(luck)
+    assert say([.0, .1, .2], [0, .3, .6]) == open_                             # four of six, but only one without the penalty
+    assert say([.5, .6, .9], [0, .25, .4]).startswith(guard)
+    assert say([.5, .6, .9], [0, .25, .9]).startswith(guard)                   # also four at 50 %: the row that stands first counts
+    assert say([.5, .6, .4], [0, .25, .4]) == open_
+    assert say([.5, .6, .9], [.5, .3, .4]).startswith(bad)
+    assert say([.0, .1, .2], [0, .1, .2], few=("ON2001", "ON2002", "OFF2001")) == open_
+    assert say([.0, None, .2], [0, .1, .2], few=("ON2002",)).startswith(luck)
 
 
 def test_measure_is_the_pilots_and_the_first_step_tool(tmp_path, monkeypatch):
@@ -117,10 +134,12 @@ def test_measure_is_the_pilots_and_the_first_step_tool(tmp_path, monkeypatch):
     tr = dict(state=S[:-1], next_state=S[1:], action=np.random.default_rng(1).normal(0, .1, (T, N, 12)).astype(np.float32), contact=np.zeros((T, N, 8), bool),
               done=done, terminated=done, time_out=np.zeros((T, N), bool))
     sd = model(tmp_path)
-    r = g.measure(sd, ID, [("ON2001", lambda: tr)])["ON2001"]
+    r = g.measure(sd, ID, [("ON2001", [lambda: tr])])["ON2001"]
     case = pt.collect([lambda: pt.episodes(tr, "ON2001")])["recovery"]
     want = pt.p14(sd, ID, "x", case, np.random.default_rng(1))[1]
     assert r["pull"] == pytest.approx(want["step1"]) and r["recoveries"] == len(case[0]) >= 6 and (r["falls"], r["used"]) == (4, 4)
+    two = g.measure(sd, ID, [("ON2001", [lambda: tr, lambda: tr])])["ON2001"]     # recordings are pooled
+    assert (two["falls"], two["used"], two["recoveries"]) == (8, 8, 2 * r["recoveries"])
     w = fs.Windows()
     w.add(fs.episodes(tr, "ON2001"))
     s, x, _ = w.pack()["target", "fall"]
@@ -143,16 +162,22 @@ def box(tmp_path):
     (d / "sim.py").write_text(SIM)
     (d / "procs").write_text("5 bash /workspace/approvals/t37_replication_DRAFT.sh launch text\n")
     (d / "free").write_text("9000")
+    (d / "ps").write_text("")
+    train = ws / "wt/t37/logs/p2/t37_replication_x/train"
+    train.mkdir(parents=True)
+    for i in range(12):
+        (train / f"{i}.json").write_text("{}")
     for name, body in dict(
             git='case "$*" in *rsl_rl_rwm*) echo 6b4eaf6ed352;; *status*) [ -z "${DIRTY:-}" ] || echo " M x";; *) echo abcdef123456789;; esac',
             pgrep='grep -E -- "$2" "$D/procs"', **{"nvidia-smi": 'cat "$D/free"'},
+            ps='while read -r p pp a; do [ "$p" = "$4" ] || continue; case "$2" in ppid=) echo " $pp";; *) echo "$a";; esac; done < "$D/ps"',
             py=f'case "$*" in *find_spec*) echo noise; echo "mbrl=$D/code/source/mbrl/mbrl/__init__.py";; *go2_branch_record.py*) {sys.executable} "$D/sim.py" "$@";; '
                f'*) [ "$CUDA_VISIBLE_DEVICES" = "" ] && {sys.executable} "$@" || exit 1;; esac').items():
         (b / name).write_text("#!/usr/bin/env bash\n" + body + "\n")
         (b / name).chmod(0o755)
 
     def run(*args, **env):
-        e = dict(os.environ, PATH=f"{b}:{os.environ['PATH']}", D=str(d), WS=str(ws), PY=str(b / "py"), EXPECT="abcdef123456", TICK="0.2", **env)
+        e = dict(os.environ, PATH=f"{b}:{os.environ['PATH']}", D=str(d), WS=str(ws), PY=str(b / "py"), EXPECT="abcdef123456", TICK="0.2", FAKE_PROCS="1", **env)
         r = subprocess.run(["bash", str(an / "go2_sisters.sh"), *args], env=e, capture_output=True, text=True, timeout=110)
         calls = (d / "calls").read_text().split("\n")[:-1] if (d / "calls").exists() else []
         return r.returncode, r.stdout + r.stderr, calls
@@ -163,12 +188,13 @@ def box(tmp_path):
 OK = "stand-in text"
 
 
-def test_all_six_are_recorded_once(box):
+def test_all_are_recorded_once(box):
     rc, out, calls = box("record", OK)
-    assert rc == 0 and calls == [f"{t} {w['recording_seed']}" for t, w in g.WALKERS.items()], out
-    assert "left alone): 5 bash" in out and "T37" in out
+    first = [w["recording_seed"] for w in g.WALKERS.values()]
+    assert rc == 0 and calls == [f"{t}_r{k + 1} {7341 + 6 * k + i}" for k in range(3) for i, t in enumerate(g.WALKERS)], out     # round by round
+    assert first == list(range(7341, 7347)) and "left alone): 5 bash" in out and "12 of 12 trainings" in out
     j = json.loads(next(box.base.glob("sisters_rec_*/list.json")).read_text())
-    assert j["use"].startswith("TEST ONLY, for ever") and len(g.finished(box.base)) == 6
+    assert j["use"].startswith("TEST ONLY, for ever") and len(g.finished(box.base)) == 18
     rc, out, _ = box("read")
     assert rc == 2 and "H24 or its normalizer is missing" in out, out
 
@@ -181,11 +207,26 @@ def test_refused(box, env, args, why):
     assert rc == 2 and why in out and not calls and not list(box.base.glob("sisters_rec_*")), out
 
 
-@pytest.mark.parametrize("proc", ["9 python go2_t37_launch.py --out x", "9 python go2_branch_record.py --mode level", "9 python x/e1_train.py"])
+@pytest.mark.parametrize("proc", ["9 python go2_t34_launch.py --out x", "9 python go2_branch_record.py --mode level", "9 python x/e1_train.py", "9 python eval_episode_stats.py --task x",
+                                  "8 python go2_t37_launch.py\n9 python x/e1_train.py"])
 def test_refused_while_a_project_job_runs(box, proc):
     (box.d / "procs").write_text(proc + "\n")
     rc, out, calls = box("record", OK)
     assert rc == 2 and "a project job runs" in out and not calls
+
+
+T37_TESTS = "8 python go2_t37_launch.py --out x\n9 bash python.sh eval_episode_stats.py\n10 python eval_episode_stats.py --task x\n"
+
+
+def test_t37_may_test_beside_us_but_not_train(box):
+    (box.d / "procs").write_text(T37_TESTS)
+    (box.d / "ps").write_text("8 1 python go2_t37_launch.py --out x\n9 8 bash python.sh eval_episode_stats.py\n10 9 python eval_episode_stats.py --task x\n")
+    (last := next(box.ws.glob("wt/t37/logs/p2/*/train/11.json"))).unlink()
+    rc, out, calls = box("record", OK)
+    assert rc == 2 and "a project job runs: 8 python go2_t37" in out and not calls, out
+    last.write_text("{}")
+    rc, out, calls = box("record", OK, MAX="101")                              # one recording is enough here
+    assert calls[0] == "ON2001_r1 7341" and "NOT RECORDED (no time left" in out, out
 
 
 def test_refused_without_memory_or_with_a_changed_policy(box):
@@ -199,26 +240,32 @@ def test_refused_without_memory_or_with_a_changed_policy(box):
 
 
 def test_t37_starts_in_the_middle_then_the_rest_is_recorded_later(box):
-    rc, out, calls = box("record", OK, T37_STARTS_IN="ON2002")
-    assert rc == 3 and len(calls) == 2 and "NOT RECORDED (a project job started: 77" in out and "ON2002 ON2003 OFF2001" in out, out
+    rc, out, calls = box("record", OK, T37_STARTS_IN="ON2002_r1")
+    assert rc == 3 and len(calls) == 2 and "NOT RECORDED (a project job started: 77" in out and "ON2002_r1 ON2003_r1 OFF2001_r1" in out, out
     assert subprocess.run(["/usr/bin/pgrep", "-f", str(box.d / "sim.py")]).returncode == 1       # our recording is really gone
     (box.d / "procs").write_text("")
     import time
     time.sleep(1)                                                             # a new folder name
     rc, out, calls = box("record", OK)
-    assert rc == 0 and [c.split()[0] for c in calls] == ["ON2001", "ON2002", "ON2002", "ON2003", "OFF2001", "OFF2002", "OFF2003"], out
-    assert len(g.finished(box.base)) == 6
+    assert rc == 0 and len(calls) == 19 and [c.split()[0] for c in calls][:4] == ["ON2001_r1", "ON2002_r1", "ON2002_r1", "ON2003_r1"], out
+    assert len(g.finished(box.base)) == 18
 
 
 def test_memory_gone_between_two_recordings(box):
-    rc, out, calls = box("record", OK, EATS_MEMORY="ON2001")
+    rc, out, calls = box("record", OK, EATS_MEMORY="ON2001_r1")
     assert rc == 3 and len(calls) == 1 and "only 8191 MiB" in out, out
 
 
+def test_memory_gone_during_a_recording(box):
+    rc, out, calls = box("record", OK, MEMORY_GONE="ON2002_r1")
+    assert rc == 3 and len(calls) == 2 and "only 3071 MiB of GPU memory left" in out and set(g.finished(box.base)) == {"ON2001_r1"}, out
+    assert subprocess.run(["/usr/bin/pgrep", "-f", str(box.d / "sim.py")]).returncode == 1
+
+
 def test_failures_and_time_limits(box):
-    rc, out, calls = box("record", OK, FAIL="ON2001", BAD_FLOOR="ON2002", HANG="ON2003", ONE="6")
-    assert rc == 1 and len(calls) == 6 and "FAILED: ON2001 ON2002 ON2003" in out and "ended after 6 s" in out, out
-    assert set(g.finished(box.base)) == {"OFF2001", "OFF2002", "OFF2003"}
+    rc, out, calls = box("record", OK, FAIL="ON2001_r1", BAD_FLOOR="ON2002_r1", HANG="ON2003_r1", ONE="6")
+    assert rc == 1 and len(calls) == 18 and "FAILED: ON2001_r1 ON2002_r1 ON2003_r1" in out and "ended after 6 s" in out, out
+    assert len(g.finished(box.base)) == 15 and "ON2001_r2" in g.finished(box.base)
 
 
 def test_no_time_left(box):

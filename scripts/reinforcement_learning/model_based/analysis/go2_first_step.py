@@ -106,7 +106,7 @@ class Windows:
                 self.counts["short_falls"] += e.L < min_fall
                 if e.L >= min_fall:
                     to("fall", e.L - LEAD)
-            one = SimpleNamespace(S=e.S[1:], L=e.L, kind=e.kind)              # p3 counts from the first next state: + 1 here
+            one = SimpleNamespace(S=e.S[1:], L=e.L, kind=e.kind, fresh=True)  # p3 counts from the first next state: + 1 here; fresh: only its counts
             start, kind, _ = p3.pick([one], dict(state_mean=0.0, state_std=1.0), lambda g: tilt(np.pad(g, ((0, 0), (6, 0)))))
             ends = dict(p3.events(t[1:]))
             for (_, j), k in zip(start, kind):
