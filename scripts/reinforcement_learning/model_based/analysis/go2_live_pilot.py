@@ -9,6 +9,8 @@ within 1.5 s, usable tilted episodes, walking quality. The budget of the four ar
   recovery   T24's rule (recovery_row): first tilt of 20 degrees or more after 50 rows below, 25 rows follow, no fall in the episode
   usable     episode of 56 rows or more with a row of 10 degrees or more, as in go2_own_data_pool.py
   quality    speed error and tracking as in go2_practice.py; speed ratio = real / commanded speed; no row of a reset
+  first s    falls in the first second after a start (the first row or a reset), beside the number of starts (17.22 D, row 122)
+  budget     64 robot minutes for each arm and seed, fixed before the pilot (96 robots x 40 s): falls that this rate gives in 64 minutes
 Time without resets: 256 robots x steps x 0.02 s; a reset in the simulator costs no time, on the robot it does.
 Exit: 0 written; 1 a recording does not fit its log or is not what the pilot planned.
 """
@@ -25,7 +27,7 @@ from fall_rate import falls_per_1000s  # noqa: E402
 from go2_d2_qualify import tilt_deg  # noqa: E402
 from go2_t16_horizon_pilot import recovery_row  # noqa: E402
 
-DT, SOON, MIN_ROWS, TILT = 0.02, 75, 56, 10.0
+DT, SOON, MIN_ROWS, TILT, FIRST, BUDGET = 0.02, 75, 56, 10.0, 50, 64
 
 
 def one(path):
@@ -35,12 +37,13 @@ def one(path):
     with np.load(path, allow_pickle=False) as z:
         S, cmd, done, out = z["next_state"], z["command"][..., :2].astype(float), z["done"], z["time_out"]
     T, N = done.shape
-    fall, tilt, rec, use = done & ~out, tilt_deg(S[..., 6:9]), 0, [0, 0]
+    fall, tilt, rec, use, early = done & ~out, tilt_deg(S[..., 6:9]), 0, [0, 0], 0
     for n in range(N):
         a = 0
         for b in [*(np.flatnonzero(done[:, n]) + 1), T]:
             if b > a:
                 x, f = tilt[a:b, n], bool(fall[b - 1, n])
+                early += f and b - a <= FIRST
                 rec += not f and recovery_row(x) is not None
                 use[f] += len(x) >= MIN_ROWS and x.max() >= TILT
             a = b
@@ -57,6 +60,7 @@ def one(path):
     rate, lo, hi = falls_per_1000s(falls, s)
     per = lambda k: s / 60 / k if k else None
     return L.name_of(header["plan"]["schedule"]), dict(
+        resets=int(done.sum()), starts=int(N + done[:-1].sum()), falls_first_second=int(early), falls_in_budget=falls * BUDGET * 60 / s,
         seconds=s, robot_minutes=s / 60, falls=falls, falls_per_1000s=rate, falls_ci95=[lo, hi], minutes_for_10_falls=per(falls / 10), minutes_for_5_falls=per(falls / 5),
         recoveries=int(rec), recoveries_per_1000s=1000 * rec / s, changes=int(f.sum()), seconds_per_change=s / max(f.sum(), 1),
         jump_min=float(jump.min()), jump_mean=float(jump.mean()), fall_within_1500ms=soon / max(f.sum(), 1),
@@ -65,7 +69,8 @@ def one(path):
         **{k: header[k] for k in ("seed", "num_envs", "num_steps", "policy_sha256", "condition")}, trace_sha256=end["trace_sha256"])
 
 
-ROWS = (("robot minutes recorded", "robot_minutes"), ("falls", "falls"), ("falls for each 1,000 s", "falls_per_1000s"), ("robot minutes for 10 falls", "minutes_for_10_falls"),
+ROWS = (("robot minutes recorded", "robot_minutes"), ("resets", "resets"), ("starts", "starts"), ("falls in the first second of an episode", "falls_first_second"),
+        (f"falls in {BUDGET} robot minutes at this rate", "falls_in_budget"), ("falls", "falls"), ("falls for each 1,000 s", "falls_per_1000s"), ("robot minutes for 10 falls", "minutes_for_10_falls"),
         ("robot minutes for 5 falls", "minutes_for_5_falls"), ("recoveries", "recoveries"), ("recoveries for each 1,000 s", "recoveries_per_1000s"), ("command changes", "changes"),
         ("robot seconds for each change", "seconds_per_change"), ("smallest jump, m/s", "jump_min"), ("mean jump, m/s", "jump_mean"),
         ("share of changes with a fall within 1.5 s", "fall_within_1500ms"), ("usable tilted episodes with a fall", "usable_fall"),

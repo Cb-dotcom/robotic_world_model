@@ -451,6 +451,9 @@ def test_entry_recorder_calibration_match_and_preparation(model, monkeypatch, ca
     x = json.loads((d / "p.json").read_text())["hard"]
     with np.load(d / "hard.npz") as z:
         falls, cmd = int((z["done"] & ~z["time_out"]).sum()), z["command"][..., :2]
+        first = int((z["done"] & ~z["time_out"] & (z["episode_step"] <= 50)).sum())
+        assert (x["resets"], x["starts"], x["falls_first_second"]) == (int(z["done"].sum()), z["done"].shape[1] + int(z["done"][:-1].sum()), first)
+        assert x["falls_in_budget"] == pytest.approx(falls * 64 / x["robot_minutes"])
         same = ~z["done"][:-1]
     jumps = np.linalg.norm(np.diff(cmd, axis=0), axis=-1)[same]
     assert x["falls"] == falls > 0 and x["changes"] == (jumps > 1e-6).sum() == e["changes"] and x["jump_min"] >= L.JUMP - 1e-6
