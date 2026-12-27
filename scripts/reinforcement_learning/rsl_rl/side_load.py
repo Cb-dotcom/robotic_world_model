@@ -23,17 +23,34 @@ body origin is wrong by the centre-of-mass offset. (3) PhysX has no getter for i
 Frame of the inertia: IsaacLab says body axes, the PhysX text for rigid objects says centre-of-mass axes. The code finds
 out which one is true from the numbers (the inertia is diagonal in the centre-of-mass axes) and stops if neither fits.
 
+Setting the inertia. PhysX keeps three principal values and the rotation of their axes; the rotation is the quaternion of
+the centre-of-mass pose. `set_inertias` of the installed omni.physx.tensors 107.3.18 keeps the three values and throws the
+rotation away (read in its machine code; the public 107.3 source also stores the rotation). So the code sends the three
+values as a diagonal matrix and then, LAST, the rotation with `set_coms`. This order is right for both versions. All
+bodies are sent this way, because the setters always write every body.
+
+One physics step follows inside the event. The first reset turns the wanted body pose into a centre-of-mass pose with the
+GPU copy of that rotation, and a new rotation reaches the GPU only in a physics step (PhysX source: "this could be
+outdated"). Without the step the robots could start tilted. The reset after it overwrites the state. The body orientation
+is compared before and after the step.
+
+What the rotation changes for the reader: nothing in the observations. IsaacLab turns root_lin_vel_b, root_ang_vel_b and
+projected_gravity_b with the LINK orientation. Only root_com_quat_w, body_com_quat_* and root_com_pose_w / root_com_state_w
+contain the rotation; the Go2 tasks and the recorder do not read them.
+
 Note: IsaacLab's `root_lin_vel_b` (policy input and recorded state) is the velocity of the centre of mass of `base`.
 With the load this point lies about 2 cm to the left for 2 kg, so a turning or rolling robot reads slightly differently.
 """
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
 
 EVENT, BODY, CHECK_EVERY = "side_load", "base", 100
 MASS_TOL_KG, COM_TOL_M, INERTIA_TOL = 1e-4, 1e-5, 1e-4       # INERTIA_TOL is a share of the trace
+TURN_TOL_DEG = 2.0      # body orientation over one physics step, beyond its own turning; 3 to 6 kg turn the axes by 4 to 10
 MASS_EVENTS = ("mass", "com", "inertia")
 
 
@@ -84,6 +101,21 @@ def with_load(mass, com, inertia, load_kg, point):
         I + (M * load_kg / total)[:, None, None] * shift
 
 
+def principal(inertia, quat_xyzw):
+    """Principal values (N, 3) and axes as quaternions (x, y, z, w) of inertias in body axes.
+
+    Order and signs of the axes are free: take the proper rotation nearest to the present one, so that the frame turns little.
+    """
+    from scipy.spatial.transform import Rotation
+    axes = np.linalg.eigh(inertia)[1]
+    axes = axes * np.linalg.det(axes)[:, None, None]
+    signed = [np.eye(3)[:, list(p)] * s for p in itertools.permutations(range(3)) for s in itertools.product((1, -1), repeat=3)]
+    choices = np.einsum("nij,kjl->nkil", axes, np.array([c for c in signed if np.linalg.det(c) > 0]))
+    nearest = np.einsum("nij,nkij->nk", rotation(quat_xyzw), choices).argmax(1)
+    axes = choices[np.arange(len(axes)), nearest]
+    return np.einsum("nji,njk,nki->ni", axes, inertia, axes), Rotation.from_matrix(axes).as_quat()
+
+
 # ---------------------------------------------------------------- PhysX view of the robot
 def read(robot, body):
     view = robot.root_physx_view
@@ -91,6 +123,33 @@ def read(robot, body):
                               (view.get_masses, view.get_coms, view.get_inertias))
     base, frame = body_axes_inertia(inertias[:, body], coms[:, body, 3:7])
     return dict(masses=masses, coms=coms, inertias=inertias, base_inertia=base, frame=frame)
+
+
+def set_all(env, robot, want, body, frame):
+    """Write masses, principal inertias and centre-of-mass poses of all bodies, then bring them to the GPU (see the top)."""
+    import torch
+    view = robot.root_physx_view
+    everyone = torch.arange(len(want["masses"]))
+    R = rotation(want["coms"][..., 3:7].reshape(-1, 4))
+    local = want["inertias"].reshape(-1, 3, 3)
+    if frame == "body":
+        local = R.transpose(0, 2, 1) @ local @ R
+    values = np.einsum("nii->ni", local).reshape(*want["masses"].shape, 3).copy()
+    values[:, body], want["coms"][:, body, 3:7] = principal(want["base_inertia"], want["coms"][:, body, 3:7])
+    for setter, data in ((view.set_masses, want["masses"]),
+                         (view.set_inertias, (values[..., None] * np.eye(3)).reshape(*values.shape[:2], 9)),
+                         (view.set_coms, want["coms"])):                       # set_coms last: it carries the axes
+        setter(torch.from_numpy(data.astype(np.float32)), everyone)
+
+    def quats():
+        return view.get_root_transforms()[:, 3:7].cpu().numpy().astype(np.float64).copy()
+    before = quats()
+    env.sim.step(render=False)
+    own = np.linalg.norm(view.get_root_velocities()[:, 3:6].cpu().numpy(), axis=-1) * env.physics_dt
+    turned = np.einsum("nji,njk->nik", rotation(before), rotation(quats()))
+    angle = np.degrees(np.arccos(np.clip((np.einsum("nii->n", turned) - 1) / 2, -1, 1)))
+    if not (angle <= np.degrees(own) + TURN_TOL_DEG).all():                    # also catches NaN
+        raise RuntimeError(f"[side-load] MISMATCH: the new centre-of-mass axes turned the body by up to {np.nanmax(angle):.3g} deg")
 
 
 def verify(state, robot, when):
@@ -117,7 +176,6 @@ def verify(state, robot, when):
 
 def apply_event(env, env_ids, load_kg, offset_m):
     """The start-up event. IsaacLab calls it once, after the start-up events of the task."""
-    import torch
     terms = env.event_manager.active_terms
     if terms["startup"][-1] != EVENT:
         raise RuntimeError(f"[side-load] {EVENT} must be the last start-up event: {terms['startup']}")
@@ -125,20 +183,13 @@ def apply_event(env, env_ids, load_kg, offset_m):
     ids, _ = robot.find_bodies(BODY)
     if len(ids) != 1:
         raise RuntimeError(f"[side-load] expected one body '{BODY}', found {len(ids)}")
-    b, view = ids[0], robot.root_physx_view
+    b = ids[0]
     before = read(robot, b)
     want = {k: v.copy() for k, v in before.items() if k != "frame"}
     mass, com, inertia = with_load(before["masses"][:, b], before["coms"][:, b, :3], before["base_inertia"],
                                    load_kg, (0.0, offset_m, 0.0))
     want["masses"][:, b], want["coms"][:, b, :3], want["base_inertia"] = mass, com, inertia
-    raw = inertia
-    if before["frame"] == "com":
-        R = rotation(before["coms"][:, b, 3:7])
-        raw = R.transpose(0, 2, 1) @ inertia @ R
-    want["inertias"][:, b] = raw.reshape(-1, 9)
-    everyone = torch.arange(len(mass))
-    for setter, values in ((view.set_masses, "masses"), (view.set_coms, "coms"), (view.set_inertias, "inertias")):
-        setter(torch.from_numpy(want[values].astype(np.float32)), everyone)
+    set_all(env, robot, want, b, before["frame"])
     env.side_load = dict(body=b, expected=want, largest_error={}, checks=[], frame=before["frame"], load_kg=load_kg,
                          offset_m=offset_m, before=before, reset=np.zeros(len(mass), bool), order=list(terms["startup"]),
                          last_step=0)
