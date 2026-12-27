@@ -45,12 +45,15 @@ def moments(path, name):
 
 
 def error(sd, norm, m):
-    """Mean tilt error of each moment [n]"""
-    out = []
+    """Of each moment: mean tilt error [n]; error of each head [heads, n]; whether the head passes 45 degrees before the real end [heads, n]"""
+    each, tips = [], []
     for i in range(0, len(m["S"]), BATCH):
         t = up.tilt(up.roll(sd, norm, m["S"][i:i + BATCH], m["A"][i:i + BATCH], AFTER))
-        out.append(np.nanmean(np.abs(t - m["real"][i:i + BATCH]).mean(0), 1))
-    return np.concatenate(out)
+        real = m["real"][i:i + BATCH]
+        each.append(np.nanmean(np.abs(t - real), 2))
+        tips.append((np.where(np.isnan(real), 0, t) > 45).any(2))
+    each = np.concatenate(each, 1)
+    return each.mean(0), each, np.concatenate(tips, 1)
 
 
 def own_future(sd, norm, m, act, L):
@@ -105,11 +108,11 @@ def main(argv=None):
         raise SystemExit("the recordings are not START's")
     plain = dict(jump=m["cue"][:, 9], cue=HistGradientBoostingClassifier(max_iter=100, learning_rate=.08, max_leaf_nodes=15, l2_regularization=1., random_state=0, early_stopping=False)
                  .fit(c["cue"], np.nanmax(c["real"], 1) > 20).predict_proba(m["cue"])[:, 1])
-    E, F, act = {}, {}, None
+    E, F, W, act = {}, {}, {}, None
     for n, path in paths.items():
         sd, hist, norm, _ = L.rp.load_model(path, a.norm, "cpu")
         act = act or st.tc.make_policy("START", rows, meta, norm, True, "elu")[0]
-        E[n] = error(sd, norm, m)
+        E[n], *W[n] = error(sd, norm, m)
         if not n.startswith("e5"):
             F[n] = dict(zip(("tilt", "spread"), own_future(sd, norm, m, act, L)))
         print(f"== {n} done", flush=True)
@@ -118,6 +121,9 @@ def main(argv=None):
     T, res = [f"SMALL GATE, START on x0.30: {len(m['real'])} hard command changes in {len(a.test)} recordings, {int(m['fell'].sum())} with a real fall. No verdict",
               "mean tilt error over 1.5 s, deg: all | " + " | ".join(f"{k} ({int(q.sum())})" for k, q in where.items())], {}
     T += [f"  {n} | {x.mean():.2f} | " + " | ".join(f"{x[q].mean():.2f}" if q.any() else "none" for q in where.values()) for n, x in E.items()]
+    calm = where["elsewhere"]
+    T += ["elsewhere (orders 17.32, row 162): median error of the runs, deg | share of runs (each head) that pass 45 deg, %"]
+    T += [f"  {n} | {np.median(e[:, calm]):.2f} | {100 * t[:, calm].mean():.1f}" for n, (e, t) in W.items()]
     f = lambda v: f"{v[0]:+.2f} [{v[1]:+.2f}, {v[2]:+.2f}]"
     for title, pairs in (("H24 minus e1", [("H24", f"e1_s{s}") for s in SEEDS]), ("e1 minus e5", [(f"e1_s{s}", f"e5_s{s}") for s in SEEDS])):
         T.append(f"GAIN = {title}: signal | mean gain in its highest quarter minus that of all moments, deg, by seed (blind 0) | share of the true top quarter it finds, by seed (blind 0.25)")
@@ -127,7 +133,7 @@ def main(argv=None):
             T.append(f"  {k} | " + ", ".join(f(x[0]) for x in v) + " | " + ", ".join(f(x[1]) for x in v))
     print("\n".join(T))
     Path(a.out).write_text(json.dumps(dict(models={n: st.sha(x) for n, x in paths.items()}, test={x: st.sha(x) for x in a.test}, cue={x: st.sha(x) for x in a.cue}, moments=len(m["real"]), falls=int(m["fell"].sum()),
-                                           error={n: dict(all=float(x.mean()), **{k: float(x[q].mean()) for k, q in where.items() if q.any()}) for n, x in E.items()}, shares=res, text=T, tool_sha256=st.sha(__file__)), indent=1))
+                                           error={n: dict(all=float(x.mean()), **{k: float(x[q].mean()) for k, q in where.items() if q.any()}, elsewhere_median=float(np.median(W[n][0][:, calm])), elsewhere_over_45=float(W[n][1][:, calm].mean())) for n, x in E.items()}, shares=res, text=T, tool_sha256=st.sha(__file__)), indent=1))
     return 0
 
 
