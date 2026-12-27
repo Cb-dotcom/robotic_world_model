@@ -9,7 +9,7 @@ imagined robot-steps of that update; an episode is counted in the update in whic
       cold     one recorded row, empty memory (resets of the "paper" and "shipped" modes)
     _seconds   imagined robot-seconds in episodes of this kind
     _episodes  ended episodes = falls + time-outs
-    _falls     imagined falls: the stop output ended the episode (a stop on the time-out step counts as a time-out)
+    _falls     imagined falls: the stop output, or the tilt limit if one is set, ended the episode (a stop on the time-out step counts as a time-out)
     _falls_early   those of them in the first second after the start
     _tilt45    episodes in which the predicted body passed 45 degrees (counted when it first does)
     _tilt45_falls  falls in whose episode the body had passed 45 degrees

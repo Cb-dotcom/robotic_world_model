@@ -20,8 +20,8 @@ def table(one, two, slow=(1.0, 1.0)):
     row = lambda falls, error: dict(falls=falls, seconds=1000.0, error=error, tracking=.92, speed_ratio=.9)
     w = {"START": {"x0.30": row(57, .1), "x1.0": row(2, .08)}}
     for s, a, b in zip(p.FIT_SEEDS, one, two):
-        w[f"e0_s{s}"] = {"x0.30": row(a, .1), "x1.0": row(0, .08)}
-        w[f"e1_s{s}"] = {"x0.30": row(b, .1 * slow[0]), "x1.0": row(0, .08 * slow[1])}
+        w[f"e1_s{s}"] = {"x0.30": row(a, .1), "x1.0": row(0, .08)}
+        w[f"e1t20_s{s}"] = {"x0.30": row(b, .1 * slow[0]), "x1.0": row(0, .08 * slow[1])}
     return w
 
 
@@ -35,8 +35,8 @@ def test_reading(one, two, slow, want):
 
 
 @pytest.mark.parametrize("walker,floor,key,met,miss", [
-    ("e1_s7602", "x1.0", "falls", 6, 7),                                      # START 2 falls: at most 1.25 x 2 + 4 = 6.5
-    *((w, f, k, met, miss) for w in ("e0_s7601", "e1_s7603") for f in ("x0.30", "x1.0") for k, met, miss in (("speed_ratio", .80, .799), ("tracking", .89, .8899)))])
+    ("e1t20_s7602", "x1.0", "falls", 6, 7),                                      # START 2 falls: at most 1.25 x 2 + 4 = 6.5
+    *((w, f, k, met, miss) for w in ("e1_s7601", "e1t20_s7603") for f in ("x0.30", "x1.0") for k, met, miss in (("speed_ratio", .80, .799), ("tracking", .89, .8899)))])
 def test_each_guard_stops_safer(walker, floor, key, met, miss):
     w = table((20,) * 3, (1,) * 3)
     w[walker][floor][key] = met
@@ -48,22 +48,22 @@ def test_each_guard_stops_safer(walker, floor, key, met, miss):
 
 def test_normal_floor_falls_of_arm_1_do_not_vote():
     w = table((20,) * 3, (1,) * 3)
-    w["e0_s7601"]["x1.0"]["falls"] = 50
+    w["e1_s7601"]["x1.0"]["falls"] = 50
     assert p.reading(w)[0] == p.SAFER
 
 
 def test_a_missing_pair_floor_or_start_is_not_decided():
     full = table((20,) * 3, (0,) * 3)
     no_floor = {k: dict(v) for k, v in full.items()}
-    del no_floor["e0_s7603"]["x1.0"]
+    del no_floor["e1_s7603"]["x1.0"]
     for w in (no_floor, *({k: v for k, v in full.items() if x not in k} for x in ("7602", "START"))):
         assert p.reading(w)[0] == p.OPEN
 
 
 def test_five_numbers(capsys):
-    p.five(table((20,) * 3, (4,) * 3), {"e0_s7601": {"counts": {}, "0.5 s before": dict(model=dict(p=.06))}, "e1_s7601": dict(error="no recording")})
+    p.five(table((20,) * 3, (4,) * 3), {"e1_s7601": {"counts": {}, "0.5 s before": dict(model=dict(p=.06))}, "e1t20_s7601": dict(error="no recording")})
     said = capsys.readouterr().out.splitlines()
-    assert [x[0] for x in said[1:]] == list("12345") and "e0_s7601 6 %." in said[1] and "START 57.00" in said[2] and "e1_s7603 4.00" in said[2]
+    assert [x[0] for x in said[1:]] == list("12345") and "e1_s7601 6 %." in said[1] and "START 57.00" in said[2] and "e1t20_s7603 4.00" in said[2]
     assert "START 2, 0.900, 0.9200" in said[3] and "not measured" in said[4] and "not measured" in said[5]
 
 
@@ -86,8 +86,8 @@ def test_swings_against_a_hand_count():
     x[..., 8], x[..., 6] = -np.cos(np.radians(deg)), np.sin(np.radians(deg))
     r = p.swings(z)
     assert sorted(np.round(r["peak"], 3)) == [30, 50] and (r["hard_falls"], r["near"], r["starts"], r["first_second"]) == (1, 2, 9, 1)
-    T = p.second({"e0_s7601": {"x0.30": [r]}, "e1_s7601": {"x0.30": [dict(r, peak=[10.0])]}})
-    assert "e1 minus e0, x0.30: 7601 -30.00 deg" in T[-2] and "no pair" in T[-1] and "| 40.00 | 2 | 50.00 | 2 | 1 / 9" in T[1]
+    T = p.second({"e1_s7601": {"x0.30": [r]}, "e1t20_s7601": {"x0.30": [dict(r, peak=[10.0])]}})
+    assert "e1t20 minus e1, x0.30: 7601 -30.00 deg" in T[-2] and "no pair" in T[-1] and "| 40.00 | 2 | 50.00 | 2 | 1 / 9" in T[1]
 
 
 def test_speed_is_that_of_the_t34_tests():
@@ -104,7 +104,7 @@ def test_speed_is_that_of_the_t34_tests():
 
 
 def fits(d, seed=7602):
-    for arm in p.ARMS:
+    for arm in ("e1",):
         f = d / f"{arm}_s{seed}"
         (f / "stop").mkdir(parents=True)
         (f / "wm.pt").write_text(arm)
@@ -112,7 +112,7 @@ def fits(d, seed=7602):
         (f / "stop/reload_ok").touch()
         (f / "wm.pt.pilot.json").write_text(json.dumps(dict(seed=seed, iterations=300, init_sha256=p.H24_SHA + "0" * 52)))
         (f / "stop/option1.json").write_text(json.dumps(dict(wm_sha256=p.sha256(f / "wm.pt"), model_sha256=p.sha256(f / "stop/wm_stop.pt"))))
-    (d / "table.txt").write_text(f"seed {seed}: 2 arm(s) matched (e0, e1): one trainer version\n")
+    (d / "table.txt").write_text(f"seed {seed}: 2 arm(s) matched (e1, e5): one trainer version\n")
     return d
 
 
@@ -130,8 +130,8 @@ def test_fit_checks(tmp_path):
     bad(f / "wm.pt", "changed", "another model")
     bad(f / "stop/wm_stop.pt", "changed", "another model")
     bad(f / "stop/reload_ok", None, "no stop/reload_ok")
-    bad(d / "table.txt", None, "no record that the pair")
-    bad(d / "table.txt", "seed 7602: 1 arm(s) matched (e1): x\n", "no record that the pair")
+    bad(d / "table.txt", None, "no record that e1")
+    bad(d / "table.txt", "seed 7602: 1 arm(s) matched (e5): x\n", "no record that e1")
     bad(f / "wm.pt.pilot.json", json.dumps(dict(seed=1, iterations=300, init_sha256=p.H24_SHA)), "not 300 updates")
     with pytest.raises(ValueError, match="2 folders"):
         p.fit([d, fits(tmp_path / "b")], "e1", 7602)
@@ -150,29 +150,29 @@ def test_plan(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(p, "START_SHA", p.sha256(tmp_path / "start.pt")[:12])
     assert p.main(a(one, two)) == 0
     j = json.loads(capsys.readouterr().out)
-    assert [(t["name"], t["ppo_seed"]) for t in j["trainings"]] == [("e0_s7601", 7614), ("e1_s7601", 7614), ("e1_s7602", 7615), ("e0_s7602", 7615)]
+    assert [(t["name"], t["ppo_seed"]) for t in j["trainings"]] == [("e1_s7601", 7614), ("e1t20_s7601", 7614), ("e1t20_s7602", 7615), ("e1_s7602", 7615)]
     assert list(j["left_out"]) == ["7603"] and len({t["run"] for t in j["trainings"]}) == 4
     three = fits(tmp_path / "three", 7603)                                      # 7601, 7602 and 7603 lie in three runs
     assert p.main(a(one, two, three)) == 0
     j = json.loads(capsys.readouterr().out)
     assert len(j["trainings"]) == 6 and j["left_out"] == {} and [Path(t["model"]).parts[-4] for t in j["trainings"]] == ["one"] * 2 + ["two"] * 2 + ["three"] * 2
     fits(one, 7603)
-    (one / "e0_s7603/stop/reload_ok").unlink()
+    (one / "e1_s7603/stop/reload_ok").unlink()
     assert p.main(a(one, two)) == 0 and "reload_ok" in json.loads(capsys.readouterr().out)["left_out"]["7603"]
     assert p.main(a(tmp_path / "none")) == 1
 
 
-def test_adopt_takes_only_the_same_e1_from_a_finished_test(tmp_path, monkeypatch, capsys):
+def test_adopt_takes_the_same_e1_and_e5_from_a_finished_test(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(p, "RECORDINGS", (("x0.30", 7421), ("x1.0", 7425)))
     old, pol = tmp_path / "old", tmp_path / "policy.pt"
     pol.write_text("walker")
     same = dict(start="s", start_sha256="h", h24_sha256="k", updates=300, startup_share=p.SHARE, recordings=[list(x) for x in p.RECORDINGS])
     T = lambda arms: [dict(name=f"{arm}_s{s}", arm=arm, fit_seed=s, run=10 * s + k, model_sha256=f"{arm}{s}") for s in p.FIT_SEEDS for arm, k in arms.items()]
-    for d in ("trained", *(f"tests/{w}_{f}_seed{s}" for w in ("START", *(f"e1_s{x}" for x in p.FIT_SEEDS), "e5_s7601") for f, s in p.RECORDINGS)):
+    for d in ("trained", *(f"tests/{w}_{f}_seed{s}" for w in ("START", *(f"e1_s{x}" for x in p.FIT_SEEDS), *(f"e5_s{x}" for x in p.FIT_SEEDS)) for f, s in p.RECORDINGS)):
         (old / d).mkdir(parents=True)
         (old / d / "summary.json").write_text("{}") if d != "trained" else None
-    for x in p.FIT_SEEDS:
-        (old / f"trained/e1_s{x}.json").write_text(json.dumps(dict(policy=str(pol), policy_sha256=p.sha256(pol))))
+    for n in (f"{arm}_s{x}" for arm in ("e1", "e5") for x in p.FIT_SEEDS):
+        (old / f"trained/{n}.json").write_text(json.dumps(dict(policy=str(pol), policy_sha256=p.sha256(pol))))
     (old / "list.json").write_text(json.dumps(dict(same, trainings=T(dict(e1=1, e5=2)))))
 
     def go(n, **change):
@@ -184,8 +184,8 @@ def test_adopt_takes_only_the_same_e1_from_a_finished_test(tmp_path, monkeypatch
     (old / "practice.json").write_text(json.dumps(dict(walkers={"START": {}})))
     out, rc, err = go("good")
     assert rc == 0, err
-    assert sorted(f.name for f in (out / "trained").iterdir()) == [f"e1_s{x}.json" for x in p.FIT_SEEDS]
-    assert len(list((out / "tests").iterdir())) == 8 and (out / "tests/START_x1.0_seed7425/summary.json").is_file() and not (out / "tests/e5_s7601_x0.30_seed7421").exists()
+    assert sorted(f.name for f in (out / "trained").iterdir()) == [f"{arm}_s{x}.json" for arm in ("e1", "e5") for x in p.FIT_SEEDS]
+    assert len(list((out / "tests").iterdir())) == 14 and (out / "tests/START_x1.0_seed7425/summary.json").is_file() and (out / "tests/e5_s7601_x0.30_seed7421").exists()
     other = [dict(t, model_sha256="x") if t["name"] == "e1_s7602" else t for t in T(p.ARMS)]
     assert "same e1 trainings" in go("model", trainings=other)[2] and "another start" in go("start", start_sha256="x")[2]
     (old / "tests/e1_s7603_x0.30_seed7421/summary.json").unlink()
@@ -199,16 +199,14 @@ def train(folder, data, wm, run, seed, start=None, extra=()):
                            "--record-imagination", *more], cwd=folder, capture_output=True, text=True, env=dict(os.environ, WANDB_MODE="disabled", CUDA_VISIBLE_DEVICES=""))
 
 
-def test_trainings_are_checked_and_the_pair_differs_only_in_the_model(data, tmp_path, monkeypatch, capsys):
-    from test_go2_g0 import fake_go2_wm
+def test_trainings_are_checked_and_the_pair_differs_only_in_the_tilt_limit(data, tmp_path, monkeypatch, capsys):
     first, out = tmp_path / "first", tmp_path / "out"
     first.mkdir(), out.mkdir()
     r = train(first, data, data / "wm.pt", 1, 5)
     start = next(first.glob("logs/offline/go2_flat/*_1/policy_2.pt"), None)
     assert start, r.stderr[-3000:]
-    with np.load(data / "t16/go2_norm.npz") as z:
-        other = fake_go2_wm(tmp_path / "wm2.pt", {k: z[k] for k in z.files}, seed=1)
-    T = [dict(name=f"{arm}_s7601", arm=arm, fit_seed=7601, ppo_seed=7614, run=76010 + k, model=str(m), model_sha256=p.sha256(m)) for (arm, k), m in zip(p.ARMS.items(), (data / "wm.pt", other))]
+    wm = data / "wm.pt"
+    T = [dict(name=f"{arm}_s7601", arm=arm, fit_seed=7601, ppo_seed=7614, run=76010 + k, model=str(wm), model_sha256=p.sha256(wm), **({"tilt_limit": p.LIMIT[arm]} if arm in p.LIMIT else {})) for arm, k in p.ARMS.items()]
     (out / "list.json").write_text(json.dumps(dict(start=str(start), start_sha256=p.sha256(start), trainings=T, recordings=p.RECORDINGS, left_out={})))
     monkeypatch.setattr(p, "UPDATES", 3), monkeypatch.setattr(p, "SHARE_TOL", 1.0)
     real = p.load
@@ -219,19 +217,26 @@ def test_trainings_are_checked_and_the_pair_differs_only_in_the_model(data, tmp_
     assert check(T[0]) == 1 and "saved optimizer" in capsys.readouterr().err and not (out / "trained").exists()
     for f in out.glob("logs/offline/go2_flat/*"):
         f.rename(tmp_path / f"old_{f.name}")
+    go(T[1], "--init-policy-optimizer")                                         # the careful arm without its limit
+    assert check(T[1]) == 1 and "not the planned training" in capsys.readouterr().err
+    next(out.glob("logs/offline/go2_flat/*")).rename(tmp_path / "old_no_limit")
     for t in T:
-        go(t, "--init-policy-optimizer")
+        go(t, "--init-policy-optimizer", *(["--imagined-tilt-limit", "20"] if "tilt_limit" in t else []))
     capsys.readouterr()
     codes = [check(t) for t in T]
     said = capsys.readouterr()
-    assert codes == [0, 0], said.err + (out / "train_e0_s7601.log").read_text()[-2000:]
-    got = json.loads((out / "trained/e0_s7601.json").read_text())
+    assert codes == [0, 0], said.err + (out / "train_e1_s7601.log").read_text()[-2000:]
+    got = json.loads((out / "trained/e1_s7601.json").read_text())
     assert Path(got["policy"]).name == "policy_4.pt" and got["policy_sha256"] in said.out and "history starts" in said.out and "reset starts" in said.out
     assert sum(v[2] for v in got["imagined"]["all"].values()) == pytest.approx(3 * 16 * 40 * .02)
+    log = [json.loads(x) for x in (Path(json.loads((out / "trained/e1t20_s7601.json").read_text())["run_dir"]) / "imagination_log.jsonl").read_text().splitlines()]
+    add = lambda c: sum(x[f"{k}_{c}"] for x in log for k in ("history", "reset"))
+    assert add("tilt45") > 0 and add("tilt45") == add("tilt45_falls")           # with the limit nobody goes on after 45 degrees
+    (out / "trained/e5_s7601.json").write_text(json.dumps(dict(got, name="e5_s7601", arm="e5")))
     assert p.main(["tests", "--out", str(out)]) == 0, capsys.readouterr().err
     r = json.loads((out / "tests/list.json").read_text())["recordings"]
-    assert len(r) == 24 == len({x["name"] for x in r}) and {x["use"] for x in r} == {"test"}
-    for w in ("START", "e0_s7601", "e1_s7601"):                             # the same eight seeds for every walker
+    assert len(r) == 32 == len({x["name"] for x in r}) and {x["use"] for x in r} == {"test"}
+    for w in ("START", "e1_s7601", "e1t20_s7601", "e5_s7601"):                      # the same eight seeds for every walker
         assert [(x["floor"], x["seed"]) for x in r if x["walker"] == w] == list(p.RECORDINGS)
     assert r[0]["versions"][0]["checkpoint"] == str(start) and [s for f, s in p.RECORDINGS if f == "x1.0"] == [7425, 7426, 7427, 7428]
     f = Path(got["run_dir"]) / "run_args.json"
@@ -254,8 +259,8 @@ def test_own_falls_is_the_model_half_of_the_known_test(data, tmp_path, monkeypat
     monkeypatch.setattr(p, "RECORDINGS", (("x0.30", 7361), ("x0.30", 7362), ("x1.0", 7365)))
     for s in (7361, 7362):
         r = toy("go2_branch_record.py", "--mode", "level", "--friction-scale", .3, "--num_envs", 24, "--num_steps", 700, "--cmd_resample_s", 10, "--seed", s, "--checkpoint", w,
-                "--out", out / f"tests/e0_s7601_x0.30_seed{s}")
-        f = out / f"tests/e0_s7601_x0.30_seed{s}/trace.npz"
+                "--out", out / f"tests/e1_s7601_x0.30_seed{s}")
+        f = out / f"tests/e1_s7601_x0.30_seed{s}/trace.npz"
         assert f.is_file(), r.stdout[-1500:] + r.stderr[-2500:]
         with np.load(f) as z:                                                   # the toy's noise -> the task's noise, as in test_go2_start_own_falls.py
             d = {k: z[k] for k in z.files}
@@ -267,11 +272,11 @@ def test_own_falls_is_the_model_half_of_the_known_test(data, tmp_path, monkeypat
         d["policy_observation"][..., 36:48] = d["previous_action"]
         d["action"] = d["policy_observation"] @ torch.load(w, weights_only=False)["model_state_dict"]["actor.0.weight"].numpy().T
         np.savez(f, **d)
-        (out / f"tests/e0_s7601_x0.30_seed{s}/summary.json").write_text("{}")
-    for n in ("e0_s7601", "e1_s7601"):                                      # arm 2 has no recording: said, and the other one still read
+        (out / f"tests/e1_s7601_x0.30_seed{s}/summary.json").write_text("{}")
+    for n in ("e1_s7601", "e1t20_s7601"):                                      # arm 2 has no recording: said, and the other one still read
         (out / f"trained/{n}.json").write_text(json.dumps(dict(policy=str(w), policy_sha256=p.sha256(w), model=str(data / "wm.pt"))))
     (out / "practice.json").write_text(json.dumps(dict(walkers={})))
     assert p.main(["own", "--out", str(out), "--norm", str(data / "t16/go2_norm.npz"), "--tools", TOOLS]) == 0
     r = json.loads((out / "own_falls.json").read_text())
-    assert r["e0_s7601"]["counts"]["used"] == r["e0_s7601"]["0.5 s before"]["moments"] > 5, capsys.readouterr().out
-    assert 0 <= r["e0_s7601"]["0.5 s before"]["model"]["p"] <= 1 and "no recording" in r["e1_s7601"]["error"]
+    assert r["e1_s7601"]["counts"]["used"] == r["e1_s7601"]["0.5 s before"]["moments"] > 5, capsys.readouterr().out
+    assert 0 <= r["e1_s7601"]["0.5 s before"]["model"]["p"] <= 1 and "no recording" in r["e1t20_s7601"]["error"]

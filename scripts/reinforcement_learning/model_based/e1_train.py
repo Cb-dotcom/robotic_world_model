@@ -20,6 +20,7 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
 --init-policy-optimizer                  T22: also continue that checkpoint's Adam state and learning rate
 --lazy-start-data                        gather the start windows on demand: same batches, far less GPU memory
 --sample-states                          draw each imagined state from the driving head's predicted spread (envs/base.py)
+--imagined-tilt-limit DEG                an imagined episode also ends when the predicted body tilts more than DEG (envs/base.py)
 --record-imagination (p15_train.py)      imagined falls by kind of start, tracking and uncertainty of every update
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
 """
@@ -73,6 +74,7 @@ def main(argv=None):
                      help="A4 D6: share of imagination resets that start from a recorded reset state with zero memory")
     pre.add_argument("--lazy-start-data", action="store_true", help="gather start windows on demand (same batches, less memory)")
     pre.add_argument("--sample-states", action="store_true", help="step C: sample imagined states from the predicted spread")
+    pre.add_argument("--imagined-tilt-limit", type=float, default=None, help="end an imagined episode also above this tilt, degrees")
     pre.add_argument("--max-iterations", type=int, default=None,
                      help="development checks only (A4): stop PPO after this many iterations (default: the recipe's)")
     known, rest = pre.parse_known_args(argv)
@@ -94,6 +96,8 @@ def main(argv=None):
         raise SystemExit("--startup-resets and --startup-share go together")
     if known.startup_share is not None and not (0.0 < known.startup_share <= 1.0):
         raise SystemExit("--startup-share must be in (0, 1]")
+    if known.imagined_tilt_limit is not None and not (0.0 < known.imagined_tilt_limit < 90.0 and "go2_flat" in rest):
+        raise SystemExit("--imagined-tilt-limit must be between 0 and 90 degrees, for go2_flat")
     import train as T
     import p15_train
 
@@ -152,6 +156,10 @@ def main(argv=None):
             from envs.base import BaseEnv
             BaseEnv.sample_states = T.args_cli.sample_states = True
             print("[e1] imagined states are sampled from the driving head's predicted spread", flush=True)
+        if known.imagined_tilt_limit is not None:
+            from envs.base import BaseEnv
+            BaseEnv.tilt_limit_deg = T.args_cli.imagined_tilt_limit = known.imagined_tilt_limit
+            print(f"[e1] an imagined episode also ends above {known.imagined_tilt_limit:g} degrees of tilt", flush=True)
         if known.init_policy_checkpoint is not None:
             import go2_study
             T.args_cli.init_policy_checkpoint = str(known.init_policy_checkpoint.resolve())

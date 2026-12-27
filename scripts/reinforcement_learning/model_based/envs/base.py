@@ -1,3 +1,5 @@
+import math
+
 import torch
 from tensordict import TensorDict
 
@@ -16,6 +18,8 @@ class BaseEnv:
     # Gaussian (mean + spread * noise) instead of its mean. Useful only with a model whose spread was trained as one
     # (go2_t16_horizon_pilot.py --state-loss gaussian_nll --open-spread). Set it before set_system_dynamics.
     sample_states = False
+    # Practice test 3 (orders 17.31 B4), off by default: an imagined episode also ends when the predicted body tilts more than this many degrees.
+    tilt_limit_deg = None
 
     def __init__(
         self,
@@ -251,6 +255,10 @@ class BaseEnv:
         parsed_extensions = self._parse_extensions(extensions)
         parsed_contacts = self._parse_contacts(contacts)
         self.termination_flags = self._parse_terminations(terminations)
+        if self.tilt_limit_deg is not None:
+            g = parsed_imagination_states["projected_gravity"]
+            over = -g[:, 2] < math.cos(math.radians(self.tilt_limit_deg)) * g.norm(dim=1)
+            self.termination_flags = over if self.termination_flags is None else self.termination_flags | over
         self._compute_imagination_reward_terms(parsed_imagination_states, rollout_action, parsed_extensions, parsed_contacts)
         rewards, dones, extras = self._post_imagination_step()
         command_ids = self._process_command_env_ids()
