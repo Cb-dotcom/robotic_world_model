@@ -426,3 +426,34 @@ def test_workstation_ends_itself_when_t37_trains(stand):
     finally:
         j.kill(); j.wait()
     assert p.returncode == 3 and "T37 trains" in text
+
+
+def test_queue_twin_b_and_its_second_start(stand):
+    only(stand, "workstation")
+    def queue(**k):                                                    # go2_queue.sh starts its job in a group of its own
+        return subprocess.Popen(["bash", str(stand.script), "queue"], env=stand.env(**k), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    p = queue()
+    assert "for go2_queue.sh only" in p.communicate(timeout=60)[0] and p.returncode == 2
+    log = stand.t37.parent / "queue.log"
+    log.write_text("x [t32] waiting for 8 GiB GPU before eval_spawn/x\n")
+    p = queue(QUEUE_JOB="twin_B", SLOW="0.3")
+    time.sleep(6)
+    assert not stand.trained()                                         # T37 waits for memory: it goes first
+    log.write_text("x [t32 eval] running\n")
+    find = lambda: list((stand.code / "logs/p2").glob("twin_8102_*/fit/state.pt"))
+    for _ in range(1200):
+        time.sleep(0.05)
+        if find():
+            break
+    group = subprocess.run(["/usr/bin/pgrep", "-g", str(p.pid), "-f", "fit_reset_per_head"], capture_output=True, text=True).stdout.split()
+    assert find() and group                                            # the training is in the queue's group: it is ours, and it ends with it
+    os.killpg(p.pid, signal.SIGTERM)
+    p.communicate(timeout=60)
+    time.sleep(1)
+    assert not subprocess.run(["/usr/bin/pgrep", "-g", str(p.pid)], capture_output=True, text=True).stdout
+    p = queue(QUEUE_JOB="twin_B")
+    text = p.communicate(timeout=300)[0]
+    assert p.returncode == 0 and "recipe OK" in text and "D2 PASS" in text and "goes first" not in text, text
+    folder, = (stand.code / "logs/p2").glob("twin_8102_*")
+    assert "RESUMED after update" in (folder / "fit/fit.log").read_text() and not list((stand.code / "logs/p2").glob("twin_8101_*"))
+    assert all(c[c.index("--seed") + 1] == "8102" for c in stand.trained() if "--seed" in c)

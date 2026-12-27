@@ -6,6 +6,8 @@
 # Then, on the processor: the recipe check against H24's record, and H24's own check of 5 December where its recordings exist.
 #   workstation, twin A, seed 8101:  EXPECT=<commit> setsid nohup bash go2_twin.sh workstation "<approval text>" [folder to go on with] > twin.out 2>&1 < /dev/null &
 #   laptop, twin B, seed 8102:       only through night6_twin.sh (hours, memory, lock, commit); it sets END and OUT
+#   workstation, twin B, seed 8102 (17.25 B):  a line of go2_queue.sh with the argument 'queue'. The queue holds the approval and the guards while a step runs,
+#   so a step is a plain child here (the queue ends its whole process group). A second start goes on in the same folder.
 # First 20 updates of step 1 and of step 3 are measured (thrown away); it prints the expected end and refuses if that is after END.
 # Weights, optimizer and random states are saved every 250 updates. The same folder goes on from the last save.
 # Guards of the workstation (17.19 B): T37's folder shows 12 of 12 trainings; 8 GB free before each start; our job ends itself if less than 3 GB is free,
@@ -16,9 +18,14 @@ MACHINE=${1:-} APPROVAL=${2:-} OUT=${3:-${OUT:-}} EXPECT=${EXPECT:-}
 bye() { echo "TWIN EXIT $1 $(date '+%F %H:%M %Z')${OUT:+ -> $OUT}"; exit "$1"; }
 refuse() { echo "TWIN REFUSED: $*"; bye 2; }
 CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd); cd "$CODE" || exit 1
+QUEUED="" SEED=8101
+if [ "$MACHINE" = queue ]; then
+  [ -n "${QUEUE_JOB:-}" ] || refuse "'queue' is for go2_queue.sh only"
+  QUEUED=1 MACHINE=workstation SEED=8102 APPROVAL="in approved.txt of the queue, line $QUEUE_JOB"; OUT=$(compgen -G "$CODE/logs/p2/twin_8102_*" | head -n 1)
+fi
 MB=scripts/reinforcement_learning/model_based AN=$MB/analysis
 case $MACHINE in
-  workstation) SEED=8101 WS=${WS:-/workspace} PY=${PY:-/isaac-sim/python.sh} MIN_FREE=8192 TICK=${TICK:-5}
+  workstation) WS=${WS:-/workspace} PY=${PY:-/isaac-sim/python.sh} MIN_FREE=8192 TICK=${TICK:-5}
     UP=$WS/Uncertainty-Aware-Robotic-World-Model-Go2/upstream; RSL=$UP/rsl_rl_rwm P2=$UP/robotic_world_model/logs/p2; DATA=$P2/t16_1203/prepare/data BASE=$CODE/logs/p2 COOL=0
     END=$(( $(date +%s) + ${MAX:-57600} ));;                                                # 16 hours, only against a job that never ends
   laptop) SEED=8102 ROOT=${ROOT:-/mnt/UbuntuData/go2_sprint} PY=${PY:-$HOME/miniforge3/envs/env_isaaclab_src/bin/python} MIN_FREE=6144 TICK=${TICK:-10}
@@ -52,6 +59,7 @@ jobs_() {   # T37TRAIN: a training of T37. OTHER: any other project job that is 
   done
 }
 t37_done() { local d; for d in "$WS"/wt/t37/logs/p2/t37_replication_*/; do [ "$(ls "$d"train/*.json 2>/dev/null | wc -l)" != 12 ] || return 0; done; return 1; }
+t37_waits() { local f; for f in $(find "$WS"/wt/t37/logs/p2/t37_replication_*/queue.log -mmin -6 2>/dev/null); do ! tail -n 1 "$f" | grep -q 'waiting for .*GPU' || return 0; done; return 1; }   # it writes every 5 minutes while it waits
 hot=0
 trouble() {   # why the running step must end, or nothing
   WHY=""; [ "$(date +%s)" -lt "$END" ] || WHY="end time"
@@ -69,6 +77,7 @@ stopped() { echo "TWIN STOPPED: $*. The saved updates are kept; start again with
 halt() { [ -n "$TRAINED" ] || refuse "$*"; stopped "$*"; }
 ready() {   # before every start: refuse at once for T37 or the end time, wait for memory and for another job of ours
   local i f r
+  while [ -n "$QUEUED" ] && t37_waits; do echo "$(date +%H:%M) T37 waits for memory and goes first"; sleep "${WAIT:-60}"; done
   for ((i = 0; ; i++)); do
     trouble; [[ $WHY != "end time" && $WHY != charger* && $WHY != "T37 trains"* ]] || halt "$WHY"
     [ "$MACHINE" = laptop ] || t37_done || halt "T37's folder does not show 12 of 12 trainings"
@@ -84,6 +93,7 @@ ready() {   # before every start: refuse at once for T37 or the end time, wait f
 }
 step() {   # step LOG command...: one GPU process under the guards
   local log=$1; shift; ready; hot=0
+  if [ -n "$QUEUED" ]; then CUDA_VISIBLE_DEVICES=0 "$@" >> "$log" 2>&1 8>&- 9>&- && return; tail -n 8 "$log" | cut -c1-300; return 1; fi
   CUDA_VISIBLE_DEVICES=0 setsid "$@" >> "$log" 2>&1 8>&- 9>&- & P=$!
   while kill -0 $P 2>/dev/null; do
     sleep "$TICK"; kill -0 $P 2>/dev/null || break
