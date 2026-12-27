@@ -75,6 +75,35 @@ def test_the_cut_gives_the_numbers_of_the_whole_recordings(made, pool, monkeypat
     assert "e1 minus H24: 7601 +0.00, 7602 +0.00, 7603 +0.00 -> " in text and "does not count" in text and json.loads((made / "r.json").read_text())["usable"]["ON1"] >= 10
 
 
+def test_extra_readings(made, pool, monkeypatch, capsys):  # noqa: F811
+    assert cut(made) == 0
+    monkeypatch.setattr(sc.p3, "H24_SHA", P.sha256(pool / "init.pt"))
+    go = lambda *cuts, out="x.json", pt="init.pt": sc.main(["extra", *sum((["--cut", str(made / c)] for c in cuts), []), "--h24", str(pool / pt), "--norm", str(pool / "norm.npz"), "--out", str(made / out)])
+    capsys.readouterr()
+    assert go("cut.npz") == 0
+    text, r = capsys.readouterr().out, json.loads((made / "x.json").read_text())
+    on = r["walkers"]["ON1"]                                                         # 10 robots x 2 recordings x 2 of the 3 points of a recovery lie on the way up
+    assert 0 <= on["hidden"] <= 1 and on["near"] == 40 and on["spread_top"] >= on["spread_start"] > 0 < on["calm_start"] and "without nan (0)" in text
+    meta, data, _, _ = sc.load(made / "cut.npz")                                      # the start row's spread is the one PPO is given
+    import torch
+    import go2_c0_check as c0
+    import go2_g0_replay as rp
+    sd, _, norm, _ = rp.load_model(str(pool / "init.pt"), str(pool / "norm.npz"), "cpu")
+    x, n = data["ON1"]["fall"], lambda v, k: ((v - norm[f"{k}_mean"]) / norm[f"{k}_std"]).astype(np.float32)
+    sd.reset()
+    with torch.no_grad():
+        u = c0.ppo_spread(rp.all_heads(sd, torch.from_numpy(n(x["S"], "state")), torch.from_numpy(n(x["A"][:, :32], "action")))[0])
+    assert float(np.median(u)) == pytest.approx(on["spread_start"], rel=1e-3)
+    assert go("cut.npz") == 1 and go("cut.npz", "cut.npz", out="y.json") == 1 and "in both cuts" in capsys.readouterr().out
+
+
+def test_cousins_are_counted_apart(made, monkeypatch, capsys):
+    a = ["cut", "--kind", "cousins", "--sisters", str(made / "one"), str(made / "two"), "--out", str(made / "c.npz")]
+    assert sc.main(a) == 1 and "6 of 3 expected" in capsys.readouterr().out
+    monkeypatch.setitem(sc.KINDS, "cousins", (2, 4, sc.KINDS["cousins"][2]))
+    assert sc.main(a) == 0 and "COUSINS CUT OK" in capsys.readouterr().out and sc.load(made / "c.npz")[0]["use"].startswith("READ ONLY")
+
+
 def test_limits_and_what_must_stop_it(made, monkeypatch, capsys):
     monkeypatch.setattr(sc, "PIECES", 20)
     monkeypatch.setattr(sc, "CALM", 7)
@@ -137,3 +166,7 @@ def test_job(tmp_path):
     assert run()[0] == 0 and git(far, "rev-parse", "approvals") == head and git(r, "status", "--porcelain") == ""
     calls = (tmp_path / "calls").read_text().splitlines()
     assert len(calls) == 1 and calls[0].startswith("|") and "sisters_rec_2 " in calls[0] and "sisters_rec_1" not in calls[0] and "sisters_rec_more --out" in calls[0]
+    x = subprocess.run(["bash", str(mb / "go2_sisters_cut.sh"), "cousins"], env={**os.environ, "WS": str(ws), "PY": str(py), "QUEUE_JOB": "x"}, capture_output=True, text=True, timeout=60)
+    last = (tmp_path / "calls").read_text().splitlines()[-1]
+    assert x.returncode == 0 and "COUSINS SENT" in x.stdout and "--kind cousins" in last and "w4_cousins/recordings --out" in last and "sisters_rec" not in last
+    assert "approvals/cousins_cut_1227/cousins_cut.npz" in git(far, "ls-tree", "-r", "--name-only", "approvals") and "approvals/sisters_cut_1227/sisters_cut.npz" in git(far, "ls-tree", "-r", "--name-only", "approvals")
