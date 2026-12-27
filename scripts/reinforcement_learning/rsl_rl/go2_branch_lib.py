@@ -188,9 +188,9 @@ def fixed_commands(term):
     term._resample_command = resample
 
 
-def command_ramp(term, rate, dt):
+def command_ramp(term, rate, dt, from_start=False):
     """The forward and sideways command moves to its new value by at most `rate` m/s in each second (length of the change in the plane). The start command of
-    an episode comes at once, the turn command is untouched. Draws nothing: the same seed asks for the same commands until the first difference in the walk."""
+    an episode comes at once, or with from_start it begins at zero too (orders 17.41); the turn command is untouched. Draws nothing: the same seed asks for the same commands until the first difference in the walk."""
     import torch
     goal, given = term.vel_command_b[:, :2].clone(), term.vel_command_b[:, :2].clone()
     resample, update = term._resample_command, term._update_command
@@ -201,7 +201,9 @@ def command_ramp(term, rate, dt):
         first = torch.zeros(len(goal), dtype=torch.bool, device=goal.device)
         first[env_ids] = True
         first &= term.command_counter == 0                                      # a reset: IsaacLab sets the counter to 0 before it draws
-        given[first] = torch.where(term.is_standing_env[first, None], 0.0, goal[first])
+        given[first] = 0.0 if from_start else torch.where(term.is_standing_env[first, None], 0.0, goal[first])
+        if from_start:                                                          # the very first observation is taken before any update
+            term.vel_command_b[first, :2] = 0.0
 
     def _update():
         update()

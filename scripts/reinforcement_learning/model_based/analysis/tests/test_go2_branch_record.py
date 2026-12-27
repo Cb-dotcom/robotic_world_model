@@ -134,6 +134,25 @@ def test_command_ramp(tmp_path):
 
 
 @needs_isaaclab
+def test_command_ramp_from_start(tmp_path):
+    run, r = toy(tmp_path / "a", "--mode", "level", "--cmd_resample_s", "4", "--command-ramp", "2", "--ramp-from-start")
+    assert r and r["complete"], run.stderr[-3000:]
+    refused, _ = toy(tmp_path / "b", "--mode", "level", "--ramp-from-start")
+    assert refused.returncode == 2 and "needs --command-ramp" in refused.stderr
+    with np.load(tmp_path / "a" / "trace.npz") as f:
+        z = {k: f[k] for k in f.files}
+    m = json.loads(str(z["metadata"]))
+    assert m["command_ramp_m_s2"] == 2 and m["command_ramp_from_start"] is True
+    given, asked, done = z["command"][..., :2].astype(float), z["sim_asked_command"].astype(float), z["done"]
+    speed = np.linalg.norm(given, axis=-1)
+    assert speed[0].max() == 0 and np.linalg.norm(np.diff(given, axis=0), axis=-1)[~done[:-1]].max() == pytest.approx(0.04, abs=1e-5)
+    k, e = np.nonzero(done[:-1])
+    assert len(k) and speed[k + 1, e].max() <= 0.04 + 1e-5 and np.linalg.norm(asked[k + 1, e], axis=-1).max() > 0.5      # after a reset: asked at once, given from zero
+    far = [(t, n) for t, n in zip(k + 1, e) if t + 80 < len(done) and not done[t:t + 80, n].any()]
+    assert far and all(np.allclose(given[t + 75, n], asked[t + 75, n], atol=1e-5) for t, n in far)
+
+
+@needs_isaaclab
 def test_level_with_side_load_and_command_list(tmp_path):
     _, plain = toy(tmp_path / "a", "--mode", "level", "--command-list", "--cmd_resample_s", "2")
     _, loaded = toy(tmp_path / "b", "--mode", "level", "--command-list", "--cmd_resample_s", "2", "--side-load-kg", "2")
