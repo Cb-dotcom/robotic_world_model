@@ -12,7 +12,7 @@ READING     kept = go2_own_data_read.py; the mean over the sisters with 10 usabl
             an arm minus H24:            +0.20 or more in 3 of 3 seeds = the repair also reaches the sisters; under +0.05 in the mean = it does not;
                                          otherwise, or H24 at 0.80 or more = not decided
             e5 minus e1, e1 minus e0:    +0.10 or more in 3 of 3 seeds = more on the sisters, too; under +0.05 in the mean = not more; otherwise not decided
-            Recovery error and calm test: printed, no vote.
+            Recovery error, calm test and kept 3 rows before the fall (the same start row, 15 own steps; orders 17.29): printed, no vote.
 Exit: 0 done, 1 a rule failed or an error.
 """
 import argparse
@@ -34,6 +34,7 @@ need = P.need
 SISTERS, RECORDINGS, ROWS, PIECES, CALM, SEED, MAX_BYTES = 6, 36, 100, 150, 256, 1227, 30_000_000
 SEEDS, USABLE, REACH, MORE, LITTLE, FULL = ("7601", "7602", "7603"), 10, 0.20, 0.10, 0.05, 0.80
 PAIRS = (("e5", "e1"), ("e1", "e0"))
+LATE, STEPS = 3, 15
 
 
 def find(bases):
@@ -98,23 +99,34 @@ def cut(a):
 
 
 def load(path):
-    """meta, {sister: packed pieces of go2_own_data_read}, {sister: (S, A) of the calm moments}"""
+    """meta, {sister: packed pieces of go2_own_data_read}, {sister: (S, A) of the calm moments}, {sister: the falls 3 rows before the end}"""
     with np.load(path, allow_pickle=False) as f:
         z = {k: f[k] for k in f.files}
-    meta, data, calm = json.loads(str(z["meta"])), {}, {}
+    meta, data, calm, late = json.loads(str(z["meta"])), {}, {}, {}
     zs, as_ = np.split(z["fall_Z"], np.cumsum(z["fall_rows"] + 1)[:-1]), np.split(z["fall_A"], np.cumsum(z["fall_rows"])[:-1])
     for w in meta["count"]:
-        d = R.Set()
+        d, end = R.Set(), []
         for v, e, Z, A in zip(z["fall_walker"], z["fall_episode"], zs, as_):
             if v == w:
                 d.add([(Z[:-1], A, Z[1:], True)], "x", ("fall",))
                 d.x["fall"][-1] = (*d.x["fall"][-1][:3], str(e))
+                j = len(A) - LATE - STEPS                                               # the last recorded row, as for kept
+                end.append((Z[j - R.H + 1:j + 1], A[j - R.H + 1:j + STEPS], Z[len(A) - LATE]))
         m = z["rec_walker"] == w
         d.x["recovery"] = list(zip(z["rec_S"][m], z["rec_A"][m], z["rec_T"][m], z["rec_episode"][m]))
         data[w], m = d.pack(), z["calm_walker"] == w
         calm[w] = z["calm_S"][m], z["calm_A"][m]
+        if end:
+            late[w] = dict(zip("SAT", map(np.stack, zip(*end))), w=data[w]["fall"]["w"])
         need(len(data[w].get("fall", {}).get("S", ())) == meta["count"][w]["usable_falls"], f"{w}: other falls than counted")
-    return meta, data, calm
+    return meta, data, calm, late
+
+
+def kept_late(sd, norm, x):
+    """kept with the same start row, followed for 15 own steps to 3 rows before the fall [1 + resamples]"""
+    before = up.tilt(x["S"][:, -1])
+    t = up.tilt(up.roll(sd, norm, x["S"], x["A"], STEPS)[:, :, -1])
+    return (x["w"] @ (t.mean(0) - before)) / (x["w"] @ (up.tilt(x["T"]) - before))
 
 
 def reading(kept, usable):
@@ -147,18 +159,22 @@ def read(a):
     paths, out = dict(x.split("=", 1) for x in a.model), Path(a.out)
     need("H24" in paths and not out.exists(), f"H24 is needed, and {out} must be new")
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 1)))
-    meta, data, calm = load(a.cut)
+    meta, data, calm, late = load(a.cut)
     S, C = {}, {}
     for n, path in paths.items():
         sd, hist, norm, _ = rp.load_model(path, a.norm, "cpu")
         need(hist == R.H, f"{path}: history {hist}")
         S[n] = {w: R.score(sd, norm, d) for w, d in data.items()}
+        for w, x in late.items():
+            S[n][w]["kept_late"] = kept_late(sd, norm, x)
         C[n] = {w: float((fc.replay(sd, norm, *c) > 45).mean()) for w, c in calm.items()}
     iv = lambda v: "{:.2f} [{:.2f}, {:.2f}]".format(v[0], *np.nanpercentile(v[1:], [2.5, 97.5]))
     usable = {w: c["usable_falls"] for w, c in meta["count"].items()}
     T = [f"START'S SISTERS, TEST ONLY, in no training data. x0.30. Cut {P.sha256(a.cut)[:12]}", "usable falls: " + ", ".join(f"{w} {n}" + ("" if n >= USABLE else " (does not count)") for w, n in usable.items()),
          "KEPT, 8 own steps up to 10 rows before the fall [95 %, whole episodes]: model | " + " | ".join(data)]
     T += [f"  {n} {P.sha256(paths[n])[:12]} | " + " | ".join(iv(x["kept"]) if "kept" in x else "none" for x in s.values()) for n, s in S.items()]
+    T.append("KEPT, 3 ROWS BEFORE THE FALL, 15 own steps from the same start row (a hint, no vote)")
+    T += [f"  {n} | " + " | ".join(iv(x["kept_late"]) if "kept_late" in x else "none" for x in s.values()) for n, s in S.items()]
     T.append("RECOVERY, tilt error after 8 own steps (deg)")
     T += [f"  {n} | " + " | ".join(iv(x["recovery"]) if "recovery" in x else "none" for x in s.values()) for n, s in S.items()]
     T.append("CALM TEST, share in which the model passes 45 degrees, % (simulator 0; * = more than H24 + 5 points)")

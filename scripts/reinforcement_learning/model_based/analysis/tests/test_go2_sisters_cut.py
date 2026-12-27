@@ -56,14 +56,17 @@ def test_the_cut_gives_the_numbers_of_the_whole_recordings(made, pool, monkeypat
     monkeypatch.setattr(sc, "PIECES", 10 ** 6)                                    # without the cap the recoveries are the same, too
     assert cut(made) == 0, capsys.readouterr().out
     sd, _, norm, _ = rp.load_model(str(pool / "init.pt"), str(pool / "norm.npz"), "cpu")
-    meta, data, calm = sc.load(made / "cut.npz")
+    meta, data, calm, late = sc.load(made / "cut.npz")
     for w in NAMES:
-        whole = sc.R.Set()
+        whole, ends = sc.R.Set(), []
         for tag, v, x in sorted(sc.find([made / "one", made / "two"])):
             if v == w:
+                ends += [N[len(N) - 1 - sc.LATE] for S, A, N, fall in sc.up.episodes(x["path"]) if fall and len(S) >= 52]
                 whole.add(sc.up.episodes(x["path"]), tag, ("fall", "recovery"))
         a, b = sc.R.score(sd, norm, whole.pack()), sc.R.score(sd, norm, data[w])
         assert set(a) == set(b) == {"kept", "recovery"} and meta["count"][w]["recovery_pieces"] == 60 and all(np.allclose(a[k], b[k], rtol=1e-5, equal_nan=True) for k in a)
+        assert np.array_equal(late[w]["T"], ends) and late[w]["S"].shape[1:] == (32, 45) and late[w]["A"].shape[1:] == (46, 12)
+        assert np.array_equal(late[w]["S"], data[w]["fall"]["S"]) and np.isfinite(sc.kept_late(sd, norm, late[w])).any()
         assert calm[w][0].shape == (40, 32, 45) and calm[w][1].shape == (40, 81, 12) and meta["count"][w]["calm"] == 40
     assert meta["use"].startswith("TEST ONLY") and {r["seed"] for r in meta["recordings"].values()} == {100, 101, 110, 111}
     args = ["read", "--cut", str(made / "cut.npz"), "--norm", str(pool / "norm.npz"), "--out", str(made / "r.json")]
