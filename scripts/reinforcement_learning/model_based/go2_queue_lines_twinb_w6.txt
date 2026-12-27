@@ -1,0 +1,11 @@
+# Twin B and W6 on the workstation (orders 17.25 B), added with go2_queue.sh add after W2b.
+twin_B | - | 8192 | 960 | aa6bf821f581 | wt/twins-ws/scripts/reinforcement_learning/model_based/go2_twin.sh | queue
+w6_start | - | 8192 | 180 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | start_rec
+w6_pools | w6_start,w4_recordings | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | pools
+w6a_7621 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6a 7621
+w6b_7621 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6b 7621
+w6a_7622 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6a 7622
+w6b_7622 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6b 7622
+w6a_7623 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6a 7623
+w6b_7623 | w6_pools | 8192 | 240 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | fit w6b 7623
+w6_read | w2_more_rec,w6a_7621,w6b_7621,w6a_7622,w6b_7622,w6a_7623,w6b_7623 | 8192 | 180 | f475f99045d6 | wt/w6/scripts/reinforcement_learning/model_based/go2_w6_jobs.sh | read
