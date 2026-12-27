@@ -80,7 +80,7 @@ def changes(z, name):
         end = np.flatnonzero(done[t:t + AFTER, e])
         real.append(bool(len(end) and fell[t + end[0], e]))
     r = sm.rows_of(z, [("change", int(e), int(t), 0) for t, e in q], name)
-    return {k: r[k] for k in ("hist_state", "hist_action", "command")}, np.array(real), np.array([f"{name}/{e}" for _, e in q])
+    return {k: r[k] for k in ("hist_state", "hist_action", "command", "start_row", "env")}, np.array(real), np.array([f"{name}/{e}" for _, e in q])
 
 
 def alone(sd, norm, m, act, L):
