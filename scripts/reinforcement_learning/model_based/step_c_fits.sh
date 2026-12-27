@@ -14,6 +14,7 @@
 #               the new episodes, half of these tilted. The pools are checked first (balance; no recording in training and test).
 #   own2n       own2 with natural drawing: every window counts the same
 #   own25, own50   own2 with 25 % and 50 % of the walkers' own falls, filled up with s2 (orders 17.18 E; go2_own_data_dose.py, OWN=<its folder>)
+#   er, ej, et, es   the live run's arms random, jump, tilt, spread (orders 17.32 C; go2_live_refit.py, OWN=<its folder>): the options of e1
 #   e0, e1, e2, e2b, e3, e4, e5   own-falls family (orders 17.20 D, 17.21 D; go2_own_falls_family.py, OWN=<its folder>): own0's options plus --new-falls,
 #               so in every group the same 5 % of the draws are fall windows of new episodes and 5 % are recovery windows, for any number of falls
 # Run it in the container, from the worktree that holds this file (committed, clean):
@@ -43,7 +44,7 @@ arm() {   # $1 arm -> its options
     4|5)       echo "$mixed --reach-fall --fall-share ${SHARE:-0}";;      # SHARE: read from 3w's record before the fit
     today_eq)  echo "--forecast-groups 24 --startup-forecast 8 --match-target-rows 1,4,8,24";;
     own[012]|own25|own50) echo "$mixed --reach-fall --new-segments ${NEW:-NEW}";;      # NEW: the pool's own list of new episodes
-    e[0-5]|e2b) echo "$mixed --reach-fall --new-segments ${NEW:-NEW} --new-falls 0.05";;
+    e[0-5]|e2b|e[rjts]) echo "$mixed --reach-fall --new-segments ${NEW:-NEW} --new-falls 0.05";;
     own2n)     echo "$mixed --reach-fall";;
     startup24) echo "--forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall";;
     *) return 1;;
@@ -120,7 +121,7 @@ PYIN
 done
 if [[ " $ARMS" == *" own"* || " $ARMS" == *" e"* ]]; then
   [ -n "${OWN:-}" ] || die "give OWN, the folder of go2_own_data_pool.py"
-  CHECK=go2_own_data_pool.py; [ ! -f "$OWN/dose.json" ] || CHECK=go2_own_data_dose.py; [ ! -f "$OWN/family.json" ] || CHECK=go2_own_falls_family.py
+  CHECK=go2_own_data_pool.py; [ ! -f "$OWN/dose.json" ] || CHECK=go2_own_data_dose.py; [ ! -f "$OWN/family.json" ] || CHECK=go2_own_falls_family.py; [ ! -f "$OWN/live.json" ] || CHECK=go2_live_refit.py
   CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/$CHECK" check --out "$OWN" || die "the own-data pools are not as planned"
 fi
 if [[ " $ARMS " == *" 4 "* && " $ARMS " == *" 5 "* ]]; then
@@ -176,7 +177,7 @@ SAME = ("script_sha256", "init_sha256", "norm_sha256", "aux_sha256", "lr", "max_
         "match_target_rows", "new_falls", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
 OTHER_POOL = {"startup_minibatches", "startup_sha256", "startup_segments_sha256", "event_weight", "fall_share", "reach_fall"}
 MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
-       "own0": set(), "own1": set(), "own2": set(), "own25": set(), "own50": set(), **{f"e{k}": set() for k in (0, 1, 2, "2b", 3, 4, 5)}, "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
+       "own0": set(), "own1": set(), "own2": set(), "own25": set(), "own50": set(), **{f"e{k}": set() for k in (0, 1, 2, "2b", 3, 4, 5, "r", "j", "t", "s")}, "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
 print("per step length 1 / 4 / 8 / 24 / startup")
 for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
     p, tag = json.load(open(f)), os.path.basename(os.path.dirname(f))
