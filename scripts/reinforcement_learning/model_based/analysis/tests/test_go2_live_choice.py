@@ -26,14 +26,34 @@ def test_times_list_and_choice():
         c, log = run(arm)
         assert {a for x in log for a in x["age"]} == set(G.TIMES) and c.made == 39 * 6 + 1 + 4             # 39 robots: 5, and 1 in the next episode; robot 0: 1 before its reset, 4 after it
         for x in log:
-            for o, n, s, d in zip(x["old"], x["next"], x[arm], x["random"]):
-                ok = np.flatnonzero(G.ALLOWED[o])
-                assert n in ok and s[n] == max(s[j] for j in ok) and d[n] == max(d[j] for j in ok if s[j] == s[n])
-                assert all((x["tilt"][x["next"].index(n)][j] >= 0) == G.ALLOWED[x["old"][x["next"].index(n)]][j] for j in range(12))
+            for o, n, s, d, u, t in zip(x["old"], x["next"], x[arm], x["random"], x["luck"], x["tilt"]):
+                ok = np.flatnonzero(G.ALLOWED[o]).tolist()
+                best = sorted(ok, key=lambda j: (s[j], d[j]), reverse=True)
+                assert n == best[0 if arm == "random" else int(3 * u)] and [j for j in range(12) if t[j] >= 0] == ok
         first[arm] = log[0]
     assert all(first[a]["old"] == first["random"]["old"] and first[a]["random"] == first["random"]["random"] for a in G.ARMS)   # same start, same draws
     assert len({tuple(first[a]["next"]) for a in G.ARMS}) == 4
     assert run("tilt", shift=5.0)[1][0]["next"] == first["tilt"]["next"]
+
+
+def test_three_highest_give_the_jump_arm_more_kinds_of_command():
+    pairs = {}
+    for arm in ("random", "jump"):
+        _, log = run(arm, N=96, T=2000)
+        pairs[arm] = {(o, n) for x in log for o, n in zip(x["old"], x["next"])}
+    assert 40 <= len(pairs["jump"]) <= 46 and len(pairs["random"]) > 85
+
+
+def test_the_gpu_stays_visible(model):  # noqa: F811
+    """In a process of its own: the files hide the GPU only when they are imported for the first time. Card 7 does not exist; everything runs on the processor."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = (f"import sys, os; sys.path[:0] = [{str(Path(G.__file__).parent)!r}, {str(Path(G.__file__).parents[1])!r}]; import go2_live_choice as G; "
+            f"G.make_imagine({str(model / 'wm.pt')!r}, {str(model / 'n.npz')!r}, None); print('GPU', os.environ['CUDA_VISIBLE_DEVICES'])")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES="7"))
+    assert "GPU 7" in r.stdout, r.stderr[-2000:]
 
 
 def test_imagined_path_is_the_library_s(model):  # noqa: F811
