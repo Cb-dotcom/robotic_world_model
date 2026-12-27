@@ -96,6 +96,8 @@ def snapshot(base, feet):
                sim_joint_vel=d.joint_vel, sim_joint_vel_target=d.joint_vel_target, sim_torque=d.applied_torque,
                sim_foot_height=d.body_link_pose_w[:, feet[0], 2], sim_episode_length=base.episode_length_buf)
     out.update({f"sim_{k}": getattr(term, k) for k in COMMAND_FIELDS})
+    if hasattr(term, "asked_command"):
+        out["sim_asked_command"] = term.asked_command
     return out
 
 
@@ -208,7 +210,7 @@ def command_ramp(term, rate, dt):
         size = step.norm(dim=1, keepdim=True)
         given.add_(step * torch.clamp(rate * dt / size.clamp_min(1e-9), max=1.0))
         term.vel_command_b[:, :2] = given
-    term._resample_command, term._update_command = _resample, _update
+    term._resample_command, term._update_command, term.asked_command = _resample, _update, goal      # asked_command: written into every recording by snapshot()
 
 
 # ---------------------------------------------------------------- starts and rounds

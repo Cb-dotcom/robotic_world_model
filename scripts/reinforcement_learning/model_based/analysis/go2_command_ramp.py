@@ -5,8 +5,8 @@ moves by at most 2 m/s in a second? No model, no training. CPU only, numbers, no
   go2_command_ramp.py --plain DIR --ramp DIR --out NEW.json      folders with START_x0.30_seed7361 ... 7364/trace.npz
 
 Per seed: falls; falls within 1.5 s and within 3 s after the command asked for a change of 1.2 m/s or more (a ramp needs up to 1.4 s, so 3 s is the fair window);
-mean speed error against the command that the robot was given, and against the one that was ASKED for. Asked = the value at the end of each 10 s command, since the
-ramp is over by then; rows of a command that a reset or the end cut while it was still moving are left out and counted. Row 0 does not count for the largest step: a standing robot gets its 0 one step late there.
+mean speed error against the command that the robot was given, and against the one that was ASKED for. The ramp recording stores the asked command (sim_asked_command).
+Without that field (the known recordings have no ramp) asked = the value at the end of each 10 s command; rows of a command that a reset or the end cut while it was still moving are left out and counted. Row 0 does not count for the largest step: a standing robot gets its 0 one step late there.
 """
 import argparse
 import hashlib
@@ -37,6 +37,8 @@ def asked(z):
 
 def numbers(z):
     goal, known, new = asked(z)
+    if "sim_asked_command" in z:                                                # else a fall during the ramp hides how large the change was
+        goal, known = z["sim_asked_command"].astype(float), np.ones_like(known)
     done, fell = z["done"], z["terminated"] & ~z["time_out"]
     v, given = z["next_state"][..., :2].astype(float), z["command"][..., :2].astype(float)
     size = np.zeros(done.shape)
@@ -61,11 +63,13 @@ def main(argv=None):
         for s in SEEDS:
             f = Path(folder) / f"START_x0.30_seed{s}/trace.npz"
             with np.load(f, allow_pickle=False) as z:
-                m = json.loads(str(z["metadata"]))
-                R[arm][s] = dict(numbers({k: z[k] for k in ("command", "done", "sim_time_left", "terminated", "time_out", "next_state")}), sha256=hashlib.sha256(f.read_bytes()).hexdigest())
+                m, names = json.loads(str(z["metadata"])), z.files
+                R[arm][s] = dict(numbers({k: z[k] for k in ("command", "done", "sim_time_left", "terminated", "time_out", "next_state", "sim_asked_command") if k in z}), sha256=hashlib.sha256(f.read_bytes()).hexdigest())
             if not (m["checkpoint_sha256"].startswith(START) and m["seed"] == s and m["friction_shift"]["factor"] == 0.3 and m["push_enabled"] is False and m["policy_noise"] is True
                     and m["command_resampling_s"] == [10.0, 10.0] and (m["num_envs"], m["num_steps"]) == (256, 2000) and m.get("command_ramp_m_s2") == (2.0 if arm == "ramp" else None)):
                 raise SystemExit(f"COMMAND RAMP: FAIL: {f} is not the planned recording")
+            if arm == "ramp" and "sim_asked_command" not in names:
+                raise SystemExit(f"COMMAND RAMP: FAIL: {f} does not hold the asked command")
     keys = ("falls", "hard_changes", "falls_1_5_s", "falls_3_s", "error_given", "error_asked", "left_out", "largest_step")
     T = ["START on x0.30, the same four seeds; no verdict. arm, seed | falls | commands with a change of 1.2 m/s or more | falls within 1.5 s | within 3 s | "
          "speed error to the given command, m/s | to the asked command | rows left out | largest step of the command, m/s"]

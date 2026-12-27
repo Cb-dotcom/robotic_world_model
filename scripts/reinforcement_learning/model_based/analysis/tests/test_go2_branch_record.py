@@ -126,6 +126,7 @@ def test_command_ramp(tmp_path):
     assert np.array_equal(z["command"][0], y["command"][0])                                  # the start command comes at once
     import go2_command_ramp as ramp
     goal, known, new = ramp.asked(z)
+    assert np.allclose(z["sim_asked_command"][1:][known[1:]], goal[1:][known[1:]], atol=1e-5) and not known.all() and "sim_asked_command" not in y
     far = [(t, n) for t, n in zip(*np.nonzero(new)) if known[t, n] and np.linalg.norm(goal[t, n] - goal[t - 1, n]) > 1 and t + 80 < 800 and not z["done"][t:t + 80, n].any()]
     assert far and all(np.allclose(z["command"][t + 75, n, :2], goal[t, n], atol=1e-5) and np.linalg.norm(z["command"][t + 10, n, :2] - goal[t, n]) > 0.4 for t, n in far)
     e, k = np.nonzero(z["done"][:-1].T)                                                      # after a reset the new command is there at once

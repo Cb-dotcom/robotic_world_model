@@ -25,4 +25,9 @@ def test_numbers():
     assert (n["falls"], n["hard_changes"], n["falls_1_5_s"], n["falls_3_s"]) == (1, 1, 0, 1) and n["left_out"] == 0
     assert n["error_given"] == 0 and n["error_asked"] == pytest.approx(sum(1.6 - .04 * k for k in range(1, 40)) / (2 * T - 1)) and n["largest_step"] == pytest.approx(.5)
     done[600, 0], done[510, 0] = False, True                                    # cut while the command still moves: what was asked is not known
-    assert r.numbers(z)["left_out"] == pytest.approx(10 / 2000)
+    n = r.numbers(z)
+    assert n["left_out"] == pytest.approx(10 / 2000) and (n["hard_changes"], n["falls_1_5_s"]) == (0, 0)       # the hidden fall ...
+    asked = c[..., :2].copy()
+    asked[500:511, 0, 0] = 1.6
+    n = r.numbers(dict(z, sim_asked_command=asked))
+    assert n["left_out"] == 0 and (n["falls"], n["hard_changes"], n["falls_1_5_s"]) == (1, 1, 1)                # ... and with the stored command
