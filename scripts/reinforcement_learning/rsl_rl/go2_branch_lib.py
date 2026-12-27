@@ -186,6 +186,31 @@ def fixed_commands(term):
     term._resample_command = resample
 
 
+def command_ramp(term, rate, dt):
+    """The forward and sideways command moves to its new value by at most `rate` m/s in each second (length of the change in the plane). The start command of
+    an episode comes at once, the turn command is untouched. Draws nothing: the same seed asks for the same commands until the first difference in the walk."""
+    import torch
+    goal, given = term.vel_command_b[:, :2].clone(), term.vel_command_b[:, :2].clone()
+    resample, update = term._resample_command, term._update_command
+
+    def _resample(env_ids):
+        resample(env_ids)
+        goal[env_ids] = term.vel_command_b[env_ids, :2]
+        first = torch.zeros(len(goal), dtype=torch.bool, device=goal.device)
+        first[env_ids] = True
+        first &= term.command_counter == 0                                      # a reset: IsaacLab sets the counter to 0 before it draws
+        given[first] = torch.where(term.is_standing_env[first, None], 0.0, goal[first])
+
+    def _update():
+        update()
+        goal[term.is_standing_env] = 0.0
+        step = goal - given
+        size = step.norm(dim=1, keepdim=True)
+        given.add_(step * torch.clamp(rate * dt / size.clamp_min(1e-9), max=1.0))
+        term.vel_command_b[:, :2] = given
+    term._resample_command, term._update_command = _resample, _update
+
+
 # ---------------------------------------------------------------- starts and rounds
 def falls_of(trace):
     """[(robot, first row of the episode, fall row)], the first fall of every robot, then the second, ..."""

@@ -51,6 +51,7 @@ side_load.add_args(parser)
 parser.add_argument("--moments", type=Path, help="moments: file of go2_moments.py select")
 parser.add_argument("--runs", type=int, default=16, help="moments: runs per start (4 is the fallback)")
 parser.add_argument("--pilot", type=int, nargs="?", const=60, default=0, help="moments: only this many starts (60)")
+parser.add_argument("--command-ramp", type=float, help="level: forward and sideways command change by at most this many m/s per second (orders 17.31 B5)")
 parser.add_argument("--command-list", action="store_true",
                     help="fixed speed commands (forward 0 .30 .45 .60 x turn -.4 0 .4); --cmd_resample_s = time per command")
 opt, rest = parser.parse_known_args()
@@ -66,6 +67,8 @@ try:
         side_load.check_request(opt.side_load_kg, opt.side_load_offset_m)
     if opt.out.exists():
         raise ValueError(f"{opt.out} exists")
+    if opt.command_ramp is not None and (opt.command_ramp <= 0 or opt.mode != ["level"]):
+        raise ValueError("--command-ramp must be above 0 and works only with --mode level: a restored robot would lose its goal")
     if any(a.split("=")[0] == "--task" for a in rest):
         raise ValueError(f"--task is fixed: {TASK}")
     if ("moments" in opt.mode) != bool(opt.moments) or (opt.moments and len(opt.mode) > 1):
@@ -151,6 +154,8 @@ def main(env_cfg, agent_cfg):
         side_load.watch_resets(base)
     if opt.command_list:
         lib.fixed_commands(base.command_manager.get_term("base_velocity"))
+    if opt.command_ramp is not None:
+        lib.command_ramp(base.command_manager.get_term("base_velocity"), opt.command_ramp, float(base.step_dt))
     env = rec.RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     result, lines = dict(complete=False, options={k: str(v) for k, v in vars(opt).items()}), []
     try:
@@ -215,6 +220,7 @@ def main(env_cfg, agent_cfg):
                     step_dt=float(base.step_dt), push_enabled=False, friction_shift=friction,
                     side_load=side_load.report(base) if opt.side_load_kg else None,
                     command_list=lib.COMMANDS if opt.command_list else None,
+                    **({} if opt.command_ramp is None else dict(command_ramp_m_s2=opt.command_ramp)),
                     command_resampling_s=[args.cmd_resample_s, args.cmd_resample_s], checkpoint=str(checkpoint),
                     checkpoint_sha256=rec.sha256(checkpoint),
                     git_commit=subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip(),

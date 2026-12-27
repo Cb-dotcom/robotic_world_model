@@ -113,6 +113,26 @@ def test_existing_preparation_reads_the_branches(full, tmp_path):
 
 
 @needs_isaaclab
+def test_command_ramp(tmp_path):
+    run, r = toy(tmp_path / "a", "--mode", "level", "--cmd_resample_s", "4", "--command-ramp", "2")
+    assert r and r["complete"], run.stderr[-3000:]
+    assert toy(tmp_path / "b", "--mode", "level", "--cmd_resample_s", "4")[1]["complete"]
+    refused, _ = toy(tmp_path / "c", "--mode", "level", "repeat", "--command-ramp", "2")
+    assert refused.returncode == 2 and "only with --mode level" in refused.stderr
+    z, y = ({k: f[k] for k in f.files} for f in (np.load(tmp_path / x / "trace.npz") for x in "ab"))
+    assert json.loads(str(z["metadata"]))["command_ramp_m_s2"] == 2 and "command_ramp_m_s2" not in json.loads(str(y["metadata"]))
+    step = lambda t: np.linalg.norm(np.diff(t["command"][1:, ..., :2].astype(float), axis=0), axis=-1)[~t["done"][1:-1]]      # row 0: a standing robot gets its 0 one step late, in every recording
+    assert step(z).max() == pytest.approx(0.04, abs=1e-5) and step(y).max() > 1             # 2 m/s in a second, steps of 0.02 s
+    assert np.array_equal(z["command"][0], y["command"][0])                                  # the start command comes at once
+    import go2_command_ramp as ramp
+    goal, known, new = ramp.asked(z)
+    far = [(t, n) for t, n in zip(*np.nonzero(new)) if known[t, n] and np.linalg.norm(goal[t, n] - goal[t - 1, n]) > 1 and t + 80 < 800 and not z["done"][t:t + 80, n].any()]
+    assert far and all(np.allclose(z["command"][t + 75, n, :2], goal[t, n], atol=1e-5) and np.linalg.norm(z["command"][t + 10, n, :2] - goal[t, n]) > 0.4 for t, n in far)
+    e, k = np.nonzero(z["done"][:-1].T)                                                      # after a reset the new command is there at once
+    assert len(e) and np.allclose(z["command"][k + 1, e, :2], z["command"][np.minimum(k + 2, 799), e, :2], atol=1e-6)
+
+
+@needs_isaaclab
 def test_level_with_side_load_and_command_list(tmp_path):
     _, plain = toy(tmp_path / "a", "--mode", "level", "--command-list", "--cmd_resample_s", "2")
     _, loaded = toy(tmp_path / "b", "--mode", "level", "--command-list", "--cmd_resample_s", "2", "--side-load-kg", "2")
