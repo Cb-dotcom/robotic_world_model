@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""START's cousins (W4, orders 17.20 E): s2 + 300 updates in H24 with T20's recipe and new seeds, two with the penalty, one without; two recordings of each
+"""TWO LOCKED WALKERS (orders 17.31 B6, RULE-locked-h24-walkers.md) made with the recipe of W4 below. In this branch there is no recording: nobody records, tests or
+reads them before the final repaired model is frozen.
+
+The recipe: START's cousins (W4, orders 17.20 E): s2 + 300 updates in H24 with T20's recipe and new seeds, two with the penalty, one without; two recordings of each
 on x0.30. THESE RECORDINGS ARE FOR TRAINING. CPU only; go2_queue_jobs.sh runs the trainer and the recorder.
 
   plan --ws DIR --out DIR            T20's recipe from its own records: launch.json (hashes of every input, share, updates) and run_args.json of ON2001 and
@@ -7,8 +10,6 @@ on x0.30. THESE RECORDINGS ARE FOR TRAINING. CPU only; go2_queue_jobs.sh runs th
   command --out DIR --name NAME      the trainer's arguments, one line each ('arg ...')
   trained --out DIR --name NAME      checks a finished training as T20's launcher did, and its run_args.json against the T20 walker with the same penalty.
                                      Writes OUT/trained/NAME.json; only then it counts
-  list --out DIR                     recordings/list.json and jobs.txt; written before the first recording
-  summary --out DIR --tag TAG        checks a finished recording (go2_sisters.check) and writes its summary.json
 
 DIFFERENT FROM T20, on purpose: seeds and run numbers; no --t20-trace (it only wrote files); --lazy-start-data (the same batches, 2.1 GB instead of a wait
 for 20 GB; tested in test_go2_zero.py). Everything else in run_args.json must be equal, or the training does not count.
@@ -26,10 +27,8 @@ import go2_sisters as g  # noqa: E402
 from go2_d8_match import flatten  # noqa: E402
 need, sha = g.need, g.sha
 
-USE = "training: may be used to fit models; never a test"
 TWIN = {-1.0: "ON2001", 0.0: "OFF2001"}                                        # the T20 walker with the same penalty
-COUSINS = {"ON8201": (8201, -1.0), "ON8202": (8202, -1.0), "OFF8203": (8203, 0.0)}      # name: (seed and run number, penalty weight)
-RECORDINGS = {f"{t}_r{k + 1}": (t, 8211 + 2 * i + k) for i, t in enumerate(COUSINS) for k in range(2)}
+COUSINS = {"ON8241": (8241, -1.0), "OFF8242": (8242, 0.0)}      # name: (seed and run number, penalty weight)
 UPDATES, SHARE_TOL = 300, 0.05
 FREE = ("created_utc", "run_num", "seed", "git", "args.run_num", "args.seed", "args.lazy_start_data")     # may differ from T20; also args.t20_*
 
@@ -125,32 +124,10 @@ def trained(a):
     print(f"  {a.name}: {sha(policy)[:12]}, recipe equal to T20's {like}, share of reset starts {share:.3f}")
 
 
-def make_list(a):
-    out = Path(a.out)
-    W = {t: load(out / "trained" / f"{t}.json") for t in COUSINS}
-    for t, w in W.items():
-        need(sha(w["policy"]) == w["policy_sha256"], f"{t}: the walker changed since its training")
-    rec = {n: dict(walker=t, recording_seed=s, checkpoint=W[t]["policy"], checkpoint_sha256=W[t]["policy_sha256"], penalty_weight=W[t]["penalty_weight"]) for n, (t, s) in RECORDINGS.items()}
-    x, f = dict(use=USE, friction=g.FRICTION, robots=g.ROBOTS, steps=g.STEPS, walkers=rec), out / "recordings/list.json"
-    if f.exists():
-        need(load(f) == x, "the list changed since the first recording")
-    else:
-        write(f, x)
-    (out / "recordings/jobs.txt").write_text("".join(f"{n} {w['recording_seed']} {w['checkpoint']}\n" for n, w in rec.items()))
-
-
-def summary(a):
-    d = Path(a.out) / "recordings"
-    tr, h = g.check(d / a.tag, load(d / "list.json")["walkers"][a.tag])
-    falls = int((tr["terminated"] & ~tr["time_out"]).sum())
-    write(d / a.tag / "summary.json", dict(tag=a.tag, use=USE, trace_sha256=h, falls=falls, seconds=g.STEPS * g.ROBOTS * 0.02))
-    print(f"  {a.tag}: {falls} falls in {g.STEPS * g.ROBOTS * 0.02 / 60:.0f} robot minutes, trace {h[:12]}, FOR TRAINING")
-
-
 def main(argv=None):
     pa = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = pa.add_subparsers(dest="mode", required=True)
-    modes = dict(plan=(plan, ("ws",)), command=(command, ("name",)), trained=(trained, ("name",)), list=(make_list, ()), summary=(summary, ("tag",)))
+    modes = dict(plan=(plan, ("ws",)), command=(command, ("name",)), trained=(trained, ("name",)))      # no list, no summary: locked
     for mode, (_, names) in modes.items():
         s = sub.add_parser(mode)
         for n in (*names, "out"):

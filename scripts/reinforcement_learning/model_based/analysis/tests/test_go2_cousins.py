@@ -68,9 +68,9 @@ def test_plan_and_command(ws, tmp_path, capsys):
     out = tmp_path / "out"
     out.mkdir()
     assert do(capsys, "plan", "--ws", ws, "--out", out)[0] == 0 == do(capsys, "plan", "--ws", ws, "--out", out)[0]
-    rc, text = do(capsys, "command", "--out", out, "--name", "OFF8203")
+    rc, text = do(capsys, "command", "--out", out, "--name", "OFF8242")
     a = [x[4:] for x in text.splitlines()]
-    assert rc == 0 and a[-5:] == ["paper_warm", "8203", "go2_flat", "--seed", "8203"] and a[a.index("--penalty-weight") + 1] == "0.0" and a[a.index("--startup-share") + 1] == str(SHARE)
+    assert rc == 0 and a[-5:] == ["paper_warm", "8242", "go2_flat", "--seed", "8242"] and a[a.index("--penalty-weight") + 1] == "0.0" and a[a.index("--startup-share") + 1] == str(SHARE)
     assert a[a.index("--max-iterations") + 1] == "300" and Path(a[a.index("--init-policy-checkpoint") + 1]).read_text() == "s2" and "--init-policy-optimizer" not in a
     up = ws / "Uncertainty-Aware-Robotic-World-Model-Go2/upstream/robotic_world_model/logs/p2"
     (up / "e16.npz").write_text("other")
@@ -81,19 +81,21 @@ def test_plan_and_command(ws, tmp_path, capsys):
     assert do(capsys, "plan", "--ws", ws, "--out", out)[0] == 2
 
 
-def test_seeds_are_new_and_not_those_of_the_orders():
-    taken = {*range(7301, 7367), *range(7601, 7614), 8101, 8102, *range(5201, 5214), 1000, 2001, 2002, 2003}
-    mine = [*[s for s, _ in c.COUSINS.values()], *[s for _, s in c.RECORDINGS.values()], *range(8221, 8227)]
-    assert not taken & set(mine) and len(set(mine)) == len(mine) == 15 and sorted(w for _, w in c.COUSINS.values()) == [-1.0, -1.0, 0.0]
+def test_two_new_seeds_and_no_recording(ws, tmp_path, capsys):
+    taken = {*range(7301, 7367), *range(7601, 7624), 8101, 8102, *range(8201, 8240), *range(5201, 5214), 1000, 2001, 2002, 2003}
+    assert c.COUSINS == {"ON8241": (8241, -1.0), "OFF8242": (8242, 0.0)} and not taken & {s for s, _ in c.COUSINS.values()}
+    for mode in ("list", "summary"):
+        with pytest.raises(SystemExit):
+            c.main([mode, "--out", str(tmp_path)])
 
 
-def test_trained_then_the_list(ws, tmp_path, capsys):
+def test_trained(ws, tmp_path, capsys):
     out = tmp_path / "out"
     out.mkdir()
     do(capsys, "plan", "--ws", ws, "--out", out)
     t = lambda n: do(capsys, "trained", "--out", out, "--name", n)
-    assert "not trained yet" in t("ON8201")[1]
-    run = finish(out, "ON8201")
+    assert "not trained yet" in t("ON8241")[1]
+    run = finish(out, "ON8241")
     ra = run / "run_args.json"
     good = ra.read_text()
     for change, why in ((lambda x: x["resolved_config"]["policy_training_config"].update(max_iterations=299), "max_iterations"), (lambda x: x["args"].update(new=1), "args.new"),
@@ -102,27 +104,18 @@ def test_trained_then_the_list(ws, tmp_path, capsys):
         x = json.loads(good)
         change(x)
         ra.write_text(json.dumps(x))
-        rc, text = t("ON8201")
+        rc, text = t("ON8241")
         assert rc == 2 and why in text, text
     ra.write_text(good)
-    log = out / "train/ON8201.log"
+    log = out / "train/ON8241.log"
     keep = log.read_text()
     for a, b in (("new optimizer", "saved optimizer"), ("weight = -1.0", "weight = 0.0"), ("fraction: 0.39", "fraction: 0.2"), ("Learning iteration 4100/", "x")):
         log.write_text(keep.replace(a, b))
-        assert t("ON8201")[0] == 2, a
+        assert t("ON8241")[0] == 2, a
     log.write_text(keep)
-    assert t("ON8201")[0] == 0 == t("ON8201")[0]
-    (out / "recordings").mkdir()
-    assert do(capsys, "list", "--out", out)[0] == 1                            # two cousins are missing
-    finish(out, "ON8202")
-    finish(out, "OFF8203")
-    assert t("ON8202")[0] == 0 == t("OFF8203")[0] == do(capsys, "list", "--out", out)[0]
-    x = json.loads((out / "recordings/list.json").read_text())
-    assert x["use"].startswith("training") and {n: w["recording_seed"] for n, w in x["walkers"].items()} == {
-        "ON8201_r1": 8211, "ON8201_r2": 8212, "ON8202_r1": 8213, "ON8202_r2": 8214, "OFF8203_r1": 8215, "OFF8203_r2": 8216}
-    assert len((out / "recordings/jobs.txt").read_text().splitlines()) == 6
+    assert t("ON8241")[0] == 0 == t("ON8241")[0]
     (run / "policy_4298.pt").write_text("other")
-    assert do(capsys, "list", "--out", out)[0] == 2 and t("ON8201")[0] == 2
+    assert t("ON8241")[0] == 2
 
 
 def test_the_recipe_is_t20s_own_code_bit_by_bit(data, tmp_path):  # noqa: F811

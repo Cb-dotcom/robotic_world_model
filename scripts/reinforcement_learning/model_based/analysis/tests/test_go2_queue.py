@@ -252,10 +252,9 @@ def test_hourly_line(make):
 
 
 # ----------------------------------------------------------------------------------------------- the real list and the real job script
-def test_the_list_names_the_job_script_as_it_is():
-    rows = [[y.strip() for y in x.split("|")] for x in (MB / "go2_queue_list.txt").read_text().splitlines() if x[0] != "#"]
-    assert [r[0] for r in rows] == ["w2_restore", "w2_sisters", "w4_ON8201", "w4_ON8202", "w4_OFF8203", "w4_recordings", "w6_later"]
-    assert {r[4] for r in rows[:-1]} == {sha(MB / "go2_queue_jobs.sh")[:12]} and rows[-1][4] == "-" and all(int(r[2]) >= 8192 for r in rows)
+def test_the_lines_name_the_job_script_as_it_is():
+    rows = [[y.strip() for y in x.split("|")] for x in (MB / "go2_queue_lines_locked.txt").read_text().splitlines() if x[0] != "#"]
+    assert [r[0] for r in rows] == ["cousins_cut", "locked_ON8241", "locked_OFF8242"] and {r[4] for r in rows[1:]} == {sha(MB / "go2_queue_jobs.sh")[:12]}
 
 
 STUB = r'''#!/bin/bash
@@ -273,7 +272,7 @@ case "$1 $2" in
   *cousins.py*plan) echo {} > "$O/plan.json";;
   *cousins.py*command) for i in $(seq 12); do echo "arg a$i"; done;;
   *cousins.py*trained) N=$(get --name "$@"); [ -f "$O/train/$N.log" ] && grep -q finished "$O/train/$N.log";;
-  *made_up_tr.py*) mkdir -p logs/offline/go2_flat/x_8201; [ -e $D/trainer_dies ] || echo finished;;
+  *made_up_tr.py*) mkdir -p logs/offline/go2_flat/x_8241; [ -e $D/trainer_dies ] || echo finished;;
   *cousins.py*list) printf 'ON8201_r1 8211 /p\nOFF8203_r2 8216 /q\n' > "$O/recordings/jobs.txt";;
   *cousins.py*summary) touch "$O/recordings/$(get --tag "$@")/summary.json";;
 esac
@@ -293,7 +292,7 @@ def job(tmp_path):
     s2.parent.mkdir(parents=True)
     s2.write_text("s2")
     text = (MB / "go2_queue_jobs.sh").read_text()
-    for a, b in (("e1_train.py", TRAIN), ("go2_branch_record.py", "made_up_rec.py"), ("6b4eaf6ed352", git(up / "rsl_rl_rwm", "rev-parse", "--short=12", "HEAD")), ("bb9d12414f46", sha(s2)[:12])):
+    for a, b in (("e1_train.py", TRAIN), ("6b4eaf6ed352", git(up / "rsl_rl_rwm", "rev-parse", "--short=12", "HEAD"))):
         assert a in text
         text = text.replace(a, b)
     script = code / REL / "go2_queue_jobs.sh"
@@ -313,42 +312,18 @@ def job(tmp_path):
     return run
 
 
-def test_jobs_run_only_in_the_queue(job):
-    assert job("restore", QUEUE_JOB="")[0] == 2 and job("x")[0] == 2 and job("restore", CODE_IS="/elsewhere")[0] == 2
+def test_jobs_run_only_in_the_queue_and_never_record(job):
+    assert job("cousin", "ON8241", QUEUE_JOB="")[0] == 2 and job("cousin", "ON8241", CODE_IS="/elsewhere")[0] == 2
+    assert all(job(x)[0] == 2 for x in ("x", "restore", "sisters_sim", "cousins_rec")) and "record" not in (MB / "go2_queue_jobs.sh").read_text().replace("No recording", "")
 
 
-@pytest.mark.parametrize("verdict,enough,result,rc", [("PASS", 2, "PASS", 0), ("FAIL", 1, "FAIL", 1), ("PASS", 9, "NOT DECIDED", 1)])
-def test_restore(job, verdict, enough, result, rc):
-    (job.d / "verdict").write_text(verdict)
-    (job.d / "enough").write_text(str(enough))
-    got, out, calls = job("restore")
-    assert got == rc and (job.base / "w2_restore/report.txt").read_text() == f"RESTORE RESULT: {result}\n", out
-    recs = [c for c in calls if "made_up_rec" in c]
-    assert len(recs) == min(enough, 6) and all(c.startswith("gpu=0 ") and f"--seed {8221 + i}" in c and "--friction-scale 0.30" in c for i, c in enumerate(recs))
-    assert [c for c in job("restore")[2] if "made_up_rec" in c] == []          # finished recordings stay
-
-
-def test_sisters_go_on_after_a_broken_start(job):
-    (job.d / "breaks").write_text("ON2001_r1")
-    rc, out, calls = job("sisters_sim")
-    assert rc == 1 and "did not finish ON2001_r1" in out
-    (job.d / "breaks").write_text("")
-    rc, out, calls = job("sisters_sim")
-    assert rc == 0 and "pick --base" not in " ".join(calls), out
-    assert [c.split()[1] for c in calls] == ["go2_same_moments_sim.py", "go2_sisters_own.py"] and calls[-1].startswith("gpu= ")
-    assert len(list((job.base / "w2_sisters/sim").glob("ON2001_r1.unfinished_*"))) == 1
-
-
-def test_cousin_and_recordings(job):
+def test_locked_walker(job):
     (job.d / "trainer_dies").write_text("")
-    rc, out, _ = job("cousin", "ON8201")
+    rc, out, _ = job("cousin", "ON8241")
     assert rc == 1 and "does not count" in out
     (job.d / "trainer_dies").unlink()
-    rc, out, calls = job("cousin", "ON8201")
-    assert rc == 0 and f"gpu=0 {TRAIN} " + " ".join(f"a{i}" for i in range(1, 13)) in calls, out
-    c = job.base / "w4_cousins"
-    assert len(list((c / "logs/offline/go2_flat").glob("x_8201.unfinished_*"))) == 1 and len(list((c / "train").iterdir())) == 2
-    assert not any(TRAIN in x for x in job("cousin", "ON8201")[2])             # trained once
-    rc, out, calls = job("cousins_rec")
-    assert rc == 0 and [x.split("--seed ")[1][:4] for x in calls if "made_up_rec" in x] == ["8211", "8216"], out
-    assert not any("made_up_rec" in x for x in job("cousins_rec")[2])
+    rc, out, calls = job("cousin", "ON8241")
+    assert rc == 0 and f"gpu=0 {TRAIN} " + " ".join(f"a{i}" for i in range(1, 13)) in calls and "finished" not in out, out
+    c = job.base / "locked_h24"
+    assert len(list((c / "logs/offline/go2_flat").glob("x_8241.unfinished_*"))) == 1 and len(list((c / "train").iterdir())) == 2
+    assert not any(TRAIN in x for x in job("cousin", "ON8241")[2])             # trained once

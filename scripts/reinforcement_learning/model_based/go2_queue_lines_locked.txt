@@ -1,0 +1,4 @@
+# Cut of the cousins (orders 17.31 B7, processor only) and two locked walkers (17.31 B6), added with go2_queue.sh add after W6.
+cousins_cut | w4_recordings | 8192 | 60 | b7fd710002b4 | wt/cousins-cut/scripts/reinforcement_learning/model_based/go2_sisters_cut.sh | cousins
+locked_ON8241 | - | 8192 | 180 | f35c633bb07a | wt/locked/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousin ON8241
+locked_OFF8242 | locked_ON8241 | 8192 | 180 | f35c633bb07a | wt/locked/scripts/reinforcement_learning/model_based/go2_queue_jobs.sh | cousin OFF8242
