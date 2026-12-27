@@ -6,7 +6,8 @@ CALM TEST     256 calm moments of a recording on x0.30 (tilt under 10 degrees; t
               LIMIT: a model that passes 45 degrees in more than H24 + 5 points for START, 7101 or s2 is not used for practice. Other walkers: printed.
 COMMAND TEST  every command change of at least 1.2 m/s in START's four recordings 7361 to 7364: START walks alone in the model for 75 steps, new command
               held, with the task's sensor noise. Share with a fall (over 60 degrees or the model's own stop) beside START's real falls within 75 steps.
-              Development recordings of the first practice test's STARTs; no verdict.
+              Development recordings of the first practice test's STARTs; no verdict. Beside it (orders 17.30): only a tilt over 60 degrees, for all moments,
+              for those where START really fell, and for all others.
 Both follow the advisor's own checks of 26 December (seed 77 for the calm moments, 1506 for the noise).
 
 Usage: go2_fixed_checks.py --model H24=PT --model NAME=PT ... --norm NPZ --tools DIR --root G --out NEW.json
@@ -83,7 +84,7 @@ def changes(z, name):
 
 
 def alone(sd, norm, m, act, L):
-    """Share of the heads in which START falls [n]; closed loop as in go2_same_moments.in_model, 75 steps, one draw of the noise."""
+    """Shares of the heads [n] in which START falls, and in which it tilts over 60 degrees; closed loop as in go2_same_moments.in_model, 75 steps, one draw of the noise."""
     sc = lambda x, k: ((x - norm[f"{k}_mean"]) / norm[f"{k}_std"]).astype(np.float32)
     S, A, cmd = sc(m["hist_state"], "state"), sc(m["hist_action"], "action").copy(), m["command"][:, :3].astype(np.float64)
     f = sm.noisy(act, norm, np.random.default_rng(1506))
@@ -91,7 +92,8 @@ def alone(sd, norm, m, act, L):
     eps = [NS(S=s, A=a, L=H + sm.GATE, feat=np.repeat(c[None], H + 1, 0)) for s, a, c in zip(S, A, cmd)]
     X, _, _, stop = st.roll(sd, L, f, eps, [(i, H) for i in range(len(S))], AFTER)
     n, E = len(S), len(sd.state_heads)
-    return ((L.q.tilt_deg(st.raw(X, norm)[..., 6:9]).reshape(n, E, AFTER) > sm.OVER) | (stop.reshape(n, E, AFTER) > 0)).any(-1).mean(1)
+    over = L.q.tilt_deg(st.raw(X, norm)[..., 6:9]).reshape(n, E, AFTER) > sm.OVER
+    return (over | (stop.reshape(n, E, AFTER) > 0)).any(-1).mean(1), over.any(-1).mean(1)
 
 
 def missed(calm):
@@ -144,11 +146,15 @@ def main(argv=None):
     m = {k: np.concatenate([x[0][k] for x in parts]) for k in parts[0][0]}
     real, cl = np.concatenate([x[1] for x in parts]), np.concatenate([x[2] for x in parts])
     f = lambda v: f"{100 * v['p']:.2f} [{100 * v['ci'][0]:.2f}, {100 * v['ci'][1]:.2f}]"
-    r = p3.shares({"simulator": real, **{n: alone(sd, norm, m, act, L) for n, (sd, norm) in M.items()}}, cl)
+    A = {n: alone(sd, norm, m, act, L) for n, (sd, norm) in M.items()}
+    r = p3.shares({"simulator": real, **{n: x[0] for n, x in A.items()}}, cl)
+    split = {n: dict(all=float(x.mean()), really_fell=float(x[real].mean()), others=float(x[~real].mean())) for n, (_, x) in A.items()}
     T.append(f"COMMAND TEST, START alone after {len(real)} command changes of 1.2 m/s or more, falls within 1.5 s, % [95 %, whole robots]; no verdict")
     T += [f"{n} | {f(v)}" for n, v in r.items()]
+    T.append(f"TILT OVER 60 DEGREES ONLY, %: all moments | the {int(real.sum())} where START really fell | all others; no verdict")
+    T += [f"{n} | " + " | ".join(f"{100 * x:.2f}" for x in v.values()) for n, v in split.items()]
     print("\n".join(T))
-    Path(a.out).write_text(json.dumps(dict(models={n: dict(path=x, sha256=st.sha(x)) for n, x in paths.items()}, calm=calm, calm_moments=count, calm_missed=bad, commands=r, changes=int(len(real)),
+    Path(a.out).write_text(json.dumps(dict(models={n: dict(path=x, sha256=st.sha(x)) for n, x in paths.items()}, calm=calm, calm_moments=count, calm_missed=bad, commands=r, tilt_only=split, changes=int(len(real)),
                                            tool_sha256=st.sha(__file__)), indent=1))
     return 4 if bad else 0
 
