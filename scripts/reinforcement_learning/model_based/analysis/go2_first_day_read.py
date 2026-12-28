@@ -125,8 +125,8 @@ def read(a):
             older[k].append(float(S[n][0] - S[ref][0]))
             fair[k] &= not bad[ref] or bool(K[ref][0] >= K["e1"][0])
         D["fd minus fr"].append(iv(K["fd"] - K["fr"]))
-        e = list(plan["episodes"].values())
-        T += [f"PAIR {s}: {falls} usable falls of START, {sfalls} in the older recordings. Cost of the first day: 10.7 robot minutes and {e.count('fall')} falls; fr leaves them out of the data, but the robot fell",
+        cost = load(d / "arms.json")["arms"]["random"]                           # the bundle lacks falls that are too short for the trainer (7603: 27, not 26)
+        T += [f"PAIR {s}: {falls} usable falls of START, {sfalls} in the older recordings. Cost of the first day: {cost['robot_minutes']:.1f} robot minutes and {cost['falls']} falls; fr leaves them out of the data, but the robot fell",
               f"model | kept [95 %] | kept, older recordings | kept after a command change of the run's own falls ({pairs} changes, {100 * share:.0f} % of the test falls) | after another change | false falls after hard commands, % | "
               "older hard changes: tips over 60 degrees where START really fell, and elsewhere, % | 7104's calm moments that tip, %"]
         for n in models:
