@@ -9,7 +9,10 @@ READING, one seed, a sign and no verdict, fixed before any fit. "kept" = mean of
   e1 minus e0    what own recoveries bring: number and interval only
   e5 minus e0    printed, no reading (recoveries and falls change together)
   e2 against e2b how much the choice of the falls matters: number and interval only
+  THREE SEEDS    (17.22 A) e5 minus e1, +0.20 or more in 3 of 3: own falls add much; under +0.05 in 3 of 3: they add little; else not decided
   size for goal 3 = the smallest number of falls within 0.10 of e5; with two draws of 5 both must be within
+LEARNED BY HEART (17.22 A): kept on the new falls each arm was trained on, beside kept on the test falls of the same walkers. No verdict.
+"Falls alone" and "false stops" of e2, e2b, e3 and e4 get no reading against e5: their stop calibration saw fewer falls.
 Exit: 0 done, 1 error.
 """
 import argparse
@@ -58,6 +61,27 @@ def reading(kept):
                        + (f"; not fitted yet: {', '.join(missing)}" if missing else ""))
             break
     return out
+
+
+def three(diff):
+    """{seed: e5 minus e1} -> the line of the main comparison"""
+    if len(diff) < 3:
+        return f"MAIN COMPARISON, e5 minus e1: no verdict yet, 3 seeds needed, {len(diff)} there"
+    v, eps = list(diff.values()), 1e-9
+    return ("MAIN COMPARISON, e5 minus e1 (" + ", ".join(f"{s} {x:+.2f}" for s, x in diff.items()) + "): "
+            + ("own falls add much beyond own recoveries, at an equal share of fall windows" if min(v) >= MUCH - eps
+               else "own falls add little beyond own recoveries" if max(v) < LITTLE - eps else "not decided"))
+
+
+def trained_falls(family, arm):
+    """{walker: its new falls in the pool of this arm}: pieces cut as on the test falls (52 rows or more)."""
+    d, sets = family / arm, {}
+    for n in json.loads((d / "new.json").read_text())["tilted"]:
+        f = d / "segments" / f"{n}.csv"
+        if float(f.read_text().rstrip().rsplit(",", 1)[1]) > 0.5:
+            w = next(w for w in P.WALKERS if n.startswith(f"{w}s"))
+            sets.setdefault(w, R.Set()).add(R.up.episodes(str(f)), n, ("fall",))
+    return {w: x for w, x in ((w, x.pack()) for w, x in sets.items()) if "fall" in x}
 
 
 def own_part(family, arm):
@@ -128,6 +152,8 @@ def main(argv=None):
     if any("fall" not in data.get(w, {}) for w in P.WALKERS):
         raise SystemExit("START, 7101 or s2 has no usable test fall")
     S = {n: {w: R.score(sd, norm, d) for w, d in data.items()} for n, (sd, norm) in models.items()}
+    heart = {arm: trained_falls(family, arm) for arm in fam.ARMS if any(n.split("_s")[0] == arm for n in paths)}
+    H = {n: {w: R.score(sd, norm, d)["kept"] for w, d in heart[n.split("_s")[0]].items()} for n, (sd, norm) in models.items() if n != "H24"}
     alone = R.same_moments(paths, a.same_moments, a.tools, a.norm, out) if a.same_moments else {}
     start = R.start_own(paths, a.start_own_falls, a.tools, a.norm, out) if a.start_own_falls else {}
 
@@ -152,13 +178,18 @@ def main(argv=None):
         kept = {n.split("_s")[0]: np.mean([S[n][w]["kept"] for w in R.WALKERS], 0) for n in names[1:]}
         E.append(f"KEPT, mean of START and 7101, seed {s}: " + ", ".join(f"{arm} {iv(v)}" for arm, v in kept.items()))
         E += [f"READING seed {s}: {x}" for x in reading(kept)]
+    T.append("LEARNED BY HEART? Kept [95 %] on the new falls the model was TRAINED on | on the TEST falls of the same walker | pieces trained / test. High on trained and low on test = too few different falls, not 'falls do not help'")
+    T += [f"  {n:10s} {w}: {iv(v)} | {iv(S[n][w]['kept'])} | {len(heart[n.split('_s')[0]][w]['fall']['S'])} / {len(data[w]['fall']['S'])}" for n, x in H.items() for w, v in x.items()]
+    T.append("Falls alone and false stops of e2, e2b, e3, e4: no reading against e5 (their stop calibration saw fewer falls)")
+    pair = {s: float(np.mean([S[f"e5_s{s}"][w]["kept"][0] - S[f"e1_s{s}"][w]["kept"][0] for w in R.WALKERS])) for s in seeds if f"e5_s{s}" in S and f"e1_s{s}" in S}
+    E.append(three(pair))
     T.append("OWN DATA IN THE POOL, not the cost of collecting it (robot minutes in the chosen episodes, falls): "
              + "; ".join(f"{arm} " + ", ".join(f"{w} {m:.0f} min, {n} falls" for w, (n, m) in v.items()) for arm, v in own.items()))
     print("\n".join(T + E))
     out.mkdir(parents=True, exist_ok=True)
     num = lambda v: [float(v[0]), *(float(x) for x in np.nanpercentile(v[1:], [2.5, 97.5]))]
     (out / "own_falls.json").write_text(json.dumps(dict(models={n: dict(path=x, sha256=P.sha256(x)) for n, x in paths.items()}, reading=E, alone=alone, start_own_falls=start,
-        numbers={n: {w: {k: num(v) for k, v in d.items()} for w, d in x.items()} for n, x in S.items()}, stops={f"{n}|{w}": v.tolist() for (n, w), v in stop.items()}, own=own,
+        numbers={n: {w: {k: num(v) for k, v in d.items()} for w, d in x.items()} for n, x in S.items()}, trained_falls={n: {w: num(v) for w, v in x.items()} for n, x in H.items()}, stops={f"{n}|{w}": v.tolist() for (n, w), v in stop.items()}, own=own,
         family_sha256=P.sha256(family / "family.json"), tool_sha256=P.sha256(__file__)), indent=1))
     (out / "own_falls.txt").write_text("\n".join(T + E) + "\n")
     return 0

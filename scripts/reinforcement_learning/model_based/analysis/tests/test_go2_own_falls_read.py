@@ -39,6 +39,11 @@ def test_numbers_without_a_reading_and_missing_arms():
     assert "not fitted yet: e0" in out[1] and "not fitted yet: e2, e2b" in out[3]
 
 
+@pytest.mark.parametrize("d, text", [((.2, .3, .25), "add much"), ((.2, .3, .19), "not decided"), ((.04, 0, -.1), "add little"), ((.04, .05, 0), "not decided"), ((.3, .3), "3 seeds needed, 2")])
+def test_three_seeds(d, text):
+    assert text in Q.three(dict(zip(("7601", "7602", "7603"), d)))
+
+
 def test_whole_readout(box, scores, tmp_path, capsys, monkeypatch):  # noqa: F811
     d, _ = box
     monkeypatch.setattr(fam, "FEW", 1)
@@ -73,6 +78,10 @@ def test_whole_readout(box, scores, tmp_path, capsys, monkeypatch):  # noqa: F81
         if w in ("START", "7101"):
             assert [int(r.split()[1]) for r in rows][:3] == [0, 0, 1] and int(rows[3].split()[1]) > 1
     said = "\n".join(T)
+    i = next(i for i, t in enumerate(T) if t.startswith("LEARNED BY HEART?"))
+    pieces = {tuple(t.split(":")[0].split()): int(t.split("|")[2].split("/")[0]) for t in T[i + 1:T.index(next(t for t in T if t.startswith("Falls alone and")))]}
+    assert set(J["trained_falls"]["e1_s7601"]) == {"s2"} and "s2" not in J["trained_falls"]["e5_s7601"]
+    assert pieces["e2_s7601", "START"] == 1 and pieces["e5_s7601", "START"] > 1 and "MAIN COMPARISON, e5 minus e1: no verdict yet, 3 seeds needed, 1 there" in said
     assert "READING seed 7601: e5 minus e1" in said and "e1 minus e0: not fitted yet: e0" in said and "enough" not in said
     (tmp_path / "family/e2/new.json").write_text("{}")
     with pytest.raises(SystemExit, match="e2_s7601 was not fitted on these pools"):

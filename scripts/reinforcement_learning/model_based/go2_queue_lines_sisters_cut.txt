@@ -1,0 +1,2 @@
+# START's sisters cut to a small file and sent to the private approvals branch (orders 17.27). Processor only; added with go2_queue.sh add.
+sisters_cut | w2_more_rec | 8192 | 60 | 237449bd810d | wt/sisters-cut/scripts/reinforcement_learning/model_based/go2_sisters_cut.sh | send
