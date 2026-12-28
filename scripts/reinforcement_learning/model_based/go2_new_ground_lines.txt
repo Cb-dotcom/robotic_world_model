@@ -1,0 +1,4 @@
+# name | needs | MiB | minutes | sha12 | script | job. RULE-new-ground.md, before the jobs 4, 7, 8 (orders 17.64)
+g_check | - | 8192 | 60 | dc7a3d068d7b | wt/new-ground/scripts/reinforcement_learning/model_based/go2_new_ground_jobs.sh | check
+g_record | g_check | 8192 | 180 | dc7a3d068d7b | wt/new-ground/scripts/reinforcement_learning/model_based/go2_new_ground_jobs.sh | record
+g_read | g_record | 8192 | 240 | dc7a3d068d7b | wt/new-ground/scripts/reinforcement_learning/model_based/go2_new_ground_jobs.sh | read
