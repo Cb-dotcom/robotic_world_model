@@ -204,9 +204,9 @@ def split_falls(kinds, segs, seq_len, starts, is_fall):
     return {f: np.where((k == 2) & fell[starts[f].cpu().numpy()], np.where(is_fall[f], 4, 3), k) for f, k in kinds.items()}
 
 
-def new_share_cdf(kind, falls=None):
+def new_share_cdf(kind, falls=None, shares=None):
     """Cumulative weights of the standard windows: a fixed share for every kind, equal weights inside it. falls: the share of --new-falls."""
-    share = np.array([*NEW_SHARES, 0.0] if falls is None else [*NEW_SHARES[:2], NEW_SHARES[2] - falls, 0.0, falls])
+    share = np.array([*(shares or NEW_SHARES), 0.0] if falls is None else [*NEW_SHARES[:2], NEW_SHARES[2] - falls, 0.0, falls])
     n = np.bincount(kind, minlength=len(share))
     if not n[share > 0].all():
         raise SystemExit(f"--new-segments: a kind has no window (old, calm, tilted{'' if falls is None else ' without a fall, never drawn, fall'}: {n[:3 if falls is None else 5].tolist()})")
@@ -266,6 +266,7 @@ def main():
     p.add_argument("--match-target-rows", default=None, help="comma list of groups whose target rows a one-group fit matches")
     p.add_argument("--fall-share", type=float, default=None, help="set the event weight from this share of fall windows")
     p.add_argument("--new-segments", default=None, help="own-data test: json with the calm and the tilted new episodes; fixes their draw share")
+    p.add_argument("--new-shares", default=None, help="START's ladder (orders 17.51 F): shares of the standard draws old,calm,tilted instead of 0.8,0.1,0.1; without --new-falls")
     p.add_argument("--new-falls", type=float, default=None, help="own-falls family: share of the standard draws that are fall windows of new episodes")
     p.add_argument("--draws-only", action="store_true", help="draw and count, do not train, write no model")
     p.add_argument("--backward-per-head", action="store_true", help="one backward per head: same gradient, less memory")
@@ -293,6 +294,9 @@ def main():
         raise SystemExit("--new-segments needs --forecast-groups up to --eligible-forecast and no event weight")
     if a.new_falls is not None and not (a.new_segments and 0 < a.new_falls < NEW_SHARES[2]):
         raise SystemExit(f"--new-falls needs --new-segments and a share between 0 and {NEW_SHARES[2]}")
+    shares = None if a.new_shares is None else [float(x) for x in a.new_shares.split(",")]
+    if shares and not (a.new_segments and a.new_falls is None and len(shares) == 3 and min(shares) >= 0 and shares[0] > 0 and abs(sum(shares) - 1) < 1e-9):
+        raise SystemExit("--new-shares needs --new-segments, no --new-falls, and three shares that add up to 1")
     for path in (a.data, a.startup_segments, a.norm, a.init):
         if re.search(r"(?<![a-z0-9])t15(?![0-9])|holdout|sealed", str(Path(path).resolve()).lower()):
             raise SystemExit(f"{path}: this path belongs to a sealed holdout; refused")
@@ -383,7 +387,7 @@ def main():
         if a.new_falls is not None:
             kinds = split_falls(kinds, segs, H + base, starts, is_fall)
         n_kinds = 4 if a.new_falls is None else 5
-        cdf = {f: new_share_cdf(k, a.new_falls) for f, k in kinds.items()}
+        cdf = {f: new_share_cdf(k, a.new_falls, shares) for f, k in kinds.items()}
         size = {f: budget // (H + f) for f in lengths}
         fall_share_group = {f: float(np.diff(cdf[f].numpy(), prepend=0)[is_fall[f]].sum()) for f in lengths}
         fall_share = sum(size[f] * fall_share_group[f] for f in lengths) / sum(size.values())
@@ -516,7 +520,7 @@ def main():
                  group_windows={str(f): w.shape[0] for f, w in std.items()}, groups={str(k): t for k, t in tally.items()},
                  peak_gpu_mib=peak, new_segments_sha256=F.sha256_file(a.new_segments) if a.new_segments else None,
                  new_draws={str(f): v.tolist() for f, v in new_draws.items()} if kinds else None,
-                 new_falls=a.new_falls, fall_share_group=fall_share_group and {str(f): v for f, v in fall_share_group.items()},
+                 new_falls=a.new_falls, new_shares=shares, fall_share_group=fall_share_group and {str(f): v for f, v in fall_share_group.items()},
                  match_target_rows=match, fall_share=a.fall_share, fall_share_expected=fall_share, draws_only=a.draws_only,
                  pool_rows=total_rows, pool_falls=int(sum(x[2][-1, -1] > 0.5 for x in segs)),
                  different_falls=int((sum(drawn.values()) > 0).sum()), rows_per_update=total["rows"] / max(total["updates"], 1), script_sha256=F.sha256_file(__file__))

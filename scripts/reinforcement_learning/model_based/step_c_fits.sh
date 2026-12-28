@@ -17,6 +17,8 @@
 #   e0, e1, e2, e2b, e3, e4, e5   own-falls family (orders 17.20 D, 17.21 D; go2_own_falls_family.py, OWN=<its folder>): own0's options plus --new-falls,
 #               so in every group the same 5 % of the draws are fall windows of new episodes and 5 % are recovery windows, for any number of falls
 #   w6a, w6b    the options of the own-falls family on the pools of go2_w6.py (OWN=<its folder>): falls of START alone, or of START and its cousins
+#   lc, ln      START's ladder (orders 17.51 F; go2_ladder.py, OWN=<its folder>): w6a without its falls (ln) and without falls and near-falls (lc); the free
+#               share goes to the old data. STOP_POOL=<segments>: the stop layers of every arm are made from this one pool
 # Run it in the container, from the worktree that holds this file (committed, clean):
 #   bash scripts/reinforcement_learning/model_based/step_c_fits.sh check                          CPU, no approval
 #   SEEDS=<seed> bash scripts/reinforcement_learning/model_based/step_c_fits.sh draws           CPU: the real 300 updates drawn and counted, no fit
@@ -45,6 +47,8 @@ arm() {   # $1 arm -> its options
     today_eq)  echo "--forecast-groups 24 --startup-forecast 8 --match-target-rows 1,4,8,24";;
     own[012]|own25|own50) echo "$mixed --reach-fall --new-segments ${NEW:-NEW}";;      # NEW: the pool's own list of new episodes
     e[0-5]|e2b|w6a|w6b) echo "$mixed --reach-fall --new-segments ${NEW:-NEW} --new-falls 0.05";;
+    lc)        echo "$mixed --reach-fall --new-segments ${NEW:-NEW} --new-shares 0.90,0.10,0";;
+    ln)        echo "$mixed --reach-fall --new-segments ${NEW:-NEW} --new-shares 0.85,0.10,0.05";;
     own2n)     echo "$mixed --reach-fall";;
     startup24) echo "--forecast-groups 1,4,8,24 --startup-forecast 24 --reach-fall";;
     *) return 1;;
@@ -96,7 +100,7 @@ fi
 HEAD=$(git -C "$WT" rev-parse HEAD)
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = "$RSL_EXPECT" ] || die "$RSL is not at $RSL_EXPECT"
 for x in $ARMS; do arm "$x" > /dev/null || die "unknown arm $x"; done
-pool_of() { local x; case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; own?|own2n|own25|own50) x=${1%n}; echo "${OWN:-}/arm${x#own}";; e?|e2b|w6a|w6b) echo "${OWN:-}/$1";; *) echo "$POOL";; esac; }
+pool_of() { local x; case "$1" in 4) echo "${POOL4:-}";; 5) echo "${POOL5:-}";; own?|own2n|own25|own50) x=${1%n}; echo "${OWN:-}/arm${x#own}";; e?|e2b|w6a|w6b|lc|ln) echo "${OWN:-}/$1";; *) echo "$POOL";; esac; }
 for f in "$H24" "$NORM"; do [ -f "$f" ] || die "missing $f"; done
 sha256sum "$H24" | grep -q "^$H24_SHA" || die "$H24 is not H24 ($H24_SHA)"
 sha256sum "$NORM" | grep -q "^$NORM_SHA" || die "$NORM is not the T16 normalizer ($NORM_SHA)"
@@ -119,9 +123,9 @@ if os.path.realpath(f"{r1}/prepare/r1/data") == pool:
 print(f"ok pool {pool}: {len(m['sources'])} recordings, split check ok, no sealed recording")
 PYIN
 done
-if [[ " $ARMS" == *" own"* || " $ARMS" == *" e"* || " $ARMS" == *" w6"* ]]; then
+if [[ " $ARMS" == *" own"* || " $ARMS" == *" e"* || " $ARMS" == *" w6"* || " $ARMS" == *" l"[cn]* ]]; then
   [ -n "${OWN:-}" ] || die "give OWN, the folder of go2_own_data_pool.py"
-  CHECK=go2_own_data_pool.py; [ ! -f "$OWN/dose.json" ] || CHECK=go2_own_data_dose.py; [ ! -f "$OWN/family.json" ] || CHECK=go2_own_falls_family.py; [[ " $ARMS" != *" w6"* ]] || CHECK=go2_w6.py
+  CHECK=go2_own_data_pool.py; [ ! -f "$OWN/dose.json" ] || CHECK=go2_own_data_dose.py; [ ! -f "$OWN/family.json" ] || CHECK=go2_own_falls_family.py; [[ " $ARMS" != *" w6"* ]] || CHECK=go2_w6.py; [[ " $ARMS" != *" l"[cn]* ]] || CHECK=go2_ladder.py
   CUDA_VISIBLE_DEVICES="" "$PY" "$HERE/$CHECK" check --out "$OWN" || die "the own-data pools are not as planned"
 fi
 if [[ " $ARMS " == *" 4 "* && " $ARMS " == *" 5 "* ]]; then
@@ -174,10 +178,10 @@ t23 = json.load(open(f"{r1}/refit/r1/wm.pt.pilot.json")) if os.path.realpath(f"{
 KEYS = ("1", "4", "8", "24", "startup")
 SAME = ("script_sha256", "init_sha256", "norm_sha256", "aux_sha256", "lr", "max_grad_norm", "iterations", "num_mini_batches", "mini_batch_size",
         "forecast", "eligible_forecast", "startup_forecast", "forecast_groups", "reach_fall", "event_weight", "event_span", "fall_share",
-        "match_target_rows", "new_falls", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
+        "match_target_rows", "new_falls", "new_shares", "state_loss", "open_spread", "startup_minibatches", "startup_sha256", "startup_segments_sha256")
 OTHER_POOL = {"startup_minibatches", "startup_sha256", "startup_segments_sha256", "event_weight", "fall_share", "reach_fall"}
 MAY = {"today": {"forecast_groups"}, "mixed": set(), "closed": {"reach_fall"}, "3w": {"reach_fall", "event_weight"}, "4": OTHER_POOL, "5": OTHER_POOL,
-       "own0": set(), "own1": set(), "own2": set(), "own25": set(), "own50": set(), **{f"e{k}": set() for k in (0, 1, 2, "2b", 3, 4, 5)}, "w6a": set(), "w6b": set(), "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
+       "own0": set(), "own1": set(), "own2": set(), "own25": set(), "own50": set(), **{f"e{k}": set() for k in (0, 1, 2, "2b", 3, 4, 5)}, "w6a": set(), "w6b": set(), "lc": {"new_shares"}, "ln": {"new_shares"}, "own2n": {"startup_minibatches"}, "today_eq": {"forecast_groups", "match_target_rows"}, "startup24": {"reach_fall", "startup_forecast", "startup_sha256"}}      # against mixed
 print("per step length 1 / 4 / 8 / 24 / startup")
 for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
     p, tag = json.load(open(f)), os.path.basename(os.path.dirname(f))
@@ -198,7 +202,7 @@ for f in sorted(glob.glob(f"{sys.argv[1]}/*_s*/wm.pt.pilot.json")):
                   + f" (planned {p['new_falls']:.4f}); recovery windows of new episodes {n[2] / sum(n):.4f}")
         print(f"   standard draws: old {n[0] / sum(n):.4f}, calm new {n[1] / sum(n):.4f}, tilted new {(n[2] + sum(n[4:])) / sum(n):.4f}")
     print(f"   peak GPU memory: {p.get('peak_gpu_mib') or 0:.0f} MiB")
-    if t23 is not None and arm not in ("4", "5") and not arm.startswith(("own", "e", "w6")):
+    if t23 is not None and arm not in ("4", "5") and not arm.startswith(("own", "e", "w6", "l")):
         same = all(p[k] == t23[k] for k in ("standard_windows", "startup_windows"))
         same &= p["reach_fall"] or p["device"] == "cpu" or p["starts_sha256"] == t23["starts_sha256"]     # GPU against GPU
         assert same, f"{tag}: the rows are not those of T23's block 1 refit"
@@ -230,7 +234,7 @@ PYT
 }
 stop_layers() {   # $1 arm, $2 fit folder: stop calibration of the fitted model, then a reload of the written file
   local q; q=$(readlink -f "$(pool_of "$1")")
-  "$PY" "$HERE/analysis/go2_stop_retrain.py" --wm "$2/wm.pt" --norm "$NORM" --segments "$q/segments" --calibration "$CAL" --out "$2/stop" \
+  "$PY" "$HERE/analysis/go2_stop_retrain.py" --wm "$2/wm.pt" --norm "$NORM" --segments "${STOP_POOL:-$q/segments}" --calibration "$CAL" --out "$2/stop" \
     --device "$DEVICE" --model-name wm_stop.pt > "$2/stop.log" 2>&1 || { tail -4 "$2/stop.log"; return 1; }
   CUDA_VISIBLE_DEVICES="" "$PY" - "$2" "$NORM" "$CAL" "$HERE" <<'PYR'
 import json, sys

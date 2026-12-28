@@ -1,0 +1,57 @@
+"""The pair rule and the walking guard of go2_exam.py on invented numbers (CPU)."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import go2_exam as ex  # noqa: E402
+
+P = range(1, 7)
+
+
+@pytest.mark.parametrize("new, old, guard, word", [
+    ([5] * 6, [10] * 6, (), "safer"), ([6] * 6, [10] * 6, (), "not shown"), ([0, 0, 0, 0, 0, 10], [4, 4, 4, 4, 4, 4], (), "safer"),
+    ([0, 0, 0, 0, 5, 5], [6, 6, 6, 6, 4, 4], (), "not shown"),                       # half of the falls, but fewer in only 4 pairs
+    ([1] * 6, [3] * 6, (), "not decided"), ([5] * 6, [10] * 6, (2,), "safer"), ([5] * 6, [10] * 6, (2, 3), "not decided"),
+    ([0, 0, 0, 0, 4, 0], [6, 6, 6, 6, 4, 0], (6,), "not shown"), ([10] * 6, [5] * 6, (), "less safe")])
+def test_pair_rule(new, old, guard, word):
+    assert ex.pair_rule(dict(zip(P, new)), dict(zip(P, old)), guard)[0] == word
+
+
+def walkers(plan, groups, falls, slow=None):
+    out = {}
+    for g, n in groups.items():
+        for k in range(1, n + 1):
+            name = g if g == "START" else f"{g}{k}"
+            out[name] = dict(group=g, pair=0 if g == "START" else k)
+            for kind, floor, _ in plan:
+                x = dict(falls=falls[g], seconds=1., tracking=.7, speed_ratio=.8 if kind == "hard" else .9, speed_error=.3)
+                if name == slow and (kind, floor) == slow_at(plan):
+                    x["tracking"] = .6
+                out[name][kind, floor] = dict(x, changes_with_fall=.1) if kind == "hard" else x
+    return out
+
+
+def slow_at(plan):
+    return plan[-1][:2]
+
+
+def test_readings_and_guard(tmp_path, monkeypatch, capsys):
+    f = dict(START=40, A=15, B=30, C=10, ON=5, OFF=5)
+    monkeypatch.setattr(ex, "collect", lambda *a: walkers(ex.EXAM, dict(START=1, A=6, B=6, C=6, ON=6, OFF=6), f, "C3"))
+    assert ex.main(["read31", "--out", str(tmp_path)]) == 0
+    r = json.loads((tmp_path / "exam31.json").read_text())
+    assert {k: v["result"] for k, v in r["readings"].items() if v["vote"]} == dict(C_B="safer", A_START="safer") and list(r["guard_missed"]) == ["C3"]
+    assert "50 against 150 falls, fewer in 5 of 5 pairs, left out for the walking guard: [3]" in capsys.readouterr().out
+    f = dict(START=40, h=30, c=10, n=9, f=4)
+    monkeypatch.setattr(ex, "collect", lambda *a: walkers(ex.LADDER, dict(START=1, h=6, c=6, n=6, f=6), f))
+    assert ex.main(["ladder", "--run", str(tmp_path)]) == 0
+    r = json.loads((tmp_path / "ladder.json").read_text())["readings"]
+    assert {k: v["result"] for k, v in r.items() if v["vote"]} == dict(C_H="safer", N_C="not shown", F_N="safer", F_N_normal="safer") and r["H_START"]["result"] == "not shown"
+
+
+def test_a_missing_recording_stops_the_reading(tmp_path, capsys):
+    (tmp_path / "list.json").write_text(json.dumps(dict(recordings=[dict(name="x", walker="x")])))
+    assert ex.main(["read31", "--out", str(tmp_path)]) == 1 and "missing: nothing is read" in capsys.readouterr().out
