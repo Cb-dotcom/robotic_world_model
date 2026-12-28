@@ -35,7 +35,8 @@ import go2_ladder as LA  # noqa: E402
 import go2_practice as gp  # noqa: E402
 need, sha, load = gp.need, gp.sha256, gp.load
 
-ARMS = ("before", "random", "spread", "first")                                 # take "first" out if a first-day model misses its guard
+ALL = ("before", "random", "spread", "first")
+ARMS = ALL                                                                     # take out: "spread" if live round 3 is not finished (17.72), "first" if a first-day model misses its guard
 FITS, PPO = (7601, 7602, 7603), {1: 8481, 2: 8482, 3: 8483}                    # pair K has fit FITS[K - 1]; the training seed is the same in all arms
 H, U = ("hard", E.SLIP), ("usual", E.NORMAL)
 GATE, TESTS = [(*H, 8471)], [(*H, 8472), (*H, 8473), (*U, 8474), (*U, 8475)]
@@ -52,6 +53,8 @@ def pack(a):
     for s in FITS:
         d = root / f"live_s{s}"
         for arm, f in dict(before=root / f"night6_family_s{s}/fits/e1_s{s}", random=d / f"fits/er_s{s}", spread=d / f"fits/es_s{s}").items():
+            if arm not in ARMS:
+                continue
             need((f / "stop/reload_ok").is_file(), f"{f} is not a finished fit")
             src[f"{arm}_s{s}.pt"] = f / "stop/wm_stop.pt"
             m["models"][f"{arm}_s{s}"] = h = sha(f / "stop/wm_stop.pt")
@@ -60,7 +63,7 @@ def pack(a):
         need(sha(t["policy"]) == t["policy_sha256"] and t["policy_sha256"].startswith(OLD[s]) and t["model_sha256"] == m["models"][f"before_s{s}"], f"e1's walker {s} is another one")
         src[f"walker_e1_s{s}.pt"], m["walkers"][f"e1_s{s}"] = Path(t["policy"]), t["policy_sha256"]
         x = load(d / "arms.json")["arms"]
-        m["cost"][str(s)] = {k: dict(falls=x[k]["falls"], robot_minutes=x[k]["robot_minutes"]) for k in ("random", "spread")}
+        m["cost"][str(s)] = {k: dict(falls=x[k]["falls"], robot_minutes=x[k]["robot_minutes"]) for k in ("random", "spread") if k in ARMS}
     out.mkdir(parents=True)
     for n, f in src.items():
         shutil.copyfile(f, out / n)
@@ -84,7 +87,7 @@ def plan(a):
             else:
                 f, h = files / f"{arm}_s{s}.pt", m["models"][f"{arm}_s{s}"]
             need(sha(f) == h, f"{f} is another model")
-            T.append(dict(name=f"{arm}_s{s}", arm=arm, pair=k, fit_seed=s, ppo_seed=PPO[k], run=PPO[k] * 10 + ARMS.index(arm) + 1, model=str(f.resolve()), model_sha256=h))
+            T.append(dict(name=f"{arm}_s{s}", arm=arm, pair=k, fit_seed=s, ppo_seed=PPO[k], run=PPO[k] * 10 + ALL.index(arm) + 1, model=str(f.resolve()), model_sha256=h))
     need(len({t["model_sha256"] for t in T}) == len(T), "two arms hold the same model")
     new, f = json.dumps(dict(start=str(Path(a.start).resolve()), start_sha256=sha(a.start), h24_sha256=sha(h24), updates=gp.UPDATES, startup_share=gp.SHARE, trainings=T, tool_sha256=[sha(__file__), sha(gp.__file__)]), indent=1), out / "list.json"
     need(not f.exists() or f.read_text() == new, f"{f} holds another plan")
@@ -137,24 +140,26 @@ def read(a):
     out = Path(a.out)
     W, cost, t = E.collect([out / "tests" / x for x in ("beside", "1", "2", "3")], TESTS), load(Path(a.files) / "models.json")["cost"], {}
     size = {g: sum(w["group"] == g for w in W.values()) for g in ("START", "A", *ARMS)}
+    live = [g for g in ("random", "spread") if g in ARMS]
     need(size == dict(START=1, A=6, **dict.fromkeys(ARMS, 3)), f"other walkers than planned: {size}")
     E.MIN_PAIRS[3] = 3                                                         # "fewer in 3 of 3 pairs"
     bad = E.missed(W, [H, U], False)
     fell = lambda g, c: sum(w[c]["falls"] for w in W.values() if w["group"] == g)
     limit = 1.25 * fell("before", U) + 3
     more = {g: fell(g, U) > limit for g in ARMS[1:]}
-    asked = [("random", "random", "before", H, True, "live run with random commands against none"), ("spread", "spread", "before", H, True, "live run with commands by uncertainty against none"),
-             ("spread_random", "spread", "random", H, False, "uncertainty against random commands (no difference expected)"), *(((f"{g}_START", g, "START", H, False, f"{g} against START")) for g in ARMS),
+    asked = [*((g, g, "before", H, True, f"live run with {t_} against none") for g, t_ in (("random", "random commands"), ("spread", "commands by uncertainty")) if g in live),
+             *([("spread_random", "spread", "random", H, False, "uncertainty against random commands (no difference expected)")] if "spread" in live else []), *(((f"{g}_START", g, "START", H, False, f"{g} against START")) for g in ARMS),
              ("A_START", "A", "START", H, False, "T34, practice in H24 alone against START")]
     R, L = E.lines_of(W, bad, asked)
-    for g in ("random", "spread"):
+    for g in live:
         if R[g]["result"] == "safer":
             t[g] = WORDS[g] + (", and more often on the normal floor." if more[g] else ".")
             L.append(f"SENTENCE | {t[g]}")
     L += [f"normal floor, usual commands: {g} {fell(g, U)} falls, before {fell('before', U)}, limit {limit:.1f}: {'MORE OFTEN on the normal floor' if more[g] else 'within the limit'}" for g in ARMS[1:]]
     L += [f"falls for each walker, {' '.join(c)}: " + ", ".join(f"{g} {fell(g, c) / size[g]:.1f}" for g in size) for c in (H, U)]
     L += [f"cost of the live run {s}: " + ", ".join(f"{k} {v['falls']} falls in {v['robot_minutes']:.1f} robot minutes" for k, v in x.items()) for s, x in cost.items()]
-    L += ["These minutes come on top of e1, which holds START's near-falls from 1,024 robot minutes. Not allowed: eleven minutes are enough.", "first, printed only: practice alone may already help; T34's A walkers practised in H24 alone."]
+    L += [f"NOT IN THIS RUN: {g}" for g in ALL if g not in ARMS]
+    L += ["Three pairs: if the falls are really halved, safer comes out in only 36 to 47 % of such tests. NOT SHOWN is not no effect.", "These minutes come on top of e1, which holds START's near-falls from 1,024 robot minutes. Not allowed: eleven minutes are enough.", "first, printed only: practice alone may already help; T34's A walkers practised in H24 alone."]
     E.finish(out, "loop", W, bad, dict(R, sentences=t, more_on_the_normal_floor=more), L)
 
 

@@ -57,3 +57,9 @@ def test_gate(tmp_path, falls, code, capsys):
         (d / n / "summary.json").write_text(json.dumps(dict(walker=n, group="x", pair=k, kind="hard", floor="x0.30", seed=8471, falls=f, seconds=10240., tracking=.7, speed_ratio=.9, speed_error=.3, changes=800, fall_within_1500ms=.1)))
     (d / "list.json").write_text(json.dumps(dict(recordings=[dict(name=n, walker=n) for n, *_ in W])))
     assert g.main(["gate", "--out", str(tmp_path)]) == code and ("NO ROOM" in capsys.readouterr().out) == bool(code)
+
+
+def test_without_spread(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "ARMS", ("before", "random", "first"))
+    R, t = made(tmp_path, dict(before=[20] * 3, random=[5] * 3, first=[9] * 3))
+    assert R["random"]["result"] == "safer" and "spread" not in R and "spread_random" not in R and t.count("READING |") == 1 and "NOT IN THIS RUN: spread" in t

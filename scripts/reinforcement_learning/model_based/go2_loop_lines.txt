@@ -1,0 +1,6 @@
+p_gate | - | 8192 | 90 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | gate
+p_beside | p_gate | 8192 | 240 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | beside
+p_pair1 | p_gate | 8192 | 480 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | pair 1
+p_pair2 | p_gate | 8192 | 480 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | pair 2
+p_pair3 | p_gate | 8192 | 480 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | pair 3
+p_read | p_beside,p_pair1,p_pair2,p_pair3 | 8192 | 30 | 185675e24ff0 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read
