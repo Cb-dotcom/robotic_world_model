@@ -35,13 +35,14 @@ gpu() {   # gpu LOG SECONDS arguments...: ends the program after SECONDS or afte
 }
 disk() { local g; g=$(df -BG --output=avail "$CODE" | tr -dc 0-9); [ "${g:-0}" -ge "${DISK:-60}" ] || fail "only ${g:-0} GB of disk free, ${DISK:-60} needed"; }
 mkdir -p "$F"; cd "$F" || exit 1
-fits() {   # fits MODE ARMS SEED
-  env BASE="$WS" RSL="$RSL" PY="$PY" POOL="$OLD" ARMS="$2" SEEDS="$3" OWN="$F/pools/s$3" STOP_LAYERS=1 APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$F/fits" LOCK="$F/gpu.lock" OTHER='[n]o such job' bash "$MB/step_c_fits.sh" "$1"
+out() { [ "$1" = fd ] && echo "$F/fits" || echo "$F/fits_$1"; }      # a folder for each arm: step_c_fits.sh compares the arms of one folder, and these two differ in the falls on purpose
+fits() {   # fits MODE ARM SEED
+  env BASE="$WS" RSL="$RSL" PY="$PY" POOL="$OLD" ARMS="$2" SEEDS="$3" OWN="$F/pools/s$3" STOP_LAYERS=1 APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$(out "$2")" LOCK="$F/gpu.lock" OTHER='[n]o such job' bash "$MB/step_c_fits.sh" "$1"
 }
 one() {   # one ARM SEED
-  local d=$F/fits/$1_s$2 t; t=$(date -u +%m%d_%H%M%S)
+  local d t; d=$(out "$1")/$1_s$2; t=$(date -u +%m%d_%H%M%S)
   [[ " 7601 7602 7603 " == *" $2 "* && -n $2 ]] || refuse "fit '$2'"; [ -f "$F/draws_s$2.ok" ] || fail "the draws of seed $2 were not checked"
-  mkdir -p "$F/fits" "$F/cut"
+  mkdir -p "$F/cut"
   if [ ! -f "$d/stop/reload_ok" ]; then
     if [ -f "$d/wm.pt.pilot.json" ]; then [ ! -e "$d/stop" ] || mv "$d/stop" "$F/cut/stop_$1_$2_$t"; elif [ -e "$d" ]; then mv "$d" "$F/cut/$1_$2_$t"; fi
     echo "== fit $1 seed $2"; fits fit "$1" "$2"
@@ -58,8 +59,10 @@ pools)
   [ -f "$F/pools/s7603/first_day.json" ] || { aside "$F/pools"; cpu "$MB/go2_first_day.py" pools --bundle "$BUNDLE" --old "$OLD" --out "$F/pools" || fail "no pools"; }
   for s in 7601 7602 7603; do
     [ ! -f "$F/draws_s$s.ok" ] || continue
-    echo "== draws of seed $s"; O=$(fits draws "fd fr" "$s") || { echo "$O"; fail "the draws of seed $s"; }
-    echo "$O"; D=$(sed -n 's/^STEP C DRAWS PASS -> \([^ ]*\).*/\1/p' <<< "$O"); for x in fd fr; do cpu "$MB/go2_first_day.py" shares --fit "$D/${x}_s$s" || fail "$x $s drew other shares"; done; touch "$F/draws_s$s.ok"
+    for x in fd fr; do
+      echo "== draws of $x, seed $s"; O=$(fits draws $x "$s") || { echo "$O"; fail "the draws of $x, seed $s"; }
+      echo "$O"; D=$(sed -n 's/^STEP C DRAWS PASS -> \([^ ]*\).*/\1/p' <<< "$O"); cpu "$MB/go2_first_day.py" shares --fit "$D/${x}_s$s" || fail "$x $s drew other shares"
+    done; touch "$F/draws_s$s.ok"
   done;;
 fit) one fd "$ARG";;
 fit_fr) one fr "$ARG";;

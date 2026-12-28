@@ -1,5 +1,5 @@
-f_check | - | 8192 | 30 | 0834aca9372e | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | check
-f_pools | f_check | 8192 | 90 | 0834aca9372e | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools
-f_fit1 | f_pools | 8192 | 240 | 0834aca9372e | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601
-f_fit2 | f_pools | 8192 | 240 | 0834aca9372e | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602
-f_fit3 | f_pools | 8192 | 240 | 0834aca9372e | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603
+f_check | - | 8192 | 30 | e2b6bc3ba67b | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | check
+f_pools | f_check | 8192 | 90 | e2b6bc3ba67b | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools
+f_fit1 | f_pools | 8192 | 240 | e2b6bc3ba67b | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601
+f_fit2 | f_pools | 8192 | 240 | e2b6bc3ba67b | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602
+f_fit3 | f_pools | 8192 | 240 | e2b6bc3ba67b | wt/first-day/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603
