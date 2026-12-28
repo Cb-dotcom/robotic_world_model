@@ -3,7 +3,8 @@
 #   check       processor: files, hashes, tests
 #   pools       processor: the pools of the three pairs, with (fd) and without falls (fr), and the real draws of all six fits
 #   fit SEED    one fit fd and its stop calibration (7601, 7602, 7603)
-#   fit_fr SEED the same without falls; only after the reading of fd, with its own approval
+#   fit_fr SEED the same without the falling episodes
+#   gap         processor, after e_read: does the gap open again? (RULE-gap-opens-again.md, go2_gap_again.py); a second start prints it again
 # Exit: 0 done; 1 error; 2 refused.
 set -uo pipefail
 refuse() { echo "REFUSED: $*"; exit 2; }
@@ -37,7 +38,7 @@ disk() { local g; g=$(df -BG --output=avail "$CODE" | tr -dc 0-9); [ "${g:-0}" -
 mkdir -p "$F"; cd "$F" || exit 1
 out() { [ "$1" = fd ] && echo "$F/fits" || echo "$F/fits_$1"; }      # a folder for each arm: step_c_fits.sh compares the arms of one folder, and these two differ in the falls on purpose
 fits() {   # fits MODE ARM SEED
-  env BASE="$WS" RSL="$RSL" PY="$PY" POOL="$OLD" ARMS="$2" SEEDS="$3" OWN="$F/pools/s$3" STOP_LAYERS=1 APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$(out "$2")" LOCK="$F/gpu.lock" OTHER='[n]o such job' bash "$MB/step_c_fits.sh" "$1"
+  env FREE_MIB=1 BASE="$WS" RSL="$RSL" PY="$PY" POOL="$OLD" ARMS="$2" SEEDS="$3" OWN="$F/pools/s$3" STOP_LAYERS=1 APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$(out "$2")" LOCK="$F/gpu.lock" OTHER='[n]o such job' bash "$MB/step_c_fits.sh" "$1"
 }
 one() {   # one ARM SEED
   local d t; d=$(out "$1")/$1_s$2; t=$(date -u +%m%d_%H%M%S)
@@ -54,7 +55,7 @@ check)
   disk; for f in "$H24" "$NORM" "$CAL" "$OLD/new.json" "$BUNDLE"; do [ -f "$f" ] || fail "$f is not there"; done
   [[ "$(sha256sum < "$BUNDLE")" == "$BUNDLE_SHA"* ]] || fail "the bundle is not $BUNDLE_SHA"
   cpu -c "import sys; sys.path.insert(0, '$MB'); import go2_first_day as g; d = g.old_part('$OLD')[1]; print('old files', d); sys.exit(d != g.OLD_DIGEST)" || fail "the old files are not those of the laptop"
-  cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_first_day.py" "$AN/tests/test_go2_new_share.py" || fail "a test failed";;
+  cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_first_day.py" "$AN/tests/test_go2_gap_again.py" "$AN/tests/test_go2_new_share.py" || fail "a test failed";;
 pools)
   [ -f "$F/pools/s7603/first_day.json" ] || { aside "$F/pools"; cpu "$MB/go2_first_day.py" pools --bundle "$BUNDLE" --old "$OLD" --out "$F/pools" || fail "no pools"; }
   for s in 7601 7602 7603; do
@@ -66,6 +67,12 @@ pools)
   done;;
 fit) one fd "$ARG";;
 fit_fr) one fr "$ARG";;
-*) refuse "job '$JOB' (check | pools | fit SEED | fit_fr SEED)";;
+gap)
+  G=$WS/wt/ladder/logs/p2/exam31
+  if [ ! -f "$F/gap_again.json" ]; then
+    A=$(compgen -G "$WS/wt/twins/logs/p2/twin_8101_*/h24/wm.pt" | sort | tail -n 1) B=$(compgen -G "$WS/wt/twins-ws/logs/p2/twin_8102_*/h24/wm.pt" | sort | tail -n 1); [ -n "$A" ] && [ -n "$B" ] || fail "a twin is not there"
+    cpu "$AN/go2_gap_again.py" read --exam "$G" --t34 "$WS/wt/t34" --h24 "$H24" --twin-a "$A" --twin-b "$B" --norm "$NORM" --out "$F/gap_again.json" || fail "no reading of the gap"
+  else cpu -c "import json; print('\n'.join(json.load(open('$F/gap_again.json'))['text']))"; fi;;
+*) refuse "job '$JOB' (check | pools | fit SEED | fit_fr SEED | gap)";;
 esac
 echo "FIRST DAY JOB DONE: $JOB $ARG"

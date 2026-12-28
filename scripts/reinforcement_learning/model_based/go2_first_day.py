@@ -29,6 +29,7 @@ need, sha, load = P.need, P.sha256, lambda f: json.loads(Path(f).read_text())
 RUNS = {7601: 7431, 7602: 7432, 7603: 7433}                                       # pair and fit seed: collection seed
 START, OLD = "c9602925006d", ("f030k", "f100k")
 SHARES = {"fd": (0.90, 0.0, 0.05, 0.05), "fr": (0.95, 0.0, 0.05, 0.0)}
+STARTUP = "2c2365ee98be"                                                         # the trainer's startup rows in every fit of the own-falls family and of the live run; they follow the order of the old files
 OLD_DIGEST = "93be91c1fcf2"                                                               # names and bytes of the old files and of startup.json
 FILES = ("segments/manifest.csv", "startup.json", "new.json", "manifest.json")
 listing = lambda d: [ln.split(",") for ln in (Path(d) / "segments/manifest.csv").read_text().split()[1:]]
@@ -56,13 +57,13 @@ def bundle(a):
 
 
 def old_part(pool):
-    """[manifest rows], digest of the old files of a pool"""
+    """[manifest rows in the pool's own order], digest of the old files of a pool (sorted)"""
     pool = Path(pool)
     new = load(pool / "new.json")
-    rows = sorted(r for r in listing(pool) if r[0] not in {*new["calm"], *new["tilted"]})
+    rows = [r for r in listing(pool) if r[0] not in {*new["calm"], *new["tilted"]}]      # the order decides the startup rows: never sort
     need(len(rows) == P.OLD_FILES and all(r[0].startswith(OLD) for r in rows), f"{pool}: {len(rows)} old files, {P.OLD_FILES} of T16 expected")
     h = hashlib.sha256(sha(pool / "startup.json").encode())
-    for r in rows:
+    for r in sorted(rows):
         h.update(f"{r[0]} {sha(pool / 'segments' / f'{r[0]}.csv')}\n".encode())
     return rows, h.hexdigest()[:12]
 
@@ -113,7 +114,7 @@ def check(a):
         mine = [n for n, k in p["episodes"].items() if k == "recovery" or (k == "fall" and arm == "fd")]
         files = {f.stem: f.resolve() for f in (d / "segments").glob("*.csv") if f.name != "manifest.csv"}
         want = {**{r[0]: (Path(p["old"]) / "segments" / f"{r[0]}.csv").resolve() for r in rows}, **{n: (out / "parts" / f"{n}.csv").resolve() for n in mine}}
-        need(new["calm"] == [] and sorted(new["tilted"]) == sorted(mine) and files == want and sorted(r[0] for r in listing(d)) == sorted(want), f"{arm}: other files than planned")
+        need(new["calm"] == [] and sorted(new["tilted"]) == sorted(mine) and files == want and [r[0] for r in listing(d)] == [*(r[0] for r in rows), *sorted(mine)], f"{arm}: other files than planned")
         k = [p["episodes"][n] for n in mine]
         print(f"{arm}: {len(rows)} old files, {k.count('recovery')} own recoveries, {k.count('fall')} own falls, no calm episode, {sum(int(r[2]) for r in listing(d)) / 1e6:.2f} million rows")
     print(f"FIRST DAY POOLS OK: pair {p['pair']}, {sha(out / 'first_day.json')[:12]}")
@@ -123,6 +124,7 @@ def shares(a):
     p, arm = load(Path(a.fit) / "wm.pt.pilot.json"), Path(a.fit).name.split("_s")[0]
     n = np.sum(list(p["new_draws"].values()), 0) / np.sum(list(p["new_draws"].values()))
     want = SHARES[arm]
+    need(p["startup_sha256"].startswith(STARTUP), f"{arm}: other startup rows than in e1 and the live run: {p['startup_sha256'][:12]}, {STARTUP} expected (the order of the old files)")
     got = (n[0], n[1], n[2], n[4] if arm == "fd" else 0.0)
     need(p["new_falls"] == (0.05 if arm == "fd" else None) and n[3] == 0 and all(abs(x - y) <= 0.005 for x, y in zip(got, want)), f"{arm}: drew {n.round(4).tolist()}, planned {want}")
     print(f"DRAWS OK {Path(a.fit).name}: old {got[0]:.4f}, calm {got[1]:.4f}, own recoveries {got[2]:.4f}, own falls {got[3]:.4f}; all fall windows {p['fall_share_expected']:.4f}")
