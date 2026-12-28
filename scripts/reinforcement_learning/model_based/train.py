@@ -321,6 +321,9 @@ class ModelBasedExperiment:
         if getattr(args_cli, "record_imagination", False):
             from imagination_recorder import ImaginationRecorder
             recorder = ImaginationRecorder(self.env, os.path.join(log_dir, "imagination_log.jsonl"))
+        if getattr(args_cli, "penalty_source", None):
+            from penalty_control import PenaltySource
+            PenaltySource(args_cli.penalty_source, self.env, self.alg, recorder, os.path.join(log_dir, "penalty_log.jsonl"), args_cli.seed)
         policy_training = PolicyTraining(
             log_dir,
             env=self.env,

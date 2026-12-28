@@ -136,7 +136,7 @@ def trained(a):
     runs = list(out.glob(f"logs/offline/go2_flat/*_{t['run']}"))
     need(len(runs) == 1, f"{len(runs)} run folders for {a.name}, 1 expected")
     run, text = runs[0], (out / f"train_{a.name}.log").read_text(errors="replace")
-    it0, steps0, lr0 = adam_steps(P["start"])
+    it0, steps0, lr0 = adam_steps(t.get("start", P["start"]))                   # jobs 4 and 7: a walker or weight of its own
     last, n = it0 + UPDATES - 1, UPDATES
     done = re.findall(r"^Training completed\. Policy saved to logs/offline/go2_flat/([^/\s]+)\.$", text, re.M)
     need(done == [run.name], f"no unique completion record: {done}")
@@ -150,7 +150,7 @@ def trained(a):
     need(len(frac) >= n / 2 and abs(share - SHARE) <= SHARE_TOL, f"share of reset starts {share:.3f} in {len(frac)} updates, wanted {SHARE:.3f} +- {SHARE_TOL} (T34)")
     r = load(run / "run_args.json")
     want = {"seed": t["ppo_seed"], "mode": "paper_warm", "task": "go2_flat"}
-    need({k: r[k] for k in want} == want and r["resolved_config"]["environment_config"]["uncertainty_penalty_weight"] == -1.0
+    need({k: r[k] for k in want} == want and r["resolved_config"]["environment_config"]["uncertainty_penalty_weight"] == t.get("penalty_weight", -1.0)
          and r["world_model_checkpoint"]["sha256"] == t["model_sha256"] and r["git"]["dirty"] is False and r["args"]["init_policy_optimizer"] is True,
          "run_args.json is not the planned training")
     policy = run / f"policy_{last}.pt"

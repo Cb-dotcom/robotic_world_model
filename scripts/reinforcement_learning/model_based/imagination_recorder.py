@@ -85,7 +85,8 @@ class ImaginationRecorder:
         track = env.imagination_reward_per_step.get("track_lin_vel_xy_exp")
         self.sums["tracking"] += math.nan if track is None else track.double().sum()
         self.sums["uncertainty"] += env.epistemic_uncertainty.double().sum()
-        self.sums["penalty"] += (env.f1_penalty if env._f1_on() else env.epistemic_uncertainty).double().sum()
+        paid = getattr(env, "paid_signal", None)                                 # penalty_control.py: another robot's, or the distance to START
+        self.sums["penalty"] += (env.f1_penalty if env._f1_on() else env.epistemic_uncertainty if paid is None else paid).double().sum()
 
     def write(self, iteration):
         """End of one PPO update: append its line and start again from zero."""

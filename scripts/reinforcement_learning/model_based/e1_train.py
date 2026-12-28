@@ -20,6 +20,7 @@ Go2 study (plan v6 amendment A3, 21 Nov 2026), task go2_flat only (go2_study.py 
 --init-policy-optimizer                  T22: also continue that checkpoint's Adam state and learning rate
 --lazy-start-data                        gather the start windows on demand: same batches, far less GPU memory
 --sample-states                          draw each imagined state from the driving head's predicted spread (envs/base.py)
+--penalty-source SOURCE                  what the penalty weight multiplies: own | shuffled:FILE | near:WEIGHT (penalty_control.py)
 --record-imagination (p15_train.py)      imagined falls by kind of start, tracking and uncertainty of every update
 Each prints one "[go2] ..." line with hashes; go2_settings.json is written into the run folder by the queue.
 """
@@ -73,6 +74,7 @@ def main(argv=None):
                      help="A4 D6: share of imagination resets that start from a recorded reset state with zero memory")
     pre.add_argument("--lazy-start-data", action="store_true", help="gather start windows on demand (same batches, less memory)")
     pre.add_argument("--sample-states", action="store_true", help="step C: sample imagined states from the predicted spread")
+    pre.add_argument("--penalty-source", default=None, help="penalty control: own | shuffled:FILE | near:WEIGHT")
     pre.add_argument("--max-iterations", type=int, default=None,
                      help="development checks only (A4): stop PPO after this many iterations (default: the recipe's)")
     known, rest = pre.parse_known_args(argv)
@@ -145,7 +147,9 @@ def main(argv=None):
             T.args_cli.startup_reset_share = float(known.startup_share)
             print(f"[d6] startup resets: share {known.startup_share}, {len(BaseEnv.startup_reset_raw[0])} recorded reset "
                   f"states, {known.startup_resets} sha256 {go2_study.sha256(known.startup_resets)}", flush=True)
-        # both absent from run_args.json when off, as in earlier runs
+        # all absent from run_args.json when off, as in earlier runs
+        if known.penalty_source is not None:
+            T.args_cli.penalty_source = known.penalty_source
         if known.lazy_start_data:
             T.args_cli.lazy_start_data = True
         if known.sample_states:
