@@ -60,7 +60,7 @@ def test_the_drawn_shares(pool, tmp_path, arm, monkeypatch, capsys):  # noqa: F8
 
 
 def test_order_of_the_pairs():
-    assert [ld.fit_of(k) for k in ld.PAIRS] == [7621, 7622, 7623] * 2 and [ld.ppo_of(k) for k in ld.PAIRS] == list(range(7631, 7637))
+    assert [ld.fit_of(k) for k in ld.PAIRS] == [7621, 7622, 7623] * 3 and [ld.ppo_of(k) for k in ld.PAIRS] == list(range(7631, 7640))
 
 
 def test_fit_script():

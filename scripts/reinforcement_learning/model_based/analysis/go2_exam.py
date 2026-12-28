@@ -11,10 +11,9 @@ usual  one recording of go2_branch_record.py, the usual commands, a new one ever
   read31  --out DIR                                   job 2
   ladder  --run DIR                                   job 5
 
-PAIR RULE  "safer": at most half of the falls in total AND fewer in at least 5 pairs. Not decided: under 20 falls in the larger arm, or under 5 pairs.
-           Everything else: not shown. A pair counts only if both walkers keep the walking guard.
-GUARD      job 2: on both floors tracking at least START - 0.030 and speed ratio at least 0.90 of START's, same recordings (START reaches 0.79 there, so
-           T34's fixed 0.80 cannot be used; 0.80 is 0.90 of what START has with the usual commands). Job 5: T34's guard on the usual recordings, both floors.
+PAIR RULE  "safer": at most half of the falls in total AND fewer in at least 5 of 6 pairs (7 of 9). Not decided: under 20 falls in the larger arm, or fewer
+           pairs than that. Everything else: not shown. In job 5 two or three pairs share a model, so "safer" also needs fewer falls in the sum of every fit seed. A pair counts only if both walkers keep the walking guard.
+GUARD      job 2: on both floors speed ratio at least 0.90 of START's and speed error at most 1.25 times START's, same recordings (orders 17.55). Job 5: T34's guard on the usual recordings, both floors.
 Exit: 0 done, 1 a rule failed or an error.
 """
 import argparse
@@ -37,7 +36,7 @@ LADDER = [("hard", SLIP, 8311), ("hard", SLIP, 8312), ("usual", SLIP, 8313), ("u
 T37 = dict(ON3701="e0a50e9e6cc5", OFF3701="a5b26cae7877", ON3702="dab8a6eb0f67", OFF3702="0c2bf13d0b1b", ON3703="363ada0ce8c8", OFF3703="670e2e54cffc",
            ON3704="522fbb74648c", OFF3704="1d55bc4b1623", ON3705="7d6de32c5721", OFF3705="63d07932dd80", ON3706="c230a98ae77a", OFF3706="223e2ce446d6")
 KEEP = ("next_state", "action", "command", "done", "terminated", "time_out", "metadata")
-MIN_FALLS, MIN_PAIRS, TRACK, RATIO, RATIO_FIXED = 20, 5, 0.030, 0.90, 0.80
+MIN_FALLS, MIN_PAIRS, TRACK, RATIO, RATIO_FIXED, ERROR = 20, {6: 5, 9: 7}, 0.030, 0.90, 0.80, 1.25
 
 
 # ------------------------------------------------------------------------------------------------------ lists
@@ -147,13 +146,15 @@ def collect(folders, plan):
     return W
 
 
-def pair_rule(new, old, guard=()):
-    """new, old {pair: falls}; guard = pairs that do not count -> (word, line)"""
+def pair_rule(new, old, guard=(), fits=0):
+    """new, old {pair: falls}; guard = pairs that do not count; fits = pairs k and k + fits share a model -> (word, line)"""
+    least = MIN_PAIRS[len(set(new) & set(old))]
     ks = [k for k in sorted(set(new) & set(old)) if k not in guard]
     a, b, fewer, more = sum(new[k] for k in ks), sum(old[k] for k in ks), sum(new[k] < old[k] for k in ks), sum(new[k] > old[k] for k in ks)
-    word = ("not decided" if len(ks) < MIN_PAIRS or max(a, b) < MIN_FALLS else "safer" if 2 * a <= b and fewer >= MIN_PAIRS else
-            "less safe" if 2 * b <= a and more >= MIN_PAIRS else "not shown")
-    return word, f"{a} against {b} falls, fewer in {fewer} of {len(ks)} pairs" + (f", left out for the walking guard: {sorted(guard)}" if guard else "")
+    sums = [(sum(new[k] for k in g), sum(old[k] for k in g)) for g in ([k for k in ks if k % fits == j % fits] for j in range(1, fits + 1))] if fits else []
+    word = ("not decided" if len(ks) < least or max(a, b) < MIN_FALLS else "safer" if 2 * a <= b and fewer >= least and all(x < y for x, y in sums) else
+            "less safe" if 2 * b <= a and more >= least and all(x > y for x, y in sums) else "not shown")
+    return word, f"{a} against {b} falls, fewer in {fewer} of {len(ks)} pairs" + (f", by fit seed {', '.join(f'{x} / {y}' for x, y in sums)}" if fits else "") + (f", left out for the walking guard: {sorted(guard)}" if guard else "")
 
 
 def missed(W, conditions, fixed):
@@ -163,16 +164,17 @@ def missed(W, conditions, fixed):
         for c in conditions:
             x, s = w[c], W["START"][c]
             low = RATIO_FIXED if fixed else RATIO * s["speed_ratio"]
-            if n != "START" and (x["tracking"] < s["tracking"] - TRACK - 1e-12 or x["speed_ratio"] < low - 1e-12):
-                out.setdefault(n, []).append(f"{' '.join(c)}: tracking {x['tracking']:.3f} (START {s['tracking']:.3f}), speed ratio {x['speed_ratio']:.3f} (at least {low:.3f})")
+            slow = x["tracking"] < s["tracking"] - TRACK - 1e-12 if fixed else x["speed_error"] > ERROR * s["speed_error"] + 1e-12
+            if n != "START" and (slow or x["speed_ratio"] < low - 1e-12):
+                out.setdefault(n, []).append(f"{' '.join(c)}: tracking {x['tracking']:.3f} (START {s['tracking']:.3f}), speed error {x['speed_error']:.3f} (START {s['speed_error']:.3f}), speed ratio {x['speed_ratio']:.3f} (at least {low:.3f})")
     return out
 
 
-def compare(W, bad, new, old, c):
+def compare(W, bad, new, old, c, fits=0):
     get = lambda g: {w["pair"]: (w[c]["falls"], n) for n, w in W.items() if w["group"] == g}
     a = get(new)
     b = {k: (W["START"][c]["falls"], "START") for k in a} if old == "START" else get(old)
-    return pair_rule({k: v[0] for k, v in a.items()}, {k: v[0] for k, v in b.items()}, sorted(k for k in set(a) & set(b) if {a[k][1], b[k][1]} & set(bad)))
+    return pair_rule({k: v[0] for k, v in a.items()}, {k: v[0] for k, v in b.items()}, sorted(k for k in set(a) & set(b) if {a[k][1], b[k][1]} & set(bad)), fits)
 
 
 def table(W):
@@ -191,10 +193,12 @@ def finish(out, name, W, bad, readings, lines):
     (Path(out) / f"{name}.json").write_text(json.dumps(dict(readings=readings, guard_missed=bad, walkers={n: {" ".join(k) if isinstance(k, tuple) else k: v for k, v in w.items()} for n, w in W.items()}, tool_sha256=sha(__file__)), indent=1))
 
 
-def lines_of(W, bad, asked):
+def lines_of(W, bad, asked, fits=0):
     out, R = [], {}
     for key, new, old, c, vote, text in asked:
-        word, why = compare(W, bad, new, old, c)
+        word, why = compare(W, bad, new, old, c, fits)
+        e = [np.mean([w[c]["speed_error"] for w in W.values() if w["group"] == g]) for g in (new, old)]      # a safer walker that follows worse is not simply better
+        why += f"; mean speed error {e[0]:.3f} against {e[1]:.3f} m/s"
         R[key] = dict(result=word, numbers=why, vote=vote)
         out.append(f"{'READING' if vote else 'printed, no vote'} | {text}, {' '.join(c)}: {word.upper()} ({why})")
     return R, out
@@ -213,14 +217,15 @@ def read31(a):
 
 def ladder(a):
     run = Path(a.run)
-    W = collect([run / "start", *(run / f"pair_{k}" for k in range(1, 7))], LADDER)
-    need({g: sum(w["group"] == g for w in W.values()) for g in ("START", *"hcnf")} == dict(START=1, h=6, c=6, n=6, f=6), "not the 24 walkers and START")
+    n = int((run / "pairs").read_text())                                       # 6 or 9, fixed by the time of the first training
+    W = collect([run / "start", *(run / f"pair_{k}" for k in range(1, n + 1))], LADDER)
+    need(n in MIN_PAIRS and {g: sum(w["group"] == g for w in W.values()) for g in ("START", *"hcnf")} == dict(START=1, h=n, c=n, n=n, f=n), f"not the {4 * n} walkers and START")
     bad = missed(W, [("usual", SLIP), ("usual", NORMAL)], True)
     H, U = ("hard", SLIP), ("usual", NORMAL)
     asked = [("C_H", "c", "h", H, True, "START's ordinary walking"), ("N_C", "n", "c", H, True, "near-falls on top"), ("F_N", "f", "n", H, True, "own falls on top"), ("F_N_normal", "f", "n", U, True, "own falls on top"),
              ("H_START", "h", "START", H, False, "practice in H24 against START"), *((f"{x}_{y}_usual", x, y, ("usual", SLIP), False, t) for x, y, t in (("c", "h", "START's ordinary walking"), ("n", "c", "near-falls on top"), ("f", "n", "own falls on top"))),
              ("C_H_normal", "c", "h", U, False, "START's ordinary walking"), ("N_C_normal", "n", "c", U, False, "near-falls on top")]
-    R, L = lines_of(W, bad, asked)
+    R, L = lines_of(W, bad, asked, 3)
     finish(run, "ladder", W, bad, R, L)
 
 

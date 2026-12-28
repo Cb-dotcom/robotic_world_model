@@ -2,16 +2,17 @@
 """START's ladder (orders 17.51 F, RULE-ladder.md): what does START have to give, nothing, ordinary walking, near-falls or falls? CPU only.
 
 arm  model                                         old / calm / near-falls / falls, shares of the standard draws
-h    H24 itself, stop layer from w6a's pool        -
+h    H24 itself                                    -
 c    lc, three new fits                            90 / 10 / 0 / 0
 n    ln, three new fits                            85 / 10 / 5 / 0
 f    w6a, the fits of W6                           80 / 10 / 5 / 5
 All from W6's pool w6a: the same old files, the same calm episodes, the same near-falls. Fit seeds 7621 to 7623.
+The stop layers of all four arms are made from lc's pool: no fall of START is in it (orders 17.55).
 
   pools  --w6 POOLS --out NEW            the pools of lc and ln, as links into W6's
   check  --out POOLS                     also run by step_c_fits.sh before every fit
   shares --fit DIR                       the draws of one fit are the planned ones
-  plan   --start PT --fits DIR --w6-fits DIR --hstop DIR --t16-data DIR --start-data DIR --asset NPZ --pose-ref NPZ --out DIR   list.json: 24 trainings, before the first one
+  plan   --start PT --fits DIR --w6-fits DIR --stops DIR --t16-data DIR --start-data DIR --asset NPZ --pose-ref NPZ --out DIR   list.json: the trainings of nine pairs, before the first one; 7 to 9 only if the first training takes under 20 minutes
   jobs   --out DIR --pair K              name, run, training seed, model of the pair's four trainings
   same   --out DIR --pair K              the four trainings of a pair differ only in the model
   models --out DIR --norm NPZ --new JSON kept and calm tips of every model on START's new recordings (printed, no vote)
@@ -31,10 +32,10 @@ import go2_w6 as w6  # noqa: E402
 need, sha, load = P.need, P.sha256, gp.load
 
 SHARES = {"lc": (0.90, 0.10, 0.0), "ln": (0.85, 0.10, 0.05)}
-ARMS, FITS, PAIRS = ("h", "c", "n", "f"), (7621, 7622, 7623), range(1, 7)
+ARMS, FITS, PAIRS = ("h", "c", "n", "f"), (7621, 7622, 7623), range(1, 10)
 W6A = {7621: "0b88607b3bf7", 7622: "ffea12533596", 7623: "40daa9b93b66"}
 FILES = ("segments/manifest.csv", "startup.json", "new.json", "manifest.json")
-fit_of, ppo_of = (lambda k: FITS[(k - 1) % 3]), (lambda k: 7630 + k)              # pair k; pairs 1 to 3 hold every model once
+fit_of, ppo_of = (lambda k: FITS[(k - 1) % 3]), (lambda k: 7630 + k)              # pair k; every three pairs hold every model once
 
 
 def planned(base):
@@ -114,14 +115,16 @@ def plan(a):
     inputs(h24, Path(a.t16_data), Path(a.start_data), a.asset, a.pose_ref)
     need(sha(a.start).startswith(gp.START_SHA), f"{a.start} is not START")
     need(load(Path(a.t16_data) / "manifest.json")["startup_reset_share"] == gp.SHARE, "another share of reset starts")
-    model = {"h": lambda s: Path(a.hstop) / "stop/wm_stop.pt", "c": lambda s: Path(a.fits) / f"lc_s{s}/stop/wm_stop.pt", "n": lambda s: Path(a.fits) / f"ln_s{s}/stop/wm_stop.pt",
-             "f": lambda s: Path(a.w6_fits) / f"w6a_s{s}/stop/wm_stop.pt"}
+    model = {"h": lambda s: Path(a.stops) / "h24/stop/wm_stop.pt", "c": lambda s: Path(a.fits) / f"lc_s{s}/stop/wm_stop.pt", "n": lambda s: Path(a.fits) / f"ln_s{s}/stop/wm_stop.pt",
+             "f": lambda s: Path(a.stops) / f"w6a_s{s}/stop/wm_stop.pt"}
+    for s in FITS:                                                   # F is W6's model with a new stop layer
+        w = Path(a.w6_fits) / f"w6a_s{s}"
+        need(sha(w / "stop/wm_stop.pt").startswith(W6A[s]) and {load(d / "option1.json")["wm_sha256"] for d in (w / "stop", model["f"](s).parent)} == {sha(w / "wm.pt")}, f"w6a {s} is not W6's model")
     trainings = []
     for k in PAIRS:
         for arm in ARMS[k % 4:] + ARMS[:k % 4]:                     # another arm first in every pair
             m = model[arm](fit_of(k)).resolve()
             need((m.parent / "reload_ok").is_file(), f"{m} is not checked")
-            need(arm != "f" or sha(m).startswith(W6A[fit_of(k)]), f"{m} is not W6's model")
             trainings.append(dict(name=f"{arm}_p{k}", arm=arm, pair=k, fit_seed=None if arm == "h" else fit_of(k), ppo_seed=ppo_of(k), run=ppo_of(k) * 10 + ARMS.index(arm) + 1, model=str(m), model_sha256=sha(m)))
     new = json.dumps(dict(start=str(Path(a.start).resolve()), start_sha256=sha(a.start), h24_sha256=sha(h24), updates=gp.UPDATES, startup_share=gp.SHARE, trainings=trainings,
                           tool_sha256=[sha(__file__), sha(gp.__file__)]), indent=1)
@@ -183,7 +186,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="mode", required=True)
     modes = dict(pools=(pools, ("w6", "out")), check=(check, ("out",)), shares=(shares, ("fit",)), jobs=(jobs, ("out", "pair")), same=(same, ("out", "pair")), models=(models, ("out", "norm", "new")),
-                 plan=(plan, ("start", "fits", "w6-fits", "hstop", "t16-data", "start-data", "asset", "pose-ref", "out")))
+                 plan=(plan, ("start", "fits", "w6-fits", "stops", "t16-data", "start-data", "asset", "pose-ref", "out")))
     for mode, (_, names) in modes.items():
         s = sub.add_parser(mode)
         for n in names:

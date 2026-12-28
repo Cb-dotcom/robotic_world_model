@@ -5,10 +5,11 @@
 #   exam ROUND       job 2: START, T34's 18 and T37's 12 walkers, one of four rounds of 31 recordings with the hard command list
 #   exam_read        processor: the reading
 #   pools            processor: the pools of the arms c and n, and the real draws of their six fits, counted
-#   hstop            H24 gets its stop layer from w6a's pool (1 minute), as every other arm
+#   stops            H24 and w6a's three models get stop layers from the pool of arm c, as every arm: no fall of START in it (a minute each)
 #   fit SEED         the fits of c and n with one seed, with their stop layers (step_c_fits.sh)
 #   start            START's 8 recordings; they stay whole
-#   pair K           START practises 300 updates in each of the four arms, then the 32 recordings of these walkers
+#   pair K           START practises 300 updates in each of the four arms, then the 32 recordings of these walkers. The time of the very first training
+#                    fixes the number of pairs: under 20 minutes nine, else six; then the pairs 7 to 9 end at once
 #   ladder_read      processor: the readings, and kept and calm tips of the ten models
 # Exit: 0 done; 1 error; 2 refused.
 set -uo pipefail
@@ -59,8 +60,8 @@ record() {   # record FOLDER FILTER [--whole]: the recordings of FOLDER/jobs.txt
     cpu "$AN/go2_exam.py" summary --out "$dir" --name "$name" $([[ $name != START_* ]] || echo --whole) && [ -f "$dir/$name/summary.json" ] || fail "the recording $name does not count"
   done 7< "$dir/jobs.txt"
 }
-plan() { cpu "$MB/go2_ladder.py" plan --start "$START" --fits "$L/fits" --w6-fits "$W6/w6_fits" --hstop "$L/h24" --t16-data "$T16" --start-data "$DATA" --asset "$ASSET" --pose-ref "$CAL" --out "$L"; }
-stop_ok() { cpu "$AN/go2_practice_h24.py" stop --stop "$1/stop" --wm "$2" --norm "$NORM" --calibration "$CAL" --sha "$(sha256sum < "$2" | cut -c1-12)" --like "$W6"/w6_fits/w6a_s762[123]/stop/option1.json; }
+plan() { cpu "$MB/go2_ladder.py" plan --start "$START" --fits "$L/fits" --w6-fits "$W6/w6_fits" --stops "$L/stops" --t16-data "$T16" --start-data "$DATA" --asset "$ASSET" --pose-ref "$CAL" --out "$L"; }
+stop_ok() { cpu "$AN/go2_practice_h24.py" stop --stop "$1/stop" --wm "$2" --norm "$NORM" --calibration "$CAL" --sha "$(sha256sum < "$2" | cut -c1-12)" --like "$L/stops/h24/stop/option1.json"; }      # one pool and one setting for all ten
 mkdir -p "$EXAM" "$L"; cd "$L" || exit 1
 
 case $JOB in
@@ -80,40 +81,45 @@ pools)
     echo "== draws of seed $s"; O=$(env BASE="$WS" RSL="$RSL" PY="$PY" ARMS="lc ln" SEEDS="$s" OWN="$L/pools" bash "$MB/step_c_fits.sh" draws) || { echo "$O"; fail "the draws of seed $s"; }
     echo "$O"; D=$(sed -n 's/^STEP C DRAWS PASS -> \([^ ]*\).*/\1/p' <<< "$O"); for x in lc ln; do cpu "$MB/go2_ladder.py" shares --fit "$D/${x}_s$s" || fail "$x $s drew other shares"; done; touch "$L/draws_s$s.ok"
   done;;
-hstop)
-  [ ! -f "$L/h24/stop/reload_ok" ] || { echo "== done before"; exit 0; }
-  mkdir -p "$L/h24"; aside "$L/h24/stop"
-  gpu "$L/h24/stop.log" 3600 "$AN/go2_stop_retrain.py" --wm "$H24" --norm "$NORM" --segments "$W6/w6_pools/w6a/segments" --calibration "$CAL" --out "$L/h24/stop" --device cuda:0 --model-name wm_stop.pt
-  stop_ok "$L/h24" "$H24" || { tail -n 8 "$L/h24/stop.log" | cut -c1-300; fail "H24 has no usable stop layer"; };;
+stops)
+  while read -r N WM <&6; do
+    D=$L/stops/$N; [ ! -f "$D/stop/reload_ok" ] || { echo "$N: kept"; continue; }
+    mkdir -p "$D"; aside "$D/stop"; echo "== stop layer $N"
+    gpu "$D/stop.log" 3600 "$AN/go2_stop_retrain.py" --wm "$WM" --norm "$NORM" --segments "$L/pools/lc/segments" --calibration "$CAL" --out "$D/stop" --device cuda:0 --model-name wm_stop.pt
+    stop_ok "$D" "$WM" || { tail -n 8 "$D/stop.log" | cut -c1-300; fail "$N has no usable stop layer"; }
+  done 6< <(echo "h24 $H24"; for s in 7621 7622 7623; do echo "w6a_s$s $W6/w6_fits/w6a_s$s/wm.pt"; done);;
 fit)
+  [ -f "$L/stops/h24/stop/reload_ok" ] || fail "the stop layers of H24 and w6a come first"
   [[ " 7621 7622 7623 " == *" $ARG "* && -n $ARG ]] || refuse "fit '$ARG'"; [ -f "$L/draws_s$ARG.ok" ] || fail "the draws of seed $ARG were not checked"
   for x in lc ln; do
     D=$L/fits/${x}_s$ARG; mkdir -p "$L/fits" "$L/cut"; T=$(date -u +%m%d_%H%M%S)
     if [ ! -f "$D/stop/reload_ok" ]; then
       if [ -f "$D/wm.pt.pilot.json" ]; then [ ! -e "$D/stop" ] || mv "$D/stop" "$L/cut/stop_${x}_${ARG}_$T"; elif [ -e "$D" ]; then mv "$D" "$L/cut/${x}_${ARG}_$T"; fi
       echo "== fit $x seed $ARG"
-      env BASE="$WS" RSL="$RSL" PY="$PY" STOP_LAYERS=1 STOP_POOL="$W6/w6_pools/w6a/segments" ARMS="$x" SEEDS="$ARG" OWN="$L/pools" APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$L/fits" LOCK="$L/gpu.lock" OTHER='[n]o such job' \
+      env BASE="$WS" RSL="$RSL" PY="$PY" STOP_LAYERS=1 STOP_POOL="$L/pools/lc/segments" ARMS="$x" SEEDS="$ARG" OWN="$L/pools" APPROVED="$(git -C "$CODE" rev-parse HEAD)" OUT="$L/fits" LOCK="$L/gpu.lock" OTHER='[n]o such job' \
         bash "$MB/step_c_fits.sh" fit
     fi
     [ -f "$D/stop/reload_ok" ] && cpu "$MB/go2_ladder.py" shares --fit "$D" && stop_ok "$D" "$D/wm.pt" || fail "the fit $x $ARG does not count"
   done;;
 start) cpu "$AN/go2_exam.py" trained --run "$L" --start "$START" --pair 0 --out "$L/start" || fail "no list"; record "$L/start" . ;;
 pair)
-  [[ $ARG =~ ^[1-6]$ ]] || refuse "pair '$ARG' (1 to 6)"
+  [[ $ARG =~ ^[1-9]$ ]] || refuse "pair '$ARG' (1 to 9)"
+  if [ "$ARG" != 1 ]; then [ -f "$L/pairs" ] || fail "pair 1 has not fixed the number of pairs"; [ "$ARG" -le "$(cat "$L/pairs")" ] || { echo "== six pairs only: the first training took 20 minutes or more"; exit 0; }; fi
   plan || fail "the inputs are not the planned ones"
   while read -r N RUN SEED WM <&6; do
     [ ! -f "$L/trained/$N.json" ] || { echo "$N: kept"; continue; }
-    aside "$L"/logs/offline/go2_flat/*_"$RUN" "$L/train_$N.log"; echo "== training $N"
+    aside "$L"/logs/offline/go2_flat/*_"$RUN" "$L/train_$N.log"; echo "== training $N"; T0=$(date +%s)
     # the recipe of T34; new here: --lazy-start-data (same batches, less memory) and --record-imagination (changes nothing in the training)
     gpu "$L/train_$N.log" "${TRAIN:-10800}" "$MB/e1_train.py" --wm-checkpoint "$WM" --penalty-weight -1.0 --reward-contract s2 --asset-trace "$ASSET" --start-data "$DATA" --init-policy-checkpoint "$START" --init-policy-optimizer \
       --max-iterations 300 --startup-resets "$T16/reset_states.npz" --startup-share $SHARE --lazy-start-data paper_warm "$RUN" go2_flat --seed "$SEED" --record-imagination
     cpu "$AN/go2_practice.py" trained --out "$L" --name "$N" || { tail -n 8 "$L/train_$N.log" | cut -c1-300; fail "the training of $N does not count"; }
+    [ -f "$L/pairs" ] || { T0=$(( $(date +%s) - T0 )); [ $T0 -lt "${QUICK:-1200}" ] && echo 9 > "$L/pairs" || echo 6 > "$L/pairs"; echo "== first training $T0 s: $(cat "$L/pairs") pairs"; }
   done 6< <(cpu "$MB/go2_ladder.py" jobs --out "$L" --pair "$ARG")
   cpu "$MB/go2_ladder.py" same --out "$L" --pair "$ARG" && cpu "$AN/go2_exam.py" trained --run "$L" --start "$START" --pair "$ARG" --out "$L/pair_$ARG" || fail "pair $ARG is not as planned"
   record "$L/pair_$ARG" . ;;
 ladder_read)
   [ -f "$L/models.json" ] || cpu "$MB/go2_ladder.py" models --out "$L" --norm "$NORM" --new "$L/models.json" | tee "$L/models.txt"
   cpu "$AN/go2_exam.py" ladder --run "$L" && [ -f "$L/models.json" ] || fail "no reading"; cat "$L/models.txt";;
-*) refuse "job '$JOB' (check | exam ROUND | exam_read | pools | hstop | fit SEED | start | pair K | ladder_read)";;
+*) refuse "job '$JOB' (check | exam ROUND | exam_read | pools | stops | fit SEED | start | pair K | ladder_read)";;
 esac
 echo "== $JOB $ARG done"
