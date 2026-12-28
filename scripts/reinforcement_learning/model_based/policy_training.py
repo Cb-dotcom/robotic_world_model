@@ -22,6 +22,8 @@ class PolicyTraining:
         save_interval=200,
         max_iterations=1000,
         export_dir=None,
+        recorder=None,
+        stop_file=None,
         ):
         self.env = env
         self.alg = alg
@@ -43,6 +45,8 @@ class PolicyTraining:
         self.tot_timesteps = 0
         self.tot_time = 0
         self.current_learning_iteration = 0
+        self.recorder = recorder          # imagination_recorder.ImaginationRecorder, opt-in
+        self.stop_file = stop_file        # opt-in: end after the number of updates written in this file, once it exists
 
     def learn(self):
         state_history, action_history = self.env.prepare_imagination()
@@ -106,6 +110,8 @@ class PolicyTraining:
             stop = time.time()
             learn_time = stop - start
             self.current_learning_iteration = it
+            if self.recorder is not None:
+                self.recorder.write(it)
 
             # Logging info and save checkpoint
             if self.log_dir is not None:
@@ -116,6 +122,10 @@ class PolicyTraining:
                     self.save(os.path.join(self.log_dir, f"policy_{it}.pt"))
 
             ep_infos.clear()
+            if self.stop_file is not None and os.path.exists(self.stop_file):
+                with open(self.stop_file) as f:
+                    if it + 1 - start_iter >= int(f.read()):
+                        break
         self.save(os.path.join(self.log_dir, f"policy_{it}.pt"))
 
     def log(self, locs: dict, width: int = 80, pad: int = 35):
