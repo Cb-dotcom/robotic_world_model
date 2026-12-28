@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A warning on ground where START has never fallen (orders 17.63, 17.64, RULE-new-ground.md). CPU only. Moments, labels, spread, cue learners and AUROC are those of go2_three_models.py.
+"""A warning under loads from which neither the models nor the two references have seen a fall (orders 17.63, 17.64, 17.67, RULE-new-ground.md). CPU only. Moments, labels, spread, cue learners and AUROC are those of go2_three_models.py.
 
 GROUNDS     R1: 1 kg, 0.10 m to the right. L2: 2 kg, 0.10 m to the left.
 SIGNALS     A, the uncertainty line: spread over H24 and the twins A and B on START's imagined path, as in T40. B, the model line, not uncertainty: highest imagined tilt on the same paths, mean of the three models.
@@ -23,6 +23,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 import go2_three_models as tm  # noqa: E402
 need, st, sm = tm.need, tm.st, tm.sm
+_auc = tm.auc
+tm.auc = lambda v, y, w=None: float("nan") if (x := _auc(v, y, w)) is None else x        # a draw without a falling robot: with few falls some of the 2,000 are like that
 
 GROUNDS = dict(R1=dict(kg=1.0, left=-0.10, seeds=(7481, 7482), words="1 kg on the right"), L2=dict(kg=2.0, left=0.10, seeds=(7483, 7484), words="2 kg on the left"))
 PINNED = dict(tm.PINNED, B="49e96169b7fd")
@@ -69,7 +71,7 @@ def reading(falls, diff):
         if few:
             out[s] = ("not decided", f"not decided: under {tm.MIN_TEST} usable falls with " + " and ".join(GROUNDS[g]["words"] for g in few))
         elif all(ok.values()):
-            out[s] = ("yes", f"On two loads where START had never fallen, {SAY[s]} warned of falls better than tilt and than a cue learned on another ground.")
+            out[s] = ("yes", f"On two loads from which neither the models nor the two references had seen a fall, {SAY[s]} warned of falls after a new command better than tilt and than a cue learned on the slippery floor.")
         else:
             out[s] = ("not shown", f"not shown for {SAY[s]}, with 1 kg on the right and 2 kg on the left and three models")
     if out["B"][0] == "yes" and out["A"][0] == "not shown":
@@ -116,7 +118,7 @@ def run(a):
         T += [f"{g}, {GROUNDS[g]['words']}: {len(y)} usable changes in 2 recordings, {falls[g]} with a fall, median {np.median(m['steps'][y]) * .02:.2f} s after the command",
               f"  AUROC: A spread {f(auroc[g]['A'])}; B imagined tilt {f(auroc[g]['B'])}; tilt before {f(auroc[g]['tilt'])}; slippery-floor cue {f(auroc[g]['cue'])}",
               *(f"  {s} minus tilt {d(diff[s][g]['tilt'])}; {s} minus cue {d(diff[s][g]['cue'])}: {'passes' if all(passes(diff[s][g][r]) for r in REFS) else 'does not pass'} here" for s in "AB")]
-        prints += [f"  {g}: A minus B {d(tm.compare(sig['A'], sig['B'], y, m['robot'])[2])}; five heads of H24 {tm.auc(R['H24'][1], y):.2f}; size of the command change {tm.auc(size, y):.2f}; imagined tilt "
+        prints += [f"  {g}: A minus B {d(tm.compare(sig['A'], sig['B'], y, m['robot'])[2])}; three models minus five heads of H24 {d(tm.compare(sig['A'], R['H24'][1], y, m['robot'])[2])}; five heads of H24 {tm.auc(R['H24'][1], y):.2f}; size of the command change {tm.auc(size, y):.2f}; tilt of the last row the models see {tm.auc(tm.up.tilt(m['hist_state'][:, tm.H - 1]), y):.2f}; imagined tilt "
                    + ", ".join(f"{n} {tm.auc(x[2], y):.2f}" for n, x in R.items()),
                    f"  {g}: falls caught at 5 % false alarms: A {100 * tm.caught(sig['A'], y):.0f} %, B {100 * tm.caught(sig['B'], y):.0f} %, tilt {100 * tm.caught(ref['tilt'], y):.0f} %, cue {100 * tm.caught(ref['cue'], y):.0f} %; falls to the left {sum(left)} of {len(left)}",
                    f"  {g}: START falls in the model, % of the runs, at the real falls / at the other changes: " + ", ".join(f"{n} {100 * x[3][y].mean():.1f} / {100 * x[3][~y].mean():.1f}" for n, x in R.items())]

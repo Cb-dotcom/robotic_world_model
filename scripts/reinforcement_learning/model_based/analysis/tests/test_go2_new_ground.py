@@ -1,8 +1,11 @@
 """go2_new_ground.py: the reading table on hand-made numbers, and the whole reading on small made-up recordings (CPU)."""
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace as N
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import go2_new_ground as g  # noqa: E402
@@ -41,3 +44,30 @@ def test_side_of_a_fall(tmp_path):
     z["next_state"][140, :, 7] = (.8, -.8)                                       # gravity towards y > 0: the left side is down
     np.savez(tmp_path / "a.npz", **z)
     assert g.to_the_left(tmp_path / "a.npz") == [True, False]
+
+
+@pytest.mark.parametrize("few", [1, 2, 4, 8])
+def test_whole_run_with_few_falls_on_one_ground(few, tmp_path, monkeypatch, capsys):
+    """some draws hold no falling robot: a reading must still come out, for both grounds"""
+    r = np.random.default_rng(few)
+
+    def moments(ground, falls, n=600):
+        fell = np.zeros(n, bool)
+        fell[r.choice(n, falls, replace=False)] = True
+        x = r.normal(size=(n, 55)) + 2 * fell[:, None]
+        return dict(cue=x, fell=fell, robot=np.array([f"{ground}/{i // 6}" for i in range(n)]), tilt=x[:, 20], steps=np.full(n, 30), hist_state=r.normal(size=(n, 33, 45)))
+    made = dict(R1=moments("R1", 60), L2=moments("L2", few))
+    monkeypatch.setattr(g, "checked", lambda f, ground: ({k: v[int(f[-1])::2] for k, v in made[ground].items()}, dict(seed=f[-1]), None))
+    monkeypatch.setattr(g, "slippery", lambda p: moments("slip", 80))
+    monkeypatch.setattr(g, "to_the_left", lambda p: [True])
+    monkeypatch.setattr(g.st, "sha", lambda p: str(p))
+    monkeypatch.setattr(g, "PINNED", dict(H24="h", A="a", B="b"))
+    monkeypatch.setattr(g.sm.t33, "load_opt", lambda t: N(lib=lambda d: N(rp=N(load_model=lambda *a: (0, g.tm.H, None, None)))))
+    monkeypatch.setattr(g.st.tc, "make_policy", lambda *a: (None,))
+    monkeypatch.setattr(g.tm, "spread_on_path", lambda models, n, norm, m, act, L: np.stack([m["fell"] + r.normal(0, .3, len(m["fell"])) for _ in range(4)]))
+    monkeypatch.setattr(g.tm, "DRAWS", 400)
+    out = tmp_path / "o.json"
+    assert g.main(["read", "--r1", "x0", "x1", "--l2", "x0", "x1", "--slip", "s", "--model", "H24=h", "--model", "A=a", "--model", "B=b", "--norm", "n", "--tools", "t", "--out", str(out)]) == 0
+    t, d = capsys.readouterr().out, json.loads(out.read_text())
+    assert d["falls"] == dict(R1=60, L2=few) and t.count("not decided: under 40 usable falls with 2 kg on the left") == 2
+    assert np.isfinite(d["auroc"]["R1"]["A"]).all() and "minus five heads of H24" in t and "last row the models see" in t
