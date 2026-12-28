@@ -206,7 +206,8 @@ def split_falls(kinds, segs, seq_len, starts, is_fall):
 
 def new_share_cdf(kind, falls=None, shares=None):
     """Cumulative weights of the standard windows: a fixed share for every kind, equal weights inside it. falls: the share of --new-falls."""
-    share = np.array([*(shares or NEW_SHARES), 0.0] if falls is None else [*NEW_SHARES[:2], NEW_SHARES[2] - falls, 0.0, falls])
+    base = shares or NEW_SHARES
+    share = np.array([*base, 0.0] if falls is None else [*base[:2], base[2] - falls, 0.0, falls])
     n = np.bincount(kind, minlength=len(share))
     if not n[share > 0].all():
         raise SystemExit(f"--new-segments: a kind has no window (old, calm, tilted{'' if falls is None else ' without a fall, never drawn, fall'}: {n[:3 if falls is None else 5].tolist()})")
@@ -266,7 +267,7 @@ def main():
     p.add_argument("--match-target-rows", default=None, help="comma list of groups whose target rows a one-group fit matches")
     p.add_argument("--fall-share", type=float, default=None, help="set the event weight from this share of fall windows")
     p.add_argument("--new-segments", default=None, help="own-data test: json with the calm and the tilted new episodes; fixes their draw share")
-    p.add_argument("--new-shares", default=None, help="START's ladder (orders 17.51 F): shares of the standard draws old,calm,tilted instead of 0.8,0.1,0.1; without --new-falls")
+    p.add_argument("--new-shares", default=None, help="START's ladder (orders 17.51 F): shares of the standard draws old,calm,tilted instead of 0.8,0.1,0.1; with --new-falls the falls are part of tilted (first day, orders 17.69)")
     p.add_argument("--new-falls", type=float, default=None, help="own-falls family: share of the standard draws that are fall windows of new episodes")
     p.add_argument("--draws-only", action="store_true", help="draw and count, do not train, write no model")
     p.add_argument("--backward-per-head", action="store_true", help="one backward per head: same gradient, less memory")
@@ -295,8 +296,8 @@ def main():
     if a.new_falls is not None and not (a.new_segments and 0 < a.new_falls < NEW_SHARES[2]):
         raise SystemExit(f"--new-falls needs --new-segments and a share between 0 and {NEW_SHARES[2]}")
     shares = None if a.new_shares is None else [float(x) for x in a.new_shares.split(",")]
-    if shares and not (a.new_segments and a.new_falls is None and len(shares) == 3 and min(shares) >= 0 and shares[0] > 0 and abs(sum(shares) - 1) < 1e-9):
-        raise SystemExit("--new-shares needs --new-segments, no --new-falls, and three shares that add up to 1")
+    if shares and not (a.new_segments and len(shares) == 3 and (a.new_falls is None or a.new_falls < shares[2]) and min(shares) >= 0 and shares[0] > 0 and abs(sum(shares) - 1) < 1e-9):
+        raise SystemExit("--new-shares needs --new-segments and three shares that add up to 1, the last one above --new-falls")
     for path in (a.data, a.startup_segments, a.norm, a.init):
         if re.search(r"(?<![a-z0-9])t15(?![0-9])|holdout|sealed", str(Path(path).resolve()).lower()):
             raise SystemExit(f"{path}: this path belongs to a sealed holdout; refused")
