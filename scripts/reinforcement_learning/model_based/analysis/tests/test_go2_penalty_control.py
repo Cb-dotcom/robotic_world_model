@@ -35,6 +35,24 @@ def test_partner_is_another_robot_of_the_same_group_and_everybody_is_used_once()
     assert pc.partner(torch.zeros(2, dtype=torch.long), torch.zeros(2, dtype=torch.long), g)[0].tolist() == [1, 0]
 
 
+def test_correlation_inside_the_groups_is_small_for_partners_and_1_for_the_own_value():
+    from types import SimpleNamespace as N
+    g = torch.Generator().manual_seed(2)
+    kind, age = torch.randint(0, 2, (4096,)), torch.randint(0, 256, (4096,))
+    own = pc.group(kind, age) * 10. + torch.rand(4096, generator=g)            # the groups differ a lot: only inside them the partner knows nothing
+    s = object.__new__(pc.PenaltySource)
+    s.env, s.recorder, s.generator, s.kind, s.factor = N(device="cpu", episode_length_buf=age), N(kind=kind), g, "shuffled", 1.0
+    s.alg, s.start = N(transition=N(action_mean=torch.zeros(4096, 12), observations=None)), N(act_inference=lambda o: torch.zeros(4096, 12))
+    s._zero()
+    for _ in range(10):
+        paid = s.paid(own)
+    r = lambda: float(s.xy / (s.xx * s.yy).sqrt())
+    assert abs(r()) < 0.05 and float(torch.corrcoef(torch.stack([own, paid]))[0, 1]) > 0.99
+    keep, pc.partner = pc.partner, lambda *a: (torch.arange(4096), torch.zeros(4096, dtype=torch.bool))
+    s._zero(); s.paid(own); pc.partner = keep
+    assert r() == pytest.approx(1)
+
+
 def run(tmp, data, jobs):
     (tmp / "driver.py").write_text(DRIVER)
     P = {}
@@ -55,7 +73,8 @@ def test_the_sources_in_a_real_small_training(data, tmp_path):  # noqa: F811
     a = run(tmp_path, data, dict(plain=[], own=["--penalty-source", "own"], near=["--penalty-source", "near:3.5"]))
     assert all(x[0] == 0 for x in a.values()), [x[1][-1500:] for x in a.values() if x[0]]
     on = a["own"][2] / "imagination_log.jsonl"
-    b = run(tmp_path, data, dict(mix=["--penalty-source", f"shuffled:{on}"]))
+    b = run(tmp_path, data, dict(mix=["--penalty-source", f"shuffled:{on}"], const=["--penalty-source", f"const:{on}"]))
+    assert b["const"][0] == 0, b["const"][1][-3000:]
     assert b["mix"][0] == 0, b["mix"][1][-3000:]
     same = lambda x, y, i: all(torch.equal(u, v) for u, v in zip(*(torch.load(z[2] / f"policy_{i}.pt", weights_only=False)["model_state_dict"].values() for z in (x, y))))
     assert same(a["plain"], a["own"], 2)                                       # watching draws nothing and changes nothing
@@ -73,6 +92,11 @@ def test_the_sources_in_a_real_small_training(data, tmp_path):  # noqa: F811
         if j:
             assert PS[j]["factor"] == pytest.approx(ON[j]["uncertainty"] / S[j - 1]["uncertainty"], rel=1e-5)
     assert all(0 <= p["alone"] < 1 for p in PS)
+    assert all(abs(p["group_correlation"]) <= 1 for p in PS)
+    C = rows(b["const"], "imagination_log.jsonl")
+    for j in range(3):                                                         # every robot pays ON's mean of the same update, from the first one on
+        assert C[j]["penalty_per_step"] == pytest.approx(-0.02 * ON[j]["uncertainty"], rel=1e-5)
+    assert not same(a["own"], b["const"], 2) and all(p["alone"] == 0 for p in rows(b["const"], "penalty_log.jsonl"))
     assert json.loads((b["mix"][2] / "run_args.json").read_text())["args"]["penalty_source"].startswith("shuffled:")
     assert "penalty_source" not in json.loads((a["plain"][2] / "run_args.json").read_text())["args"]
 

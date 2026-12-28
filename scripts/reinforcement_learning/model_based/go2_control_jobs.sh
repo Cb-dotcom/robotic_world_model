@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The jobs 4, 7 and 8 of orders 17.51 and 17.57 (RULE-penalty-control.md, RULE-sisters-practise.md, RULE-cousins-2.md). Only go2_queue.sh starts them: it holds the approval and all guards.
+# The jobs 4, 7 and 8 of orders 17.51, 17.57 and 17.58 (RULE-penalty-control.md, RULE-sisters-practise.md, RULE-cousins-2.md). Only go2_queue.sh starts them: it holds the approval and all guards.
 # Every part that is finished stays, so a second start goes on where the first one ended.
 #   check          processor: every outside package is really imported, every input is there, the tests pass
-#   weight         job 4: the extra seed: ON, then at most five trainings of NEAR START until its weight is fixed. The time of the very first training fixes the
-#                  number of training seeds for each model: under 20 minutes two, else one
+#   weight         job 4: the extra seed: ON, then at most five trainings of NEAR START until its weight is fixed
 #   start          job 4: START's tests
-#   block K R      job 4: the four trainings of model K with training seed R, then their tests
+#   block K R      job 4: the five trainings of model K with training seed R, then their tests. Block 1 1 also writes the number of training seeds for each
+#                  model: two if its five trainings and their tests took under 150 minutes on the card (17.60), else one
 #   control_read   processor: the reading of job 4
 #   before         job 7: START and the six sisters before practice
 #   sister K       job 7: six trainings of sister K, then their recordings
@@ -40,7 +40,7 @@ gpu() {   # gpu LOG SECONDS arguments...: ends the program after SECONDS or afte
       sleep "$TICK"; k="$p $(below $p | tr '\n' ' ')"; kill -TERM $k 2>/dev/null; sleep "$TICK"; kill -KILL $k 2>/dev/null; break
     fi
   done
-  wait $p 2>/dev/null; echo "   $(( $(date +%s) - t0 )) s"
+  wait $p 2>/dev/null; echo $(( $(date +%s) - t0 )) > "$log.seconds"; echo "   $(cat "$log.seconds") s"
 }
 disk() { local g; g=$(df -BG --output=avail "$CODE" | tr -dc 0-9); [ "${g:-0}" -ge "${DISK:-60}" ] || fail "only ${g:-0} GB of disk free, ${DISK:-60} needed"; }
 bad() { tail -n 8 "$1" | cut -c1-300; fail "$2"; }
@@ -88,6 +88,7 @@ mkdir -p "$OUT"; cd "$OUT" || exit 1
 case $JOB in
 check)
   disk
+  cpu -c "import sys; sys.path[:0] = ['$MB', '$AN']; import go2_control, go2_t37_launch, go2_d8_qualify_score, go2_t29_score, go2_ladder, go2_sisters, go2_cousins, penalty_control; print('TOOLS OK')" | grep "TOOLS OK" || fail "a tool of these jobs cannot be loaded here"
   cpu -c 'import numpy, torch, tensordict, wandb, pytest, rsl_rl; from rsl_rl.algorithms import PPO; print("PACKAGES OK numpy", numpy.__version__, "torch", torch.__version__, "wandb", wandb.__version__)' | grep "PACKAGES OK" || fail "a python package is missing"
   for f in "$H24" "$NORM" "$CAL" "$ASSET" "$T16/reset_states.npz" "$DATA/start_data.json" "$W6"/w6_fits/w6a_s762{1,2,3}/stop/{wm_stop.pt,option1.json}; do [ -f "$f" ] || fail "$f is not there"; done
   OUT=$C4; mkdir -p "$C4"; tool plan4 "${common[@]}" || fail "job 4: the inputs are not the planned ones"
@@ -97,19 +98,24 @@ check)
   cpu -m pytest -q -p no:cacheprovider "${T[@]}" || fail "a test failed";;
 weight)
   tool plan4 "${common[@]}" || fail "the inputs are not the planned ones"
-  T0=$(date +%s); train on_x
-  [ -f "$OUT/reps" ] || { T0=$(( $(date +%s) - T0 )); [ $T0 -lt "${QUICK:-1200}" ] && echo 2 > "$OUT/reps" || echo 1 > "$OUT/reps"; echo "== first training $T0 s: $(cat "$OUT/reps") training seed(s) for each model"; }
+  train on_x
   while :; do
     X=$(tool weight) || fail "$X"; echo "$X"; N=$(sed -n 's/^TRY //p' <<< "$X"); [ -n "$N" ] || break; train "$N"
   done
   [ -f "$OUT/weight.json" ] || fail "no weight";;
 start|block)
   if [ "$JOB" = start ]; then K=0; else
-    [[ $ARG =~ ^[1-6]$ && $REP =~ ^[12]$ ]] || refuse "block '$ARG' '$REP'"; [ -f "$OUT/weight.json" ] && [ -f "$OUT/reps" ] || fail "the weight comes first"
-    [ "$REP" -le "$(cat "$OUT/reps")" ] || { echo "== one training seed only: the first training took 20 minutes or more"; exit 0; }
+    [[ $ARG =~ ^[1-6]$ && $REP =~ ^[12]$ ]] || refuse "block '$ARG' '$REP'"; [ -f "$OUT/weight.json" ] || fail "the weight comes first"
+    if [ "$REP" = 2 ]; then
+      [ -f "$OUT/reps" ] || fail "block 1 1 comes first"; [ "$(cat "$OUT/reps")" = 2 ] || { echo "== one training seed only: the first block took 150 minutes or more"; exit 0; }
+    fi
     K=${ARG}_$REP; trainings "$K"; tool same --only "$K" || fail "block $K is not as planned"
   fi
-  tool cells --only "$K" || fail "no list"; cells "$OUT/tests/$K"; record "$OUT/tests/$K";;
+  tool cells --only "$K" || fail "no list"; cells "$OUT/tests/$K"; record "$OUT/tests/$K"
+  if [ "$K" = 1_1 ] && [ ! -f "$OUT/reps" ]; then                             # the last try of every part, so a job that stopped and went on counts as one
+    T0=$(( $(cat "$OUT"/train_*_m1_1.log.seconds "$OUT"/tests/1_1/*.log.seconds "$OUT"/tests/1_1/*/eval.log.seconds | paste -sd+) ))
+    [ "$T0" -lt "${QUICK:-9000}" ] && echo 2 > "$OUT/reps" || echo 1 > "$OUT/reps"; echo "== first block $T0 s on the card: $(cat "$OUT/reps") training seed(s) for each model" | tee "$OUT/reps_why.txt"
+  fi;;
 control_read) tool read4 || fail "no reading";;
 before|sister)
   tool plan7 "${common[@]}" --stops "$LADDER/stops" --w6-fits "$W6/w6_fits" || fail "the inputs are not the planned ones"

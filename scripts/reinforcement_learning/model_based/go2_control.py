@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Jobs 4 and 7 of orders 17.51 and 17.57. CPU only; go2_control_jobs.sh trains and records.
+"""Jobs 4 and 7 of orders 17.51, 17.57 and 17.58. CPU only; go2_control_jobs.sh trains and records.
 
-JOB 4 (RULE-penalty-control.md): is it the uncertainty? START practises 300 updates in T37's six models; four arms, all fresh, same training seed in a block
-  on ON as T37 (weight -1) | off (weight 0) | mix pays another robot's uncertainty | near pays the squared distance to START (penalty_control.py)
+JOB 4 (RULE-penalty-control.md): is it the uncertainty? START practises 300 updates in T37's six models; five arms, all fresh, same training seed in a block
+  on ON as T37 (weight -1) | off (weight 0) | mix pays another robot's uncertainty |
+     const pays ON's mean cost of the same update | near pays the squared distance to START (penalty_control.py)
 JOB 7 (RULE-sisters-practise.md): T20's six sisters practise 300 updates in H24 (h) and in w6a (f), three trainings each, their own saved optimizer
 
   plan4 / plan7   check every input by hash, write list.json before the first training
@@ -25,12 +26,13 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE / "analysis")]
 import go2_exam as ex  # noqa: E402
 import go2_practice as gp  # noqa: E402
+from imagination_recorder import KINDS as FALLS  # noqa: E402
 need, sha, load = gp.need, gp.sha256, gp.load
 
 INVENTORY = "2459abb9af299279a72536eb950e93bf07c191a84bcafbfbfb5c35f9feb5d26a"                  # T37's six models
-ARMS4, BLOCKS, TRIES = ("on", "off", "mix", "near"), range(1, 7), 5
-WEIGHT = dict(on=-1.0, off=0.0, mix=-1.0, near=-1.0)
-TOL = dict(mix=0.05, near=0.20)
+ARMS4, BLOCKS, TRIES = ("on", "off", "mix", "const", "near"), range(1, 7), 5
+WEIGHT = dict(on=-1.0, off=0.0, mix=-1.0, const=-1.0, near=-1.0)
+TOL, KNOWS = dict(mix=0.05, const=0.05, near=0.20), 0.10                       # cost against ON's; most correlation of mix with the own value inside the groups
 SPAWN, STANDARD, HARD4 = (8421, 8422), 8423, [("hard", ex.SLIP, 8425)]
 STARTS, FACTOR, NOISE = 6400, 0.80, 1.25                                        # T37's ratio; an arm "does the same" only with at most 1.25 x ON's falls
 SPEED, TRACK, SPEED2, TRACK2 = 0.80, 0.030, 0.80, 0.030                         # T37's guards G1 and G2
@@ -71,7 +73,7 @@ def plan4(a):
         add(f"near_x{n}", "near", 0, 0, 8400, n + 1)
     for rep in (1, 2):
         for k in BLOCKS:
-            rest = ARMS4[1:][k % 3:] + ARMS4[1:][:k % 3]                        # ON first, the others need its record; then another one first in every block
+            rest = ARMS4[1:][k % 4:] + ARMS4[1:][:k % 4]                        # ON first, the others need its record; then another one first in every block
             for arm in ("on", *rest):
                 add(f"{arm}_m{k}_{rep}", arm, k, rep, 8400 + 10 * (rep - 1) + k, ARMS4.index(arm) + 1)
     store(a.out, dict(inputs(a), inventory_sha256=INVENTORY, trainings=T))
@@ -81,9 +83,9 @@ def source(out, t):
     """the --penalty-source of a training, or None while it cannot be known"""
     if t["arm"] in ("on", "off"):
         return "own"
-    if t["arm"] == "mix":
+    if t["arm"] in ("mix", "const"):
         f = Path(out) / f"trained/on_m{t['block']}_{t['rep']}.json"
-        return f"shuffled:{load(f)['run_dir']}/imagination_log.jsonl" if f.is_file() else None
+        return f"{'shuffled' if t['arm'] == 'mix' else 'const'}:{load(f)['run_dir']}/imagination_log.jsonl" if f.is_file() else None
     w = trial_weights(out).get(t["name"]) if t["block"] == 0 else load(Path(out) / "weight.json")["weight"] if (Path(out) / "weight.json").is_file() else None
     return f"near:{w!r}" if w else None
 
@@ -94,9 +96,21 @@ def paid(t):
     return -sum(r["penalty_per_step"] for r in x) / len(x)
 
 
-def distance(t):
+def watched(t, key):
     x = [json.loads(s) for s in (Path(t["run_dir"]) / "penalty_log.jsonl").read_text().splitlines()]
-    return sum(r["near_distance"] for r in x) / len(x)
+    return sum(r[key] for r in x) / len(x)
+
+
+def distance(t):
+    return watched(t, "near_distance")
+
+
+def course(t):
+    """[squared distance to START, own uncertainty, imagined falls] in each of the three hundreds of updates; no vote"""
+    P, I = ([json.loads(s) for s in (Path(t["run_dir"]) / f).read_text().splitlines()] for f in ("penalty_log.jsonl", "imagination_log.jsonl"))
+    cut = lambda x: [x[len(x) * i // 3:len(x) * (i + 1) // 3] for i in range(3)]
+    mean = lambda x: sum(x) / len(x)
+    return [(mean([r["near_distance"] for r in p]), mean([r["uncertainty"] for r in q]), sum(r[f"{k}_falls"] for r in q for k in FALLS)) for p, q in zip(cut(P), cut(I))]
 
 
 def next_weight(goal, first, tried):
@@ -153,7 +167,7 @@ def weight(a):
 def costs(W, k, rep):
     """{arm: its cost / ON's} of a finished block"""
     on = paid(W[f"on_m{k}_{rep}"])
-    return {x: paid(W[f"{x}_m{k}_{rep}"]) / on for x in ("mix", "near") if f"{x}_m{k}_{rep}" in W}
+    return {x: paid(W[f"{x}_m{k}_{rep}"]) / on for x in TOL if f"{x}_m{k}_{rep}" in W}
 
 
 # ------------------------------------------------------------------------------------------------------- job 7
@@ -309,19 +323,38 @@ def better(a, b):
     return r["on_better"], f"{r['pooled_ON']:g} against {r['pooled_OFF']:g} falls, t = {r['t']:.2f} (needs {r['t_crit']:.2f}), {len(ks)} models, fewer in {r['fewer_ON_blocks']}"
 
 
-def label(B, total):
-    """B {(a, b): a better than b, None = under five models}; total {arm: falls on the models that both arms of a line have}"""
+def label(B, near):
+    """B {(a, b): a better than b, None = under five models}; near {arm: at most 1.25 x ON's falls} -> the first line of the table of 17.58 that fits"""
     if B["on", "off"] is None:
         return "not decided"
     if not B["on", "off"]:
         return "nothing more is read: ON is not better than OFF here"
-    if B["on", "mix"] and B["on", "near"]:
-        return "the brake needs the uncertainty of the walker's own state"
-    if B["on", "mix"] and B["on", "near"] is False and B["near", "off"] and total["near", "on"]:
-        return "where the penalty falls matters, but staying near START does the same"
-    if B["mix", "off"] and B["on", "mix"] is False and total["mix", "on"]:
-        return "a cost of this size is enough"
+    good = lambda x: B[x, "off"] is True and near[x] and B["on", x] is False   # "about as good as ON"
+    if B["on", "mix"] and B["on", "const"]:
+        return ("the brake needs the uncertainty of the walker's own state" if B["on", "near"] else
+                "it matters where the cost falls, but staying near START does the same" if good("near") else
+                "it matters where the cost falls; whether staying near START does the same stays open")
+    if good("const"):
+        return "a constant cost of this size is about as good; no need of the own state was found"
+    if good("mix"):
+        return "a cost with the same size and timing is about as good; no need of the own state was found"
     return "not decided"
+
+
+PAIRS = (("on", "off"), ("on", "mix"), ("on", "const"), ("on", "near"), ("mix", "off"), ("const", "off"), ("near", "off"), ("off", "mix"), ("off", "const"))
+
+
+def compare(N, reps, keep):
+    """keep(arm, block, rep) -> (word, {pair: better}, lines)"""
+    B, near, lines = {}, {}, []
+    for x, y in PAIRS:
+        both = {k: [r for r in range(1, reps + 1) if keep(x, k, r) and keep(y, k, r)] for k in BLOCKS}
+        A, C = ({k: sum(N[f"{z}_m{k}_{r}"]["start_falls"] for r in rs) / len(rs) for k, rs in both.items() if rs} for z in (x, y))
+        B[x, y], why = better(A, C)
+        if x == "on":
+            near[y] = sum(C.values()) <= NOISE * sum(A.values())
+        lines.append(f"{x.upper()} against {y.upper()}: {'better' if B[x, y] else 'not better' if B[x, y] is False else 'not decided'} ({why})")
+    return label(B, near), B, lines
 
 
 def read4(a):
@@ -330,7 +363,7 @@ def read4(a):
     W, S = gp.walkers(out), numbers(out / "tests/0")["START"]
     N, L, F, left = {}, ["training | start falls of 6,400 | standard falls | hard falls | speed ratio, tracking (standard) | the same in the start test | cost / ON's | squared distance to START"], {x: {} for x in ARMS4}, []
     has_near = load(out / "weight.json")["weight"] is not None
-    fair = {}                                                                  # (arm, block, rep): its cost fits
+    walks, costs_ok = {}, {}                                                   # (arm, block, rep): walking guards / the planned cost
     for rep in range(1, reps + 1):
         for k in BLOCKS:
             n = numbers(out / f"tests/{k}_{rep}")
@@ -338,26 +371,42 @@ def read4(a):
             need(sorted(n) == sorted(f"{x}_m{k}_{rep}" for x in arms), f"block {k}_{rep}: {sorted(n)}")
             c, on = costs(W, k, rep), n[f"on_m{k}_{rep}"]
             for x in arms:
-                name, r = f"{x}_m{k}_{rep}", n[f"{x}_m{k}_{rep}"]
-                ok = r["speed"] >= SPEED and r["track"] >= S["track"] - TRACK and r["speed2"] >= SPEED2 * on["speed2"] and r["track2"] >= on["track2"] - TRACK2
-                fair[x, k, rep] = ok and (x not in c or abs(c[x] - 1) <= TOL[x])
-                if not fair[x, k, rep]:
-                    left.append(f"{name}: {'walking guard' if not ok else f'cost {c[x]:.3f} of ON'}")
-                N[name] = dict(r, cost=c.get(x), near_distance=W[name]["near_distance"], counts=fair[x, k, rep])
+                name, r, i = f"{x}_m{k}_{rep}", n[f"{x}_m{k}_{rep}"], (x, k, rep)
+                walks[i] = r["speed"] >= SPEED and r["track"] >= S["track"] - TRACK and r["speed2"] >= SPEED2 * on["speed2"] and r["track2"] >= on["track2"] - TRACK2
+                corr = watched(W[name], "group_correlation") if x == "mix" else 0.0
+                costs_ok[i] = (x not in c or abs(c[x] - 1) <= TOL[x]) and corr <= KNOWS
+                if not walks[i]:
+                    left.append(f"{name}: walking guard")
+                if not costs_ok[i]:
+                    left.append(f"{name}: cost {c[x]:.3f} of ON" + (f", correlation with the own value {corr:.3f}" if x == "mix" else ""))
+                N[name] = dict(r, cost=c.get(x), near_distance=W[name]["near_distance"], course=course(W[name]), counts=walks[i] and costs_ok[i])
+                if x == "mix":
+                    N[name].update(group_correlation=corr, alone=watched(W[name], "alone"))
                 L.append(f"{name} | {r['start_falls']} | {r['falls']} | {r['hard_falls']} | {r['speed']:.3f}, {r['track']:.3f} | {r['speed2']:.3f}, {r['track2']:.3f} | " + (f"{c[x]:.3f}" if x in c else "-") + f" | {W[name]['near_distance']:.4f}")
     L.append(f"START | {S['start_falls']} | {S['falls']} | {S['hard_falls']} | {S['speed']:.3f}, {S['track']:.3f} | {S['speed2']:.3f}, {S['track2']:.3f} | - | 0")
-    B, total, lines = {}, {}, []
-    for x, y in (("on", "off"), ("on", "mix"), ("on", "near"), ("mix", "off"), ("near", "off")):
-        both = {k: [r for r in range(1, reps + 1) if fair.get((x, k, r)) and fair.get((y, k, r))] for k in BLOCKS}
-        A, C = ({k: sum(N[f"{z}_m{k}_{r}"]["start_falls"] for r in rs) / len(rs) for k, rs in both.items() if rs} for z in (x, y))
-        B[x, y], why = better(A, C)
-        total[y, x] = sum(C.values()) <= NOISE * sum(A.values())               # used for (near, on) and (mix, on)
-        lines.append(f"{x.upper()} against {y.upper()}: {'better' if B[x, y] else 'not better' if B[x, y] is False else 'not decided'} ({why})")
-    word = label(B, total)
-    L += [f"LEFT OUT: {x}" for x in left] + lines + [f"READING | first second after a start, normal floor, {reps} training seed(s) for each model: {word.upper()}"]
+    L.append("NO VOTE, updates 1-100 / 101-200 / 201-300, mean of all trainings: squared distance to START | own uncertainty | imagined falls")
+    for x in ARMS4:
+        rows = [N[f"{x}_m{k}_{r}"]["course"] for k in BLOCKS for r in range(1, reps + 1) if f"{x}_m{k}_{r}" in N]
+        if rows:
+            m = [[sum(q[i][j] for q in rows) / len(rows) for i in range(3)] for j in range(3)]
+            L.append(f"{x} | " + " | ".join(" / ".join(f"{v:.{d}f}" for v in y) for y, d in zip(m, (4, 4, 0))))
+    mix = [N[f"mix_m{k}_{r}"] for k in BLOCKS for r in range(1, reps + 1)]
+    L.append(f"mix: correlation of the paid with the own value inside the groups at most {max(q['group_correlation'] for q in mix):.3f} (limit {KNOWS}); robot-steps without a partner at most {100 * max(q['alone'] for q in mix):.2f} %")
+    word, B, lines = compare(N, reps, lambda *i: walks.get(i, False) and costs_ok[i])
+    kept, _, more = compare(N, reps, lambda *i: costs_ok.get(i, False))        # 17.58, 4: nobody can say that we removed the walkers that fell
+    L += [f"LEFT OUT: {x}" for x in left] + lines
+    if more != lines:
+        L += [f"with the walkers that missed a walking guard kept in: {x}" for x in more]
+    for x in ("mix", "const"):
+        if B["off", x]:
+            L.append(f"FLAG: {x.upper()} is worse than OFF: this cost itself does harm")
+    if kept != word:
+        L.append(f"the reading would be '{word}', but with the guards' walkers kept in '{kept}'")
+        word = "not decided"
+    L += [f"READING | first second after a start, normal floor, {reps} training seed(s) for each model: {word.upper()}"]
     print("\n".join(L))
     (out / "penalty_control.txt").write_text("\n".join(L) + "\n")
-    (out / "penalty_control.json").write_text(json.dumps(dict(reading=word, comparisons=lines, left_out=left, walkers=N, start=S, reps=reps, tool_sha256=sha(__file__)), indent=1))
+    (out / "penalty_control.json").write_text(json.dumps(dict(reading=word, with_guard_misses=kept, comparisons=lines, left_out=left, walkers=N, start=S, reps=reps, tool_sha256=sha(__file__)), indent=1))
 
 
 def read7(a):
@@ -369,22 +418,39 @@ def read7(a):
     need(sorted(n for n in W if n in T) == sorted(T), "not all 36 walkers are there")
     H, U = ("hard", ex.SLIP), ("usual", ex.NORMAL)
     bad = ex.missed(W, [U], True)                                              # T34's guard, on the usual recordings
-    mean, L, R = {}, [], {}
-    for arm in "hf":
-        for i, tag in enumerate(SISTERS7, 1):
-            x = [n for n, t in T.items() if t["arm"] == arm and t["sister"] == tag and n not in bad]
-            mean[arm, i] = {c: sum(W[n][c]["falls"] for n in x) / len(x) if x else None for c in (H, U)}
+    L, R = [], {}
+    def means(out):
+        m = {}
+        for arm in "hf":
+            for i, tag in enumerate(SISTERS7, 1):
+                x = [n for n, t in T.items() if t["arm"] == arm and t["sister"] == tag and n not in out]
+                m[arm, i] = {c: sum(W[n][c]["falls"] for n in x) / len(x) if x else None for c in (H, U)}
+        return m
+    mean = means(bad)
     before = {i: {c: W[tag][c]["falls"] for c in (H, U)} for i, tag in enumerate(SISTERS7, 1)}
     L.append("sister | test | before practice | after practice in H24, mean | after practice in w6a, mean")
     fmt = lambda v: "-" if v is None else f"{v:.1f}"
     for i, tag in enumerate(SISTERS7, 1):
         L += [f"{tag} | {' '.join(c)} | {before[i][c]} | {fmt(mean['h', i][c])} | {fmt(mean['f', i][c])}" for c in (H, U)]
-    get = lambda arm, c: {i: (before[i] if arm == "before" else mean[arm, i])[c] for i in range(1, 7)}
-    for key, new, old, c, vote, text in (("F_H", "f", "h", H, True, "START's data in the model"), ("F_H_normal", "f", "h", U, False, "START's data in the model"),
-                                         ("H_before", "h", "before", H, False, "practice in H24 against no practice"), ("F_before", "f", "before", H, False, "practice in w6a against no practice")):
-        x, y = get(new, c), get(old, c)
+    def result(new, old, c, vote, out):
+        m = means(out)
+        x, y = ({i: (before[i] if arm == "before" else m[arm, i])[c] for i in range(1, 7)} for arm in (new, old))
         gone = sorted(k for k in x if x[k] is None or y[k] is None)
         word, why = ex.pair_rule({k: v or 0 for k, v in x.items()}, {k: v or 0 for k, v in y.items()}, gone)
+        if vote:                                                               # 17.58, 10 and 17.60: the same direction with each of the three fit seeds, only sisters whose training counts in both arms
+            P = [[f"{g}_{tag}_{j}" for g in (new, old)] for j in (1, 2, 3) for i, tag in enumerate(SISTERS7, 1) if i not in gone]
+            sums = [[sum(W[p[q]][c]["falls"] for p in P if p[0].endswith(f"_{j}") and not set(p) & set(out)) for q in (0, 1)] for j in (1, 2, 3)]
+            why += ", by fit seed " + ", ".join(f"{u} / {v}" for u, v in sums)
+            if (word == "safer" and not all(u < v for u, v in sums)) or (word == "less safe" and not all(u > v for u, v in sums)):
+                word = "not shown"
+        return word, why
+    for key, new, old, c, vote, text in (("F_H", "f", "h", H, True, "START's data in the model"), ("F_H_normal", "f", "h", U, False, "START's data in the model"),
+                                         ("H_before", "h", "before", H, False, "practice in H24 against no practice"), ("F_before", "f", "before", H, False, "practice in w6a against no practice")):
+        word, why = result(new, old, c, vote, bad)
+        kept, more = result(new, old, c, vote, {})                             # 17.60: also with the trainings that missed the walking guard
+        if vote and bad:
+            L.append(f"with the trainings that missed the walking guard kept in: {kept.upper()} ({more})")
+            word = word if word == kept else "not decided"
         R[key] = dict(result=word, numbers=why, vote=vote)
         L.append(f"{'READING' if vote else 'printed, no vote'} | {text}, {' '.join(c)}: {word.upper()} ({why})")
     ex.finish(out, "sisters_practise", W, bad, R, L)

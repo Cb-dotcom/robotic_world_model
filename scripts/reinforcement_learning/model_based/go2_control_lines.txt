@@ -1,0 +1,29 @@
+# Penalty control, the sisters practise, three more cousins (orders 17.51 E and 17.57), in this order
+c_check | - | 8192 | 60 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | check
+c_weight | c_check | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | weight
+c_start | c_check | 8192 | 180 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | start
+c_m1_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 1 1
+c_m2_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 2 1
+c_m3_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 3 1
+c_m4_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 4 1
+c_m5_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 5 1
+c_m6_1 | c_weight | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 6 1
+c_m1_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 1 2
+c_m2_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 2 2
+c_m3_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 3 2
+c_m4_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 4 2
+c_m5_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 5 2
+c_m6_2 | c_m1_1 | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | block 6 2
+c_read | c_start,c_m1_1,c_m1_2,c_m2_1,c_m2_2,c_m3_1,c_m3_2,c_m4_1,c_m4_2,c_m5_1,c_m5_2,c_m6_1,c_m6_2 | 8192 | 60 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | control_read
+s_before | c_check,l_stops | 8192 | 600 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | before
+s_sister1 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 1
+s_sister2 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 2
+s_sister3 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 3
+s_sister4 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 4
+s_sister5 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 5
+s_sister6 | s_before | 8192 | 900 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sister 6
+s_read | s_sister1,s_sister2,s_sister3,s_sister4,s_sister5,s_sister6 | 8192 | 60 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | sisters_read
+k_ON8451 | c_check | 8192 | 180 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | cousin ON8451
+k_ON8452 | c_check | 8192 | 180 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | cousin ON8452
+k_ON8453 | c_check | 8192 | 180 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | cousin ON8453
+k_rec | k_ON8451,k_ON8452,k_ON8453 | 8192 | 180 | 75981376ec10 | wt/control/scripts/reinforcement_learning/model_based/go2_control_jobs.sh | cousins_rec
