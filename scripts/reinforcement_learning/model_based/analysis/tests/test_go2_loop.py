@@ -9,6 +9,11 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).res
 import go2_loop as g  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def four_arms(monkeypatch):
+    monkeypatch.setattr(g, "ARMS", g.ALL)                                      # the tests hold for every choice of ARMS in the file
+
+
 def made(tmp, falls, floor=None, slow=()):
     """falls {arm: [pair 1, 2, 3] hard falls in one recording}; floor the same on the normal floor; slow = walkers that miss the guard"""
     floor = floor or {}
