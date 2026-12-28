@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Practice test 2 (orders 17.22 B), the repeat of a34c4d0 with the family's arms: arm 1 = e1 (own recoveries, falls of s2), arm 2 = e5 (own recoveries, own
-falls), equal shares of fall windows; new seeds, four recordings on the normal floor. Does a walker that practises in the repaired model fall less in the simulator? CPU only.
-night7_practice2.sh (sprint_1223) trains and records; this file checks, lists and reads.
+"""Practice in the e0 models (orders 17.23 B), practice test 2 (cb7d37e) with arm 1 = e0 (recoveries and falls of s2) and arm 2 = e1 (own recoveries, falls of s2);
+equal shares of fall windows. e1's walkers and all recordings of e1 and START come from the finished practice test 2 (step adopt), same seeds. Does a walker that practises in the repaired model fall less in the simulator? CPU only.
+night8_practice_e0.sh (sprint_1223) trains and records; this file checks, lists and reads.
 
   plan     checks every input by hash and prints the plan as JSON: START, the fits of both arms, the trainings, the test recordings. A pair whose
            fit is missing or fails a check is left out, with the reason
+  adopt    takes e1's checked trainings and the recordings of START and e1 from practice test 2, only if its plan is the same for them
   trained  checks one finished training against the plan (300 updates, START's optimizer continued, penalty 1, start states, imagined falls logged)
            and writes OUT/trained/NAME.json; only then it counts
   tests    checks that the two trainings of a pair differ only in the model, and writes OUT/tests/list.json for night2_recordings.py: START and the new
@@ -23,7 +24,7 @@ Guards: every arm-2 walker falls on the normal floor at most 1.25 x START + 4 ti
 least 0.80 and tracking of at least START - 0.030 on both floors; mean speed error of arm 2 at most 10 % above arm 1 on both floors.
 START is recorded with the same seeds. Speed error = mean |command - speed|, forward and sideways, m/s, without the row of a reset ("mean_err_xy" of
 episode_stats.py, the program of T34's tests); tracking = mean exp(-error^2 / 0.25), its "track_per_step".
-SECOND MEASURE (17.22 B), no vote: highest tilt within 1.5 s after a command change of at least 1.2 m/s, e5 minus e1 for each pair. Printed too: falls
+SECOND MEASURE (17.22 B), no vote: highest tilt within 1.5 s after a command change of at least 1.2 m/s, e1 minus e0 for each pair. Printed too: falls
 per such change, near-falls (over 20 degrees and back under 10 without a fall), falls in the first second of an episode.
 Exit: 0 done; 1 a check failed.
 """
@@ -39,7 +40,7 @@ sys.path[:0] = [p for p in (str(HERE), str(HERE.parent)) if p not in sys.path]
 from go2_d8_launch import sha256  # noqa: E402
 
 START_SHA, H24_SHA = "c9602925006d", "7393a4f2b1d6"
-ARMS = {"e1": 1, "e5": 2}
+ARMS = {"e0": 3, "e1": 1}                                                       # arm 1, arm 2: last digit of the run number; e1 as in practice test 2
 FIT_SEEDS, PPO_SEEDS = (7601, 7602, 7603), (7614, 7615, 7616)                  # one training seed per pair
 KNOWN = {}                                                                     # the hashes go into list.json before the first training
 UPDATES, SHARE, SHARE_TOL, STEPS_PER_UPDATE = 300, 0.39049834759605767, 0.05, 20   # T34: 300 updates, +- 0.05; T16 manifest; 5 epochs x 4 mini-batches
@@ -98,6 +99,26 @@ def plan(a):
     need(trainings, f"no pair can be trained: {left_out}")
     print(json.dumps(dict(start=str(Path(a.start).resolve()), start_sha256=sha256(a.start), h24_sha256=sha256(a.h24), updates=UPDATES, startup_share=SHARE,
                           trainings=trainings, left_out=left_out, use="test", recordings=RECORDINGS, tool_sha256=sha256(__file__)), indent=1))
+
+
+def adopt(a):
+    out, old = Path(a.out), Path(a.source).resolve()
+    P, Q, arm = load(out / "list.json"), load(old / "list.json"), tuple(ARMS)[1]
+    need(load(old / "practice.json")["walkers"], f"{old} has no reading")
+    for k in ("start", "start_sha256", "h24_sha256", "updates", "startup_share", "recordings"):
+        need(P[k] == Q[k], f"practice test 2 has another {k}")
+    mine, theirs = ({t["name"]: t for t in x["trainings"] if t["arm"] == arm} for x in (P, Q))
+    need(mine == theirs and len(mine) == len(FIT_SEEDS), f"practice test 2 does not hold the same {arm} trainings")
+    names = [f"{n}_{floor}_seed{s}" for n in ("START", *mine) for floor, s in P["recordings"]]
+    need(all((old / "tests" / n / "summary.json").is_file() for n in names), "practice test 2 lacks a recording")
+    (out / "trained").mkdir()
+    (out / "tests").mkdir()
+    for n in names:
+        (out / "tests" / n).symlink_to(old / "tests" / n)
+    for n in mine:
+        (out / "trained" / f"{n}.json").write_text((old / "trained" / f"{n}.json").read_text())
+    walkers(out)
+    print(f"ADOPTED from {old}: {len(mine)} trainings of {arm}, {len(names)} recordings of START and {arm}")
 
 
 # ------------------------------------------------------------------------------------------------------- trained
@@ -238,7 +259,7 @@ def missed(W, seeds=FIT_SEEDS):
     S, bad = W["START"], []
     most = FALLS_MORE * S[NORMAL]["falls"] + FALLS_PLUS
     for n in (f"{arm}_s{s}" for s in seeds for arm in ARMS):
-        if n.startswith("e5") and W[n][NORMAL]["falls"] > most:
+        if n.startswith(tuple(ARMS)[1]) and W[n][NORMAL]["falls"] > most:
             bad.append(f"{n} falls {W[n][NORMAL]['falls']} times on the normal floor, at most {most:g} allowed (START {S[NORMAL]['falls']})")
         for f in (SLIP, NORMAL):
             x, low = W[n][f], S[f]["tracking"] - TRACK_LOSS
@@ -297,7 +318,7 @@ def read(a):
     T += [f"NOT COMPLETE: {w} {f}, {len(v)} of {want[f]} recordings" for w, x in W.items() for f, v in x.items() if len(v) != want[f]]
     T.append("pair | arm 1, falls x0.30 | arm 2, falls x0.30")
     get = lambda arm, s: full.get(f"{arm}_s{s}", {}).get(SLIP, {}).get("falls")
-    T += [f"{s} | {get('e1', s)} | {get('e5', s)}" + (f" | LEFT OUT: {P['left_out'][str(s)]}" if str(s) in P["left_out"] else "") for s in FIT_SEEDS]
+    T += [f"{s} | {' | '.join(str(get(arm, s)) for arm in ARMS)}" + (f" | LEFT OUT: {P['left_out'][str(s)]}" if str(s) in P["left_out"] else "") for s in FIT_SEEDS]
     T.append("imagined falls in training, falls per 1,000 s | from recorded moments: all, first 50, last 50 updates | from a reset: the same")
     rate = lambda v: f"{1000 * v[0] / v[2]:.2f}" if v[2] else "-"
     T += [f"{n} | " + " | ".join(", ".join(rate(x[k]) for x in t["imagined"].values()) for k in ("history", "reset")) for n, t in done.items()]
@@ -383,7 +404,7 @@ def own(a):
 def main(argv=None):
     pa = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = pa.add_subparsers(dest="mode", required=True)
-    for mode, names in dict(plan=("start", "h24", "t16-data", "start-data", "asset", "pose-ref"), trained=("out", "name"), tests=("out",), read=("out",),
+    for mode, names in dict(plan=("start", "h24", "t16-data", "start-data", "asset", "pose-ref"), adopt=("out", "source"), trained=("out", "name"), tests=("out",), read=("out",),
                             own=("out", "norm", "tools")).items():
         s = sub.add_parser(mode)
         for n in names:
@@ -392,7 +413,7 @@ def main(argv=None):
             s.add_argument("--fits", required=True, nargs="+")
     a = pa.parse_args(argv)
     try:
-        dict(plan=plan, trained=trained, tests=tests, read=read, own=own)[a.mode](a)
+        dict(plan=plan, adopt=adopt, trained=trained, tests=tests, read=read, own=own)[a.mode](a)
         return 0
     except (ValueError, KeyError, OSError) as e:
         print(f"PRACTICE {a.mode}: FAIL: {e if isinstance(e, ValueError) else repr(e)}", file=sys.stderr)
