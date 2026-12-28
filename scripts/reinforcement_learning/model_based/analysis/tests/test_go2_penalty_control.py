@@ -16,10 +16,12 @@ import penalty_control as pc  # noqa: E402
 from test_go2_zero import DRIVER, data, restore_go2_class  # noqa: E402,F401
 
 
-def test_partner_is_another_robot_of_the_same_group_and_everybody_is_used_once():
-    g = torch.Generator().manual_seed(1)
-    kind, age = torch.randint(0, 2, (4096,)), torch.randint(0, 256, (4096,))
-    kind[0], age[kind == 1] = 1, age[kind == 1].clamp(max=150)
+@pytest.mark.parametrize("seed", range(20))
+def test_partner_is_another_robot_of_the_same_group_and_everybody_is_used_once(seed):
+    g = torch.Generator().manual_seed(seed)
+    kind, age = torch.randint(0, 2, (4096,), generator=g), torch.randint(0, 256, (4096,), generator=g)
+    kind[0] = 1                                                                # first, so that both sides below see the same robots
+    age[kind == 1] = age[kind == 1].clamp(max=150)
     age[0] = 200                                                               # alone in its group
     seen = set()
     for _ in range(5):
@@ -35,10 +37,11 @@ def test_partner_is_another_robot_of_the_same_group_and_everybody_is_used_once()
     assert pc.partner(torch.zeros(2, dtype=torch.long), torch.zeros(2, dtype=torch.long), g)[0].tolist() == [1, 0]
 
 
-def test_correlation_inside_the_groups_is_small_for_partners_and_1_for_the_own_value():
+@pytest.mark.parametrize("seed", range(20))
+def test_correlation_inside_the_groups_is_small_for_partners_and_1_for_the_own_value(seed):
     from types import SimpleNamespace as N
-    g = torch.Generator().manual_seed(2)
-    kind, age = torch.randint(0, 2, (4096,)), torch.randint(0, 256, (4096,))
+    g = torch.Generator().manual_seed(seed)
+    kind, age = torch.randint(0, 2, (4096,), generator=g), torch.randint(0, 256, (4096,), generator=g)
     own = pc.group(kind, age) * 10. + torch.rand(4096, generator=g)            # the groups differ a lot: only inside them the partner knows nothing
     s = object.__new__(pc.PenaltySource)
     s.env, s.recorder, s.generator, s.kind, s.factor = N(device="cpu", episode_length_buf=age), N(kind=kind), g, "shuffled", 1.0
