@@ -55,7 +55,8 @@ check)
   disk; for f in "$H24" "$NORM" "$CAL" "$OLD/new.json" "$BUNDLE"; do [ -f "$f" ] || fail "$f is not there"; done
   [[ "$(sha256sum < "$BUNDLE")" == "$BUNDLE_SHA"* ]] || fail "the bundle is not $BUNDLE_SHA"
   cpu -c "import sys; sys.path.insert(0, '$MB'); import go2_first_day as g; d = g.old_part('$OLD')[1]; print('old files', d); sys.exit(d != g.OLD_DIGEST)" || fail "the old files are not those of the laptop"
-  cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_first_day.py" "$AN/tests/test_go2_gap_again.py" "$AN/tests/test_go2_new_share.py" || fail "a test failed";;
+  cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_first_day.py" "$AN/tests/test_go2_gap_again.py" "$AN/tests/test_go2_new_share.py" || fail "a test failed"
+  for x in "$WS/wt/t34/logs/p2/t34_control_1222_1226/train" "$WS/wt/twins/logs/p2/twin_8101_*/h24/wm.pt" "$WS/wt/twins-ws/logs/p2/twin_8102_*/h24/wm.pt"; do compgen -G "$x" > /dev/null || echo "NOTE: the gap reading will stop, not there: $x"; done;;
 pools)
   [ -f "$F/pools/s7603/first_day.json" ] || { aside "$F/pools"; cpu "$MB/go2_first_day.py" pools --bundle "$BUNDLE" --old "$OLD" --out "$F/pools" || fail "no pools"; }
   for s in 7601 7602 7603; do
