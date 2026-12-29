@@ -6,7 +6,7 @@
   read  --arms DIR --first DIR --root DIR --h24 PT --norm NPZ --tools DIR --checks JSON x3 --out NEW.json      laptop, once
         --arms    first_day_spread/ and first_day_rule/, each with fits/fd_s<seed> and pools/s<seed>;  --first  the same of the random arm
         --checks  go2_fixed_checks.py of each pair, 7601 first, with --model H24= control=<e1> random= spread= rule=  (the three first-day models)
-Exit: 0 done, 1 no room or an error.
+Exit: 0 done, 1 an error, 3 no room.
 """
 import argparse
 import json
@@ -23,6 +23,7 @@ import go2_own_data_read as O  # noqa: E402
 need, sha, load = fd.need, fd.sha, fd.load
 PAIRS, BAR, NONE, FALSE, ROOM = (7601, 7602, 7603), 0.05, 0.02, 0.04, 0.08
 YES = "Commands chosen by uncertainty gave better first-day data than random commands and than the plain rule. The commands were chosen by e1's uncertainty, not by H24's."
+MIDDLE = "Commands chosen by uncertainty gave better first-day data than random commands; it is not shown that they are better than a plain rule."
 
 
 def has_room(d):
@@ -46,6 +47,8 @@ def last(words):
     """the line on uncertainty from the words of spread against random and against the plain rule"""
     if words == ["better", "better"]:
         return YES
+    if words[0] == "better":
+        return MIDDLE
     return "not decided" if any(w.startswith(("not decided", "no room")) for w in words) else "not shown on this floor in the simulator"
 
 
@@ -93,7 +96,8 @@ def room(a):
             print(f"pair {s}: kept first day {v:.3f}, e5 {p['e5']:.3f}, room {diff[-1]:+.3f}")
     ok = len(diff) == 3 and has_room(diff)
     print(f"{'ROOM' if ok else 'NO ROOM'}: mean {np.mean(diff):+.3f} (at least {ROOM}), at least {BAR} in {sum(x >= BAR - 1e-9 for x in diff)} of 3 pairs (2 needed)" + ("" if ok else "; no fit of the other arms, the advisor decides"))
-    need(ok, "no room")
+    if not ok:
+        return 3
     with Path(a.out).open("x") as f:
         json.dump(dict(pairs=used, room=diff, falls_sha256=sha(a.falls), tool_sha256=sha(__file__)), f, indent=1)
 
@@ -159,8 +163,7 @@ def main(argv=None):
             s.add_argument("--checks", nargs=3, required=True)
     a = p.parse_args(argv)
     try:
-        modes[a.mode][0](a)
-        return 0
+        return modes[a.mode][0](a) or 0
     except (ValueError, OSError, KeyError) as e:
         print(f"FIRST DAY ARMS STOP: {type(e).__name__}: {e}")
         return 1

@@ -1,10 +1,10 @@
-a_check | f_pools | 8192 | 30 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | check_arms
-a_room | a_check,f_fit1,f_fit2,f_fit3 | 8192 | 30 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | room
-a_pools_spread | a_room | 8192 | 90 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools - spread
-a_pools_rule | a_room | 8192 | 90 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools - rule
-a_spread1 | a_pools_spread | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601 spread
-a_rule1 | a_pools_rule | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601 rule
-a_spread2 | a_pools_spread | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602 spread
-a_rule2 | a_pools_rule | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602 rule
-a_spread3 | a_pools_spread | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603 spread
-a_rule3 | a_pools_rule | 8192 | 240 | 17f05a1e25a7 | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603 rule
+a_check | f_pools | 8192 | 30 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | check_arms
+a_room | a_check,f_fit1,f_fit2,f_fit3 | 8192 | 30 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | room
+a_pools_spread | a_room | 8192 | 90 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools - spread
+a_pools_rule | a_room | 8192 | 90 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | pools - rule
+a_spread1 | a_pools_spread | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601 spread
+a_rule1 | a_pools_rule | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7601 rule
+a_spread2 | a_pools_spread | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602 spread
+a_rule2 | a_pools_rule | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7602 rule
+a_spread3 | a_pools_spread | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603 spread
+a_rule3 | a_pools_rule | 8192 | 240 | d0d8913444fa | wt/first-day-arms/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit 7603 rule

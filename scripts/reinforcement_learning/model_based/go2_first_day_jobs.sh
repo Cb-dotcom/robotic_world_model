@@ -77,7 +77,12 @@ check_arms)
   disk; for f in "$H24" "$NORM" "$CAL" "$OLD/new.json"; do [ -f "$f" ] || fail "$f is not there"; done
   (cd "$A" && sha256sum --quiet -c - <<< $'ae1710c9739b0a852101042db9f98278e392fb0ad13eea081af0a47776c13c77  spread.npz\n15e82ed41fc5823d77698fe9199e0aee49ea2a98d4f3d5e9a4ae47ff4a575148  rule.npz\n23c09267ae85ecb4894d9687e7a52959c4451cda34119a4f4530ff2bfadd2c08  test_falls.npz') || fail "the files of the arms are not the planned ones"
   cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_first_day.py" "$AN/tests/test_go2_first_day_arms.py" "$AN/tests/test_go2_new_share.py" || fail "a test failed";;
-room) [ -f "$ROOM" ] || cpu "$AN/go2_first_day_arms.py" room --fits "$WS/wt/first-day/logs/p2/first_day/fits" --falls "$A/test_falls.npz" --h24 "$H24" --norm "$NORM" --out "$ROOM" || fail "no room, or no reading of it";;
+room)
+  if [ ! -f "$ROOM" ]; then
+    cpu "$AN/go2_first_day_arms.py" room --fits "$WS/wt/first-day/logs/p2/first_day/fits" --falls "$A/test_falls.npz" --h24 "$H24" --norm "$NORM" --out "$ROOM"; R=$?
+    [ $R != 3 ] || { echo "NO ROOM IS NOT AN ERROR: the rule stops here on purpose, the six fits do not run. Do not repair it, do not start it again"; exit 1; }
+    [ $R = 0 ] || fail "the room was not read"
+  fi;;
 fit_fr) one fr "$ARG";;
 gap)
   G=$WS/wt/ladder/logs/p2/exam31

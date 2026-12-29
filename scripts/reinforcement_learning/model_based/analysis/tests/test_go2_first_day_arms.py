@@ -20,10 +20,10 @@ def test_words():
     assert g.word([.05, .06, .04], none) == "better" and g.word([.01, .02, .01], none).startswith("no room left")
     assert g.word([.1] * 3, wide, ["spread 7601 false falls"]).startswith("not decided (the numbers say better")
     assert g.word([.1] * 3, wide, (), ["x"], True) == "better" and g.word([.1] * 3, wide, (), ["x"], False).startswith("not decided (the reference")
-    assert g.last(["better", "better"]) == g.YES and g.last(["better", "no room left against this reference"]) == "not decided" and g.last(["better", "no gain seen"]).startswith("not shown")
+    assert g.last(["better", "better"]) == g.YES and g.last(["better", "no gain seen"]) == g.last(["better", "no room left against this reference"]) == g.MIDDLE and g.last(["not decided", "better"]) == "not decided" and g.last(["no gain seen", "better"]).startswith("not shown")
 
 
-@pytest.mark.parametrize("low,code", [(0.70, 0), (0.85, 1)])
+@pytest.mark.parametrize("low,code", [(0.70, 0), (0.85, 3)])
 def test_room_job(tmp_path, monkeypatch, capsys, low, code):
     x = {f"{k}{s}": np.zeros((2, 3)) for k in "SAT" for s in g.PAIRS}
     np.savez(tmp_path / "f.npz", meta=json.dumps({s: dict(H24=.2, e5=.9) for s in g.PAIRS}), **x)
@@ -33,7 +33,7 @@ def test_room_job(tmp_path, monkeypatch, capsys, low, code):
     monkeypatch.setattr(g, "kept", lambda m, n, d: .2 if m == "H24" else low)
     out = tmp_path / "room.json"
     assert g.main(["room", "--fits", str(tmp_path), "--falls", str(tmp_path / "f.npz"), "--h24", "H24", "--norm", "n", "--out", str(out)]) == code
-    assert out.exists() == (code == 0) and ("NO ROOM" in capsys.readouterr().out) == (code == 1)
+    assert out.exists() == (code == 0) and ("NO ROOM" in capsys.readouterr().out) == (code == 3)
     monkeypatch.setattr(g, "kept", lambda m, n, d: .3)
     assert g.main(["room", "--fits", str(tmp_path), "--falls", str(tmp_path / "f.npz"), "--h24", "H24", "--norm", "n", "--out", str(tmp_path / "b.json")]) == 1
 
