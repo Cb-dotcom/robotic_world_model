@@ -14,6 +14,10 @@ refuse() { echo "REFUSED: $*"; exit 2; }
 fail() { echo "ERROR: $*"; exit 1; }
 [ -n "${QUEUE_JOB:-}" ] || refuse "this file is started by go2_queue.sh only"
 WS=${WS:-/workspace} PY=${PY:-/isaac-sim/python.sh} JOB=${1:-} ARG=${2:-} X=${3:-} TICK=${POLL:-5}
+if [ -z "${SECOND:-}" ] && [ "$JOB" != check ]; then                          # one crash must not end the question for the night: an error (1) is tried once more, finished parts stay; 2 and 3 are not
+  SECOND=no bash "${BASH_SOURCE[0]}" "$@"; R=$?; [ $R = 1 ] || exit $R
+  echo "== FIRST TRY FAILED, once more"; SECOND=yes exec bash "${BASH_SOURCE[0]}" "$@"
+fi
 CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd); MB=$CODE/scripts/reinforcement_learning/model_based RL=$CODE/scripts/reinforcement_learning/rsl_rl AN=$CODE/scripts/reinforcement_learning/model_based/analysis
 UP=$WS/Uncertainty-Aware-Robotic-World-Model-Go2/upstream; RSL=$UP/rsl_rl_rwm KEPT=$WS/wt/first-day-arms/logs/p2/first_day_kept.json RAMP=$WS/wt/exam-ramp/logs/p2/exam_ramp/ramp.json P2=$UP/robotic_world_model/logs/p2 T16=$UP/robotic_world_model/logs/p2/t16_1203/prepare/data
 H24=$P2/t16_horizon_1205_1533/h24/wm.pt NORM=$T16/go2_norm.npz CAL=$P2/a4_d1_cal3/probe.npz ASSET=$P2/v6w2_rest_1118/e16_s2_check.npz DATA=$T16/start_data
@@ -79,7 +83,7 @@ case $JOB in day|main|spread) [[ $ARG =~ ^[1-3]$ ]] || refuse "pair '$ARG' (1 to
 
 case $JOB in
 check)
-  disk; [ -d "$L/trained" ] || rm -f "$L/list.json"                            # nothing trained yet: another version of the code may plan again
+  disk; for o in "$L" "$L/day"; do [ -d "$o/trained" ] || rm -f "$o/list.json"; done                            # nothing trained yet: another version of the code may plan again
   plan "$L" e1; for f in "$EXAM/exam31.json" "$H24" "$NORM"; do [ -f "$f" ] || fail "$f is not there"; done
   cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_loop.py" "$AN/tests/test_go2_exam.py" || fail "a test failed";;
 start) tests start floor_start;;

@@ -66,7 +66,7 @@ def test_day_beside(tmp_path):
     _, t = day(tmp_path, [100] * 3, [10] * 3)
     for x in ("START 314; A 185; C 25; ON 40", "START 67; A 120; C 69; ON 58", "START with the ramp 50, START itself 314", "pair 7603: 26 own usable falls in 10.7", "7601 0.70", "96 robot minutes", "never repaired", "Why is open"):
         assert x in t, x
-    assert "NOT COMPLETE" not in t
+    assert "NOT COMPLETE" not in t and "PRELIMINARY" not in t
 
 
 @pytest.mark.parametrize("slow", ["h24_2", "first_3"])
@@ -77,7 +77,7 @@ def test_day_guard(tmp_path, slow):
 
 def test_day_without_the_floor(tmp_path):
     R, t = day(tmp_path, [100] * 3, [10] * 3, without=("floor_day",))
-    assert R["sentences"] == {} and "NO SENTENCE YET | first" in t and "NOT COMPLETE: floor_day" in t
+    assert R["sentences"] == {} and "PRELIMINARY" in t and "NO SENTENCE YET | first" in t and "NOT COMPLETE: floor_day" in t
 
 
 def test_e1(tmp_path):

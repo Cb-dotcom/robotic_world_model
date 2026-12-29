@@ -202,6 +202,8 @@ def read(a):
              *([("spread_random", "spread", "random", H, False, "uncertainty against random commands")] if "spread" in new else [])]
     R, lines = E.lines_of(W, bad, asked)
     L += lines
+    if not floor or len(floor) < len(arms):
+        L.append("PRELIMINARY | the normal floor is not complete, so its walking guard is not read: every word above can still become not decided")
     if "spread" in new:
         L.append("Different words for random and spread do not say which one is better; the live run could not rank the arms, and three pairs cannot show it.")
     if a.question == "day" and R["first"]["result"] == "safer":
