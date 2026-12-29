@@ -108,6 +108,8 @@ def hard(folder, r):
     with np.load(folder / "trace.npz", allow_pickle=False) as z:
         if r["kind"] == "ramp":
             need(ramped(z["command"].astype(float), z["sim_asked_command"].astype(float), z["done"]), "the given command is not the ramp of the asked one")
+            v, ok = z["next_state"][..., :2].astype(float), ~z["done"]
+            x["speed_error_given"] = float(np.linalg.norm(z["command"][..., :2] - v, axis=-1)[ok].mean())      # follows what it is told? For the guard only
         return json.loads(str(z["metadata"])), x
 
 
@@ -169,6 +171,8 @@ def collect(folders, plan):
         for c in {(k, f) for k, f, _ in plan}:
             y = [s for s in x if (s["kind"], s["floor"]) == c]
             W[n][c] = dict(falls=sum(s["falls"] for s in y), seconds=sum(s["seconds"] for s in y), **{k: float(np.mean([s[k] for s in y])) for k in ("tracking", "speed_ratio", "speed_error")})
+            if c[0] == "ramp":
+                W[n][c]["speed_error_given"] = float(np.mean([s["speed_error_given"] for s in y]))
             if c[0] != "usual":
                 n_ = sum(s["changes"] for s in y)
                 W[n][c]["changes_with_fall"] = sum(s["fall_within_1500ms"] * s["changes"] for s in y) / max(n_, 1)
@@ -245,10 +249,12 @@ def read31(a):
 
 
 def ramp_rule(c, r, guard=False):
-    """c = falls of T34's six C walkers, r = falls of START with the ramp, both x0.30, two recordings each (orders 17.79 D)"""
+    """c = falls of T34's six C walkers, r = falls of START with the ramp, both x0.30, two recordings each (orders 17.79 D, 17.80 A). The 20 falls count on the larger side."""
     fewer, more = sum(x < r for x in c), sum(x > r for x in c)
     m = float(np.mean(c))
-    word = ("not decided" if guard or r < MIN_FALLS else "safer than the simple ramp" if 2 * m <= r and fewer >= 5 else "the simple ramp is safer" if 2 * r <= m and more >= 5 else "not shown")
+    word = ("not decided" if guard or max(m, r) < MIN_FALLS else "safer than the simple ramp" if 2 * m <= r and fewer >= 5 else "the simple ramp is safer" if 2 * r <= m and more >= 5 else "not shown")
+    if not guard and min(abs(r - np.floor(m / 2) - .5), abs(r - np.ceil(2 * m) + .5)) <= 5:      # the last count on this side and the first on the other
+        word += ", close to the limit"
     return word, f"C {m:.1f} falls for each walker ({', '.join(map(str, c))}), START with the ramp {r}, C fewer in {fewer} of 6"
 
 
@@ -262,11 +268,17 @@ def ramp_read(a):
     W = {n: v for n, v in W.items() if v["group"] in ("START", "C")}
     need(len(W) == 7, "not START and T34's six C walkers")
     W["START with ramp"] = {"group": "RAMP", "pair": 0, **{("hard", f): w["ramp", f] for f in (SLIP, NORMAL)}}
-    bad = missed(W, [("hard", SLIP), ("hard", NORMAL)], False)
+    ramp = W["START with ramp"]                                                # its delay is by design: the guard asks whether it follows the GIVEN command
+    told = {c: dict(ramp[c], speed_error=ramp[c]["speed_error_given"]) for c in (("hard", SLIP), ("hard", NORMAL))}
+    bad = missed({**W, "START with ramp": {**ramp, **told}}, list(told), False)
+    err = lambda f, *g: np.mean([v["hard", f]["speed_error"] for v in W.values() if v["group"] in g])
+    price = "; speed error to the ASKED command, ramp / START / C: " + ", ".join(f"{f} {err(f, 'RAMP'):.3f} / {err(f, 'START'):.3f} / {err(f, 'C'):.3f} m/s" for f in (SLIP, NORMAL))
+    late = err(SLIP, "RAMP") > ERROR * err(SLIP, "START")
     falls = lambda f: ([v["hard", f]["falls"] for v in W.values() if v["group"] == "C"], W["START with ramp"]["hard", f]["falls"])
     R, L = {}, []
     for f, vote in ((SLIP, True), (NORMAL, False)):
         word, why = ramp_rule(*falls(f), bool(bad))
+        word, why = word.replace("ramp is safer", "ramp is safer and follows the asked command clearly later") if late else word, why + price
         R[f] = dict(result=word, numbers=why, vote=vote)
         L.append(f"{'READING' if vote else 'printed, no vote'} | T34's C walkers against START with the ramp, hard {f}: {word.upper()} ({why})")
     L.append("printed, no vote | way from the old to the new command, mean of the changes without a reset: walker, floor | at the change | after 0.5 s | after 1 s | changes")
