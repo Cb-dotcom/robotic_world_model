@@ -1,15 +1,12 @@
-p_gate | - | 8192 | 90 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | gate
-p_start | p_gate | 8192 | 60 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | start
-p_main1 | p_gate | 8192 | 330 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 1
-p_main2 | p_gate | 8192 | 330 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 2
-p_main3 | p_gate | 8192 | 330 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 3
-p_read_main | p_start,p_main1,p_main2,p_main3 | 8192 | 30 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read loop_main
-p_spread1 | p_main1 | 8192 | 180 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 1
-p_spread2 | p_main2 | 8192 | 180 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 2
-p_spread3 | p_main3 | 8192 | 180 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 3
-p_floor | p_start,p_main1,p_main2,p_main3 | 8192 | 180 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | floor
-p_floor_spread | p_spread1,p_spread2,p_spread3 | 8192 | 90 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | floor_spread
-p_read_floor | p_floor | 8192 | 30 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read loop_floor
-p_first | p_main1,p_main2,p_main3,f_fit1,f_fit2,f_fit3 | 8192 | 480 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | first
-p_a | p_gate | 8192 | 240 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | a
-p_read | p_read_main | 8192 | 30 | f5982a394cec | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read loop
+p_gate | d_start | 8192 | 90 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | gate
+p_main1 | p_gate | 8192 | 330 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 1
+p_main2 | p_gate | 8192 | 330 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 2
+p_main3 | p_gate | 8192 | 330 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | main 3
+p_read_main | p_main1,p_main2,p_main3 | 8192 | 30 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read e1 loop_main
+p_spread1 | p_main1 | 8192 | 180 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 1
+p_spread2 | p_main2 | 8192 | 180 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 2
+p_spread3 | p_main3 | 8192 | 180 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | spread 3
+p_floor | p_main1,p_main2,p_main3 | 8192 | 150 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | floor main
+p_read_floor | p_floor | 8192 | 30 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read e1 loop_floor
+p_floor_spread | p_spread1,p_spread2,p_spread3 | 8192 | 90 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | floor spread
+p_read | p_floor,p_floor_spread | 8192 | 30 | d1ad7b160861 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read e1 loop

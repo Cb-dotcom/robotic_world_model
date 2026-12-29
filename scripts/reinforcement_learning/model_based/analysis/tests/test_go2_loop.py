@@ -9,14 +9,13 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).res
 import go2_loop as g  # noqa: E402
 
 
-def made(tmp, falls, floor=None, slow=(), without=(), name="loop"):
-    """falls {arm: [pair 1, 2, 3] hard falls in one recording}; floor the same on the normal floor; slow = walkers that miss the guard; without = blocks that are not recorded"""
+def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 20), name="loop"):
+    """falls {arm: [pair 1, 2, 3] falls in one recording on x0.30}; floor the same on the normal floor; slow = walkers that miss the guard; without = blocks that are not recorded"""
     floor = floor or {}
-    W = {"START": ("START", 0, 60, 2), **{f"A{k}": ("A", k, 40, 2) for k in range(1, 7)}}
-    W.update({f"{x}_{k}": (x, k, falls[x][k - 1], floor.get(x, [2, 2, 2])[k - 1]) for x in falls for k in (1, 2, 3)})
-    for n, (x, k, hard, usual) in W.items():
-        one = dict(START="start", A="a", first="first", before=f"main{k}", random=f"main{k}", spread=f"spread{k}")[x]
-        for b in (one, dict(START="floor_start", A="floor_a", first="floor_first", spread="floor_spread").get(x, "floor_main")):
+    W = {"START": ("START", 0, *start), **{f"{x}_{k}": (x, k, falls[x][k - 1], floor.get(x, [20, 20, 20])[k - 1]) for x in falls for k in (1, 2, 3)}}
+    for n, (x, k, slip, normal) in W.items():
+        base = next((b for b, w in g.WHO.items() if x in w), "start")
+        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}"):
             if b in without:
                 continue
             d = tmp / "tests" / b
@@ -26,51 +25,80 @@ def made(tmp, falls, floor=None, slow=(), without=(), name="loop"):
                 r = f"{n}_{kind}_{fl}_s{s}"
                 rec.append(dict(name=r, walker=n))
                 (d / r).mkdir()
-                (d / r / "summary.json").write_text(json.dumps(dict(walker=n, group=x, pair=k, kind=kind, floor=fl, seed=s, falls=hard if kind == "hard" else usual, seconds=10240., tracking=.7, speed_ratio=.7 if n in slow else .9,
+                (d / r / "summary.json").write_text(json.dumps(dict(walker=n, group=x, pair=k, kind=kind, floor=fl, seed=s, falls=slip if fl == "x0.30" else normal, seconds=10240., tracking=.7, speed_ratio=.7 if n in slow else .9,
                                                                     speed_error=.3, changes=800, fall_within_1500ms=.1)))
             (d / "list.json").write_text(json.dumps(dict(recordings=rec)))
     (tmp / "models.json").write_text(json.dumps(dict(cost={str(s): dict(random=dict(falls=41, robot_minutes=10.7), spread=dict(falls=60, robot_minutes=10.7)) for s in g.FITS})))
     (tmp / "ramp.json").write_text(json.dumps(dict(walkers={"START": {"hard x0.30": dict(falls=314)}, "START with ramp": {"hard x0.30": dict(falls=50)}})))
-    code = g.main(["read", "--out", str(tmp), "--files", str(tmp), "--ramp", str(tmp / "ramp.json"), "--name", name])
+    both = lambda x, a, b: {"group": x, "hard x0.30": dict(falls=a), "hard x1.0": dict(falls=b)}
+    (tmp / "exam.json").write_text(json.dumps(dict(walkers=dict(START=both("START", 314, 67), A9401=both("A", 185, 120), C9401=both("C", 25, 69), ON3701=both("ON", 40, 58)))))
+    (tmp / "kept.json").write_text(json.dumps(dict(pairs={"7601": dict(kept=.7)})))
+    code = g.main(["read", "--out", str(tmp), "--question", question, "--files", str(tmp), "--ramp", str(tmp / "ramp.json"), "--exam", str(tmp / "exam.json"), "--kept", str(tmp / "kept.json"), "--name", name])
     return (code, None) if code else (json.loads((tmp / f"{name}.json").read_text())["readings"], (tmp / f"{name}.txt").read_text())
 
 
-ALL = dict(before=[20] * 3, random=[5] * 3, spread=[5] * 3, first=[9] * 3)
+ALL = dict(before=[20] * 3, random=[5] * 3, spread=[5] * 3)
+day = lambda tmp, h24, first, **k: made(tmp, dict(h24=h24, first=first), question="day", **k)
 
 
-def test_words(tmp_path):
-    R, t = made(tmp_path, dict(before=[20, 20, 20], random=[5, 6, 7], spread=[5, 5, 25], first=[9, 9, 9]), dict(before=[2, 2, 2], random=[2, 2, 5]))
-    assert R["random"]["result"] == "safer" and R["spread"]["result"] == "not shown"
-    assert R["sentences"] == {"random": g.WORDS["random"] + "."} and t.count("SENTENCE |") == 1 and t.count("READING |") == 2 and "NOT COMPLETE" not in t
-    assert not any(R["more_on_the_normal_floor"].values())                     # two recordings each: 18 falls, the limit is 1.25 x 12 + 3 = 18
-    assert "OTHER SEEDS (the exam's), hard x0.30, falls for each recording: START with the ramp 25.0, START itself 157.0" in t
+@pytest.mark.parametrize("first, half", [([10, 10, 10], True), ([30, 30, 30], True), ([30, 30, 31], False), ([5, 5, 60], False)])
+def test_day_reading_2(tmp_path, first, half):                                 # START falls 60 times in a recording, h24 100 times
+    R, t = day(tmp_path, [100] * 3, first)
+    assert R["first"]["result"] == "safer" and R["half_of_START"] == half and ("at most half of START's own falls" in R["sentences"]["first"]) == half and t.count("READING |") == 1 and t.count("READING 2 |") == 1
 
 
-def test_normal_floor(tmp_path):
-    R, t = made(tmp_path, ALL, dict(random=[4, 4, 4]))
-    assert R["more_on_the_normal_floor"] == dict(random=True, spread=False, first=False) and "SENTENCE | " + g.WORDS["random"] + ", and more often on the normal floor." in t
+@pytest.mark.parametrize("h24, first, word", [([60] * 3, [30] * 3, "safer"), ([60] * 3, [30, 30, 31], "not shown"), ([60, 60, 60], [10, 10, 60], "not shown"), ([30] * 3, [60] * 3, "less safe"), ([3] * 3, [0] * 3, "not decided")])
+def test_day_words(tmp_path, h24, first, word):
+    R, t = day(tmp_path, h24, first)
+    assert R["first"]["result"] == word and ("first" in R["sentences"]) == (word == "safer") == ("READING 2" in t)
+
+
+@pytest.mark.parametrize("h24, first, than_h24, than_start", [(20, 25, False, False), (20, 26, True, False), (20, 27, True, True), (30, 27, False, True), (30, 25, False, False)])
+def test_day_normal_floor(tmp_path, h24, first, than_h24, than_start):         # two recordings, three walkers: 6 x 20 = 120 for START, limit 153; 6 x 25 = 150, 6 x 26 = 156
+    first, start = first, 20
+    R, _ = day(tmp_path, [60] * 3, [10] * 3, floor=dict(h24=[h24] * 3, first=[first] * 3), start=(60, start))
+    lim = lambda b: 6 * first > 1.25 * 6 * b + 3
+    s = R["sentences"]["first"]
+    assert ("more often on the normal floor" in s) == lim(h24) and ("more often than START on the normal floor" in s) == lim(start)
+
+
+def test_day_beside(tmp_path):
+    _, t = day(tmp_path, [100] * 3, [10] * 3)
+    for x in ("START 314; A 185; C 25; ON 40", "START 67; A 120; C 69; ON 58", "START with the ramp 50, START itself 314", "pair 7603: 26 own usable falls in 10.7", "7601 0.70", "96 robot minutes", "never repaired", "Why is open"):
+        assert x in t, x
+    assert "NOT COMPLETE" not in t
+
+
+@pytest.mark.parametrize("slow", ["h24_2", "first_3"])
+def test_day_guard(tmp_path, slow):
+    R, _ = day(tmp_path, [100] * 3, [10] * 3, slow=(slow,))
+    assert R["first"]["result"] == "not decided" and R["sentences"] == {}
+
+
+def test_day_without_the_floor(tmp_path):
+    R, t = day(tmp_path, [100] * 3, [10] * 3, without=("floor_day",))
+    assert R["sentences"] == {} and "NO SENTENCE YET | first" in t and "NOT COMPLETE: floor_day" in t
+
+
+def test_e1(tmp_path):
+    R, t = made(tmp_path, dict(before=[20, 20, 20], random=[5, 6, 7], spread=[5, 5, 25]), dict(random=[20, 25, 32]))
+    assert R["random"]["result"] == "safer" and R["spread"]["result"] == "not shown" and R["more_on_the_normal_floor"] == dict(random=True, spread=False)      # 154 falls, the limit is 1.25 x 120 + 3 = 153
+    assert R["sentences"] == {"random": g.WORDS["random"] + ", and more often on the normal floor."} and t.count("SENTENCE |") == 1 and t.count("READING |") == 2 and "NOT COMPLETE" not in t
+    assert "do not say which one is better" in t and "no difference expected" not in t and "READING 2" not in t
 
 
 @pytest.mark.parametrize("before, slow", [([3, 3, 3], ()), ([20] * 3, ("random_2",)), ([20] * 3, ("before_1",))])
 def test_not_decided(tmp_path, before, slow):
-    R, _ = made(tmp_path, dict(before=before, random=[1] * 3, spread=[1] * 3, first=[1] * 3), slow=slow)
+    R, _ = made(tmp_path, dict(before=before, random=[1] * 3, spread=[1] * 3), slow=slow)
     assert R["random"]["result"] == "not decided" and "random" not in R["sentences"]
 
 
-LATER = ("spread1", "spread2", "spread3", "floor_start", "floor_main", "floor_spread", "first", "floor_first", "a", "floor_a")
-
-
-def test_the_main_question_alone(tmp_path):
-    R, t = made(tmp_path, ALL, without=LATER)
-    assert R["random"]["result"] == "safer" and R["sentences"] == {} and "NO SENTENCE YET | random" in t and t.count("READING |") == 1 and "spread" not in R and "A_START" not in R and t.count("NOT COMPLETE") == len(LATER)
-
-
-@pytest.mark.parametrize("without, gone, stays", [(("first", "floor_first"), "first_START", "spread"), (("spread2",), "spread", "first_START"), (("a",), "A_START", "spread")])
-def test_a_missing_arm_changes_nothing_else(tmp_path, without, gone, stays):
+@pytest.mark.parametrize("without, spread", [(("spread2",), False), (("floor_spread",), True)])
+def test_a_missing_arm_changes_nothing_else(tmp_path, without, spread):
     (tmp_path / "x").mkdir(), (tmp_path / "y").mkdir()
     R, t = made(tmp_path / "x", ALL, without=without)
     S, _ = made(tmp_path / "y", ALL)
-    assert gone not in R and gone in S and R[stays] == S[stays] and R["random"] == S["random"] and R["sentences"]["random"] == S["sentences"]["random"] and f"NOT COMPLETE: {without[0]}" in t
+    assert ("spread" in R) == spread and "spread" not in R["sentences"] and R["random"] == S["random"] and R["sentences"]["random"] == S["sentences"]["random"] and f"NOT COMPLETE: {without[0]}" in t
 
 
 def test_without_the_main_question_nothing_is_read(tmp_path):

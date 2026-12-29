@@ -35,7 +35,7 @@ EXAM = [("hard", SLIP, 8301), ("hard", NORMAL, 8303), ("hard", SLIP, 8302), ("ha
 LADDER = [("hard", SLIP, 8311), ("hard", SLIP, 8312), ("usual", SLIP, 8313), ("usual", SLIP, 8314), *(("usual", NORMAL, s) for s in range(8315, 8319))]
 T37 = dict(ON3701="e0a50e9e6cc5", OFF3701="a5b26cae7877", ON3702="dab8a6eb0f67", OFF3702="0c2bf13d0b1b", ON3703="363ada0ce8c8", OFF3703="670e2e54cffc",
            ON3704="522fbb74648c", OFF3704="1d55bc4b1623", ON3705="7d6de32c5721", OFF3705="63d07932dd80", ON3706="c230a98ae77a", OFF3706="223e2ce446d6")
-KEEP = ("next_state", "action", "command", "done", "terminated", "time_out", "metadata")
+KEEP = ("next_state", "action", "command", "done", "terminated", "time_out", "reward", "reward_terms", "metadata")
 MIN_FALLS, MIN_PAIRS, TRACK, RATIO, RATIO_FIXED, ERROR = 20, {6: 5, 9: 7}, 0.030, 0.90, 0.80, 1.25
 
 
