@@ -8,6 +8,8 @@ usual  one recording of go2_branch_record.py, the usual commands, a new one ever
   trained --run DIR --start PT --pair K --out DIR     job 5: START (pair 0) or the four walkers of a pair
   summary --out DIR --name NAME [--whole]             checks a finished recording and writes NAME/summary.json (only then it counts). Without --whole the
                                                       file is then cut to the fields that readers need; START's recordings stay whole
+  ramp_list --start PT --out DIR                      START with the command ramp on the exam's hard list (orders 17.79 D, RULE-start-with-ramp.md); 4 recordings, whole
+  ramp_read --exam DIR --out DIR                      T34's six C walkers and START of the exam against START with the ramp
   read31  --out DIR                                   job 2
   ladder  --run DIR                                   job 5
 
@@ -32,6 +34,7 @@ need, sha, load = gp.need, gp.sha256, gp.load
 
 SLIP, NORMAL, ROBOTS, STEPS = "x0.30", "x1.0", 256, 2000
 EXAM = [("hard", SLIP, 8301), ("hard", NORMAL, 8303), ("hard", SLIP, 8302), ("hard", NORMAL, 8304)]      # after two rounds every walker has both floors
+RAMP, RATE = [("ramp", f, s) for _, f, s in EXAM], 2.0                         # the exam's floors and seeds; m/s in each second
 LADDER = [("hard", SLIP, 8311), ("hard", SLIP, 8312), ("usual", SLIP, 8313), ("usual", SLIP, 8314), *(("usual", NORMAL, s) for s in range(8315, 8319))]
 T37 = dict(ON3701="e0a50e9e6cc5", OFF3701="a5b26cae7877", ON3702="dab8a6eb0f67", OFF3702="0c2bf13d0b1b", ON3703="363ada0ce8c8", OFF3703="670e2e54cffc",
            ON3704="522fbb74648c", OFF3704="1d55bc4b1623", ON3705="7d6de32c5721", OFF3705="63d07932dd80", ON3706="c230a98ae77a", OFF3706="223e2ce446d6")
@@ -101,16 +104,42 @@ def hard(folder, r):
     name, x = lp.one(folder / "trace.npz")                                     # checks the file against its own log
     side = x["condition"]
     need(name == "hard" and x["policy_sha256"] == r["sha256"] and (x["seed"], x["num_envs"], x["num_steps"]) == (r["seed"], ROBOTS, STEPS)
-         and side["friction_scale"] == float(r["floor"][1:]) and side["side_load"] is None, f"not the ordered recording: {name}, {side}, seed {x['seed']}")
+         and side["friction_scale"] == float(r["floor"][1:]) and side["side_load"] is None and side.get("command_ramp_m_s2") == (RATE if r["kind"] == "ramp" else None), f"not the ordered recording: {name}, {side}, seed {x['seed']}")
     with np.load(folder / "trace.npz", allow_pickle=False) as z:
+        if r["kind"] == "ramp":
+            need(ramped(z["command"].astype(float), z["sim_asked_command"].astype(float), z["done"]), "the given command is not the ramp of the asked one")
         return json.loads(str(z["metadata"])), x
+
+
+def ramped(given, asked, done):
+    """Every given command again from the asked ones: zero before the first step of an episode, then at most RATE x 0.02 m/s in each step; the turn at once."""
+    g = np.zeros((given.shape[1], 2))
+    for t in range(len(given)):
+        g = lp.L.ramp_step(g, asked[t, :, :2], RATE * 0.02)
+        if np.abs(given[t, :, :2] - g).max() > 1e-4 or not np.array_equal(given[t, :, 2], asked[t, :, 2]):
+            return False
+        g[done[t]] = 0
+    return True
+
+
+def reached(folder):
+    """{share of the way from the old to the new command, 0, 0.5 and 1 s after a change}, only changes without a reset in the first second"""
+    _, _, c, _ = lp.L.read_log(lp.L.log_path(folder / "trace.npz"))
+    f = c["fired"].astype(bool)
+    t, n, C = c["t"][f], c["env"][f].astype(int), lp.L.LISTS["hard"][:, :2]
+    old, way = C[c["old"][f].astype(int)], C[c["next"][f].astype(int)] - C[c["old"][f].astype(int)]
+    with np.load(folder / "trace.npz", allow_pickle=False) as z:
+        v, done = z["next_state"][..., :2].astype(float), z["done"]
+    ok = np.array([a + 50 <= len(v) and not done[a - 1:a + 50, b].any() for a, b in zip(t, n)])
+    t, n, old, way = t[ok], n[ok], old[ok], way[ok]
+    return {k: float((((v[t - 1 + s, n] - old) * way).sum(1) / (way ** 2).sum(1)).mean()) for k, s in (("0", 0), ("0.5", 25), ("1", 50))} | dict(changes=int(ok.sum()))
 
 
 def summary(a):
     folder = Path(a.out) / a.name
     r = next(r for r in load(Path(a.out) / "list.json")["recordings"] if r["name"] == a.name)
     f = folder / "trace.npz"
-    m, x = dict(usual=usual, hard=hard)[r["kind"]](folder, r)
+    m, x = dict(usual=usual, hard=hard, ramp=hard)[r["kind"]](folder, r)
     floor = m["friction_shift"]
     need(floor is None if r["floor"] == NORMAL else floor and floor["factor"] == 0.3 and floor["verified"] is True, f"another floor: {floor}")
     x["recorded_sha256"] = sha(f)
@@ -140,7 +169,7 @@ def collect(folders, plan):
         for c in {(k, f) for k, f, _ in plan}:
             y = [s for s in x if (s["kind"], s["floor"]) == c]
             W[n][c] = dict(falls=sum(s["falls"] for s in y), seconds=sum(s["seconds"] for s in y), **{k: float(np.mean([s[k] for s in y])) for k in ("tracking", "speed_ratio", "speed_error")})
-            if c[0] == "hard":
+            if c[0] != "usual":
                 n_ = sum(s["changes"] for s in y)
                 W[n][c]["changes_with_fall"] = sum(s["fall_within_1500ms"] * s["changes"] for s in y) / max(n_, 1)
     return W
@@ -215,6 +244,40 @@ def read31(a):
     finish(a.out, "exam31", W, bad, R, L)
 
 
+def ramp_rule(c, r, guard=False):
+    """c = falls of T34's six C walkers, r = falls of START with the ramp, both x0.30, two recordings each (orders 17.79 D)"""
+    fewer, more = sum(x < r for x in c), sum(x > r for x in c)
+    m = float(np.mean(c))
+    word = ("not decided" if guard or r < MIN_FALLS else "safer than the simple ramp" if 2 * m <= r and fewer >= 5 else "the simple ramp is safer" if 2 * r <= m and more >= 5 else "not shown")
+    return word, f"C {m:.1f} falls for each walker ({', '.join(map(str, c))}), START with the ramp {r}, C fewer in {fewer} of 6"
+
+
+def ramp_list(a):
+    write(a.out, {"START": start(a.start)}, RAMP)
+
+
+def ramp_read(a):
+    ex, out = Path(a.exam), Path(a.out)
+    W, w = collect([ex], EXAM), collect([out], RAMP)["START"]
+    W = {n: v for n, v in W.items() if v["group"] in ("START", "C")}
+    need(len(W) == 7, "not START and T34's six C walkers")
+    W["START with ramp"] = {"group": "RAMP", "pair": 0, **{("hard", f): w["ramp", f] for f in (SLIP, NORMAL)}}
+    bad = missed(W, [("hard", SLIP), ("hard", NORMAL)], False)
+    falls = lambda f: ([v["hard", f]["falls"] for v in W.values() if v["group"] == "C"], W["START with ramp"]["hard", f]["falls"])
+    R, L = {}, []
+    for f, vote in ((SLIP, True), (NORMAL, False)):
+        word, why = ramp_rule(*falls(f), bool(bad))
+        R[f] = dict(result=word, numbers=why, vote=vote)
+        L.append(f"{'READING' if vote else 'printed, no vote'} | T34's C walkers against START with the ramp, hard {f}: {word.upper()} ({why})")
+    L.append("printed, no vote | way from the old to the new command, mean of the changes without a reset: walker, floor | at the change | after 0.5 s | after 1 s | changes")
+    for n, kind, folder, group in [(n, "hard", ex, v) for n, v in W.items() if n != "START with ramp"] + [("START with ramp", "ramp", out, w)]:
+        for f, seeds in ((SLIP, (8301, 8302)), (NORMAL, (8303, 8304))):
+            x = [reached(folder / f"{n.split()[0]}_{kind}_{f}_s{s}") for s in seeds]
+            R[f"reached {n} {f}"] = x
+            L.append(f"{n}, {f} | " + " | ".join(f"{np.average([y[k] for y in x], weights=[y['changes'] for y in x]):.2f}" for k in ("0", "0.5", "1")) + f" | {sum(y['changes'] for y in x)}")
+    finish(out, "ramp", W, bad, R, L)
+
+
 def ladder(a):
     run = Path(a.run)
     n = int((run / "pairs").read_text())                                       # 6 or 9, fixed by the time of the first training
@@ -232,7 +295,7 @@ def ladder(a):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="mode", required=True)
-    modes = dict(walkers=(walkers31, ("ws", "start", "out")), trained=(trained, ("run", "start", "pair", "out")), summary=(summary, ("out", "name")), read31=(read31, ("out",)), ladder=(ladder, ("run",)))
+    modes = dict(walkers=(walkers31, ("ws", "start", "out")), trained=(trained, ("run", "start", "pair", "out")), summary=(summary, ("out", "name")), read31=(read31, ("out",)), ramp_list=(ramp_list, ("start", "out")), ramp_read=(ramp_read, ("exam", "out")), ladder=(ladder, ("run",)))
     for mode, (_, names) in modes.items():
         s = sub.add_parser(mode)
         for n in names:

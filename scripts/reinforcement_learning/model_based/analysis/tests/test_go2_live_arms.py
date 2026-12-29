@@ -459,6 +459,28 @@ def test_entry_recorder_calibration_match_and_preparation(model, monkeypatch, ca
     assert x["falls"] == falls > 0 and x["changes"] == (jumps > 1e-6).sum() == e["changes"] and x["jump_min"] >= L.JUMP - 1e-6
     np.testing.assert_allclose([x["jump_mean"], x["minutes_for_10_falls"]], [jumps[jumps > 1e-6].mean(), 128 * 1100 * .02 / 60 / falls * 10], rtol=1e-5)
     assert L.calibrate(h, e, c, 256, 2000)["schedule"]["commands"] == "hard"
-    for bad in (("none", None, ()), ("random", None, ("--cmd_resample_s", "10")), ("random", d / "plan.json", ("--commands", "hard"))):
+    # the command ramp: the robot and its policy see the ramp, the log and the readout the asked command; same draws as without it
+    import go2_exam as ex
+    collect(monkeypatch, d / "ramp.npz", "random", 4, extra=("--commands", "hard", "--command-ramp", "2.0"))
+    h, e, c, act = L.read_log(L.log_path(d / "ramp.npz"))
+    assert L.check_trace(d / "ramp.npz", h, e, c, act, L.make_signals())[2] == [] and h["condition"]["command_ramp_m_s2"] == 2.0
+    with np.load(d / "ramp.npz") as z, np.load(d / "hard.npz") as y:
+        given, asked, done = z["command"], z["sim_asked_command"], z["done"]
+        np.testing.assert_array_equal(z["policy_observation"][..., 9:12], given)
+        assert ex.ramped(given.astype(float), asked.astype(float), done) and "sim_asked_command" not in y.files
+        assert not ex.ramped(asked.astype(float), asked.astype(float), done)
+        step = np.linalg.norm(np.diff(given[..., :2], axis=0), axis=-1)[~done[:-1]]
+        assert 0.039 < step.max() < 0.0401 and np.linalg.norm(given[0, :, :2], axis=1).max() < 0.0401
+        assert np.linalg.norm(given[1:][done[:-1]][:, :2], axis=1).max() < 0.0401            # a start begins at zero
+        first = np.minimum(done.argmax(0), y["done"].argmax(0))
+        assert all(np.array_equal(asked[:k, n], y["command"][:k, n]) for n, k in enumerate(np.where(first, first, 40)))
+        ok = ~done
+        err = np.linalg.norm(asked[..., :2].astype(float) - z["next_state"][..., :2], axis=-1)[ok].mean()
+    assert P.one(d / "ramp.npz")[1]["speed_error"] == pytest.approx(err)
+    (d / "reach").mkdir()
+    (d / "reach/trace.npz").symlink_to(d / "ramp.npz")
+    (d / "reach/trace.npz").parent.joinpath(L.log_path(d / "reach/trace.npz").name).symlink_to(L.log_path(d / "ramp.npz"))
+    assert set(ex.reached(d / "reach")) == {"0", "0.5", "1", "changes"} and ex.reached(d / "reach")["changes"] > 20
+    for bad in (("none", None, ()), ("random", None, ("--cmd_resample_s", "10")), ("random", d / "plan.json", ("--commands", "hard")), ("random", d / "plan.json", ("--command-ramp", "2"))):
         with pytest.raises(SystemExit):
             collect(monkeypatch, d / "bad.npz", bad[0], 3, bad[1], extra=bad[2])

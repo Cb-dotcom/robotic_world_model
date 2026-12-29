@@ -35,7 +35,8 @@ def one(path):
     _, _, bad = L.check_trace(path, header, end, c, act, {"motion": L.motion})
     L.need(not bad and header["arm"] == "random" and end["quota"] is None, f"{path}: {bad or 'not a recording of the arm random without a quota'}")
     with np.load(path, allow_pickle=False) as z:
-        S, cmd, done, out = z["next_state"], z["command"][..., :2].astype(float), z["done"], z["time_out"]
+        S, done, out = z["next_state"], z["done"], z["time_out"]
+        cmd = z["sim_asked_command" if "sim_asked_command" in z.files else "command"][..., :2].astype(float)
     T, N = done.shape
     fall, tilt, rec, use, early = done & ~out, tilt_deg(S[..., 6:9]), 0, [0, 0], 0
     for n in range(N):

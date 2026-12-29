@@ -17,15 +17,20 @@ import json
 from pathlib import Path
 import sys
 
+import numpy as np
+
 pa = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
 pa.add_argument("--arm", required=True, choices=("none", "random", "motion", "unsure"))
 pa.add_argument("--model", type=Path, required=True)
 pa.add_argument("--normalizer", type=Path, required=True)
 pa.add_argument("--plan", type=Path)
 pa.add_argument("--commands", choices=("gentle", "hard"))
+pa.add_argument("--command-ramp", type=float, help="arm random: the forward and sideways command moves by at most this many m/s in each second, also from zero at a start (orders 17.79 D)")
 own, rest = pa.parse_known_args()
 if own.plan is None and own.arm != "random":
     pa.error("without --plan only the arm random (development recording) is allowed")
+if own.command_ramp is not None and (own.command_ramp <= 0 or own.plan):
+    pa.error("--command-ramp must be above 0 and works only without a plan")
 if own.plan and own.commands:
     pa.error("the plan names the command list; --commands is only for the development recording")
 if any(x.startswith("--cmd_resample_s") for x in rest):
@@ -59,7 +64,7 @@ def main():
                       plan=dict(schedule=plan["schedule"], quota=plan.get("quota")), plan_sha256=own.plan and live.sha256(own.plan),
                       policy_sha256=live.sha256(a.checkpoint), model_sha256=live.sha256(own.model),
                       normalizer_sha256=live.sha256(own.normalizer), code_sha256=live.sha256(live.__file__),
-                      condition=dict(task=a.task, friction_scale=a.friction_scale, side_load=load))
+                      condition=dict(task=a.task, friction_scale=a.friction_scale, side_load=load, **({} if own.command_ramp is None else dict(command_ramp_m_s2=own.command_ramp))))
         problems = live.plan_problems(plan, header) if own.plan else []
         live.need(not problems, "; ".join(problems))
         a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +72,8 @@ def main():
         state["header"] = header
         c = state["collector"] = live.Collector(own.arm, plan, a.seed, a.num_envs,
                                                 live.make_signals(own.model, own.normalizer, env.unwrapped.device), state["save"])
+        if own.command_ramp is not None:
+            c = state["ramp"] = live.Ramp(c, own.command_ramp, env.unwrapped.step_dt, a.num_steps)
         return live.live_env(Wrapper, c, a.num_steps)(env, clip_actions=clip_actions)
 
     class Runners:                                                            # hands the policy to the environment
@@ -85,7 +92,13 @@ def main():
 
     Wrapper, store = rec.RslRlVecEnvWrapper, rec.buffer.save
     rec.RslRlVecEnvWrapper, rec.rsl_runners = make_env, Runners()
-    rec.buffer.save = lambda path, meta: store(path, dict(meta, live_arm=state["header"]))
+
+    def save(path, meta):
+        if "ramp" in state:
+            live.need(not np.isnan(state["ramp"].asked).any(), "a step without an asked command")
+            rec.buffer.data["sim_asked_command"] = state["ramp"].asked
+        store(path, dict(meta, live_arm=state["header"]))
+    rec.buffer.save = save
     rec.main()
     end = state["collector"].end()
     state["save"](dict(end, trace_sha256=live.sha256(a.out)))
