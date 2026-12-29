@@ -7,7 +7,7 @@ fr   the run's recoveries, no falling episode      95 / 0 / 5 / 0
 The run holds one calm episode; it would be drawn thousands of times, so it is left out and its share stays with the old data (as orders 17.56).
 Old = the 2,660 files of T16, six walkers, none of them START. Nothing the own-falls family added is used.
 
-  bundle --live DIR DIR DIR --out NEW.npz        laptop: the episodes of the three random arms, one file (P.read, as every pool)
+  bundle --live DIR DIR DIR --out NEW.npz        laptop: the episodes of the three random arms, one file (P.read, as every pool); --arm es or ep: of the spread arm or of the plain rule
   pools  --bundle NPZ --old POOL --out NEW       NEW/s<seed>/{fd,fr}; POOL = a pool folder whose new.json names what is NOT old (e1 on the laptop, w6a on the workstation)
   check  --out NEW/s<seed>                       also run by step_c_fits.sh before every fit
   shares --fit DIR                               the draws of one fit are the planned ones
@@ -43,10 +43,11 @@ def kind(rows):
 def bundle(a):
     need(not Path(a.out).exists(), f"{a.out} exists")
     out, meta = {}, {}
+    file = dict(er="random", es="spread", ep="rule")[a.arm]
     for d in map(Path, a.live):
-        x = load(d / "pools/family.json")["train"]["er"]                         # the recording the live run's own checks accepted
+        x = load(d / "pools/family.json")["train"][a.arm]                        # the recording the live run's own checks accepted
         pair = {v: k for k, v in RUNS.items()}[x["seed"]]
-        need(sha(x["path"]) == x["sha256"] and x["checkpoint_sha256"].startswith(START) and abs(x["floor"] - P.FLOOR) < 1e-6 and pair not in meta, f"{x['path']}: not the random arm of START")
+        need(Path(x["path"]).stem == file and sha(x["path"]) == x["sha256"] and x["checkpoint_sha256"].startswith(START) and abs(x["floor"] - P.FLOOR) < 1e-6 and pair not in meta, f"{x['path']}: not the arm {a.arm} of START")
         eps = {f"D{x['seed']}_{n}": r.astype(np.float32) for n, r in P.read(x["path"])}
         meta[pair] = dict(x, episodes={n: kind(r) for n, r in eps.items()})
         out.update(eps)
@@ -140,6 +141,7 @@ def main(argv=None):
             s.add_argument(f"--{n}", required=True)
         if mode == "bundle":
             s.add_argument("--live", nargs=3, required=True)
+            s.add_argument("--arm", choices=("er", "es", "ep"), default="er")
     a = p.parse_args(argv)
     try:
         modes[a.mode][0](a)
