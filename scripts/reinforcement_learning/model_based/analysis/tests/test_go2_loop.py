@@ -15,7 +15,7 @@ def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 
     W = {"START": ("START", 0, *start), **{f"{x}_{k}": (x, k, falls[x][k - 1], floor.get(x, [20, 20, 20])[k - 1]) for x in falls for k in (1, 2, 3)}}
     for n, (x, k, slip, normal) in W.items():
         base = next((b for b, w in g.WHO.items() if x in w), "start")
-        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}"):
+        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}{k}" if base == "day" else f"floor_{base}"):
             if b in without:
                 continue
             d = tmp / "tests" / b
@@ -76,8 +76,8 @@ def test_day_guard(tmp_path, slow):
 
 
 def test_day_without_the_floor(tmp_path):
-    R, t = day(tmp_path, [100] * 3, [10] * 3, without=("floor_day",))
-    assert R["sentences"] == {} and "PRELIMINARY" in t and "NO SENTENCE YET | first" in t and "NOT COMPLETE: floor_day" in t
+    R, t = day(tmp_path, [100] * 3, [10] * 3, without=("floor_day2",))
+    assert R["sentences"] == {} and "PRELIMINARY" in t and "NO SENTENCE YET | first" in t and "NOT COMPLETE: floor_day2" in t
 
 
 def test_e1(tmp_path):

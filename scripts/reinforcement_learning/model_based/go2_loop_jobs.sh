@@ -3,10 +3,10 @@
 # Every part that is finished stays, so a second start goes on where the first one ended.
 #   check         processor: every input that must be there NOW is the planned one, the tests pass. The first-day models are not looked at: they may come later
 #   start         START's four recordings, hard commands, both floors
-#   day K         MAIN QUESTION, pair K: START practises 300 updates in "h24" and in "first" (needs the first-day fits), then the hard recordings on x0.30
+#   day K         MAIN QUESTION, pair K: START practises 300 updates in "h24" and in "first" (needs the first-day fits), then the hard recordings on both floors
 #   gate          the older question: START and the three walkers that practised in e1, one hard recording each; under 20 falls of the three: exit 3 on purpose, nothing after it starts
 #   main K        pair K: the same for "before" and "random";   spread K: for "spread"
-#   floor X       hard commands on the normal floor: X = day | main | spread
+#   floor X       hard commands on the normal floor: X = main | spread
 #   read Q NAME   processor: the reading of question Q (day | e1), everything that is complete
 # Exit: 0 done; 1 error; 2 refused; 3 no room.
 set -uo pipefail
@@ -87,14 +87,14 @@ check)
   plan "$L" e1; for f in "$EXAM/exam31.json" "$H24" "$NORM"; do [ -f "$f" ] || fail "$f is not there"; done
   cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_loop.py" "$AN/tests/test_go2_exam.py" || fail "a test failed";;
 start) tests start floor_start;;
-day) plan "$L/day" day; train "$L/day" "$ARG" h24,first; tests "day$ARG";;
+day) plan "$L/day" day; train "$L/day" "$ARG" h24,first; tests "day$ARG" "floor_day$ARG";;
 gate)
   tests gate; tool gate --out "$L"; R=$?
   [ $R != 3 ] || { echo "NO ROOM IS NOT AN ERROR: the rule stops here on purpose, no training of this question runs. Do not repair it, do not start it again"; exit 3; }
   [ $R = 0 ] || fail "the gate was not read";;
 main) plan "$L" e1; train "$L" "$ARG" before,random; tests "main$ARG";;
 spread) plan "$L" e1; train "$L" "$ARG" spread; tests "spread$ARG";;
-floor) [[ $ARG =~ ^(day|main|spread)$ ]] || refuse "floor '$ARG'"; tests "floor_$ARG";;
+floor) [[ $ARG =~ ^(main|spread)$ ]] || refuse "floor '$ARG'"; tests "floor_$ARG";;
 read) [[ $X =~ ^[a-z0-9_]+$ ]] || refuse "read '$ARG' '$X'"; tool read --out "$L" --question "$ARG" --files "$FILES" --ramp "$RAMP" --exam "$EXAM/exam31.json" --kept "$KEPT" --name "$X" || fail "no reading";;
 *) refuse "job '$JOB' (check | start | day K | gate | main K | spread K | floor X | read Q NAME)";;
 esac

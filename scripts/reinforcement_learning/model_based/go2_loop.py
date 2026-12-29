@@ -42,9 +42,9 @@ RUN = ("before", "random", "spread", "first", "h24")
 FITS, PPO = (7601, 7602, 7603), {1: 8481, 2: 8482, 3: 8483}                    # pair K has fit FITS[K - 1]; the training seed is the same in all arms
 H, U = ("hard", E.SLIP), ("hard", E.NORMAL)
 GATE, HARD, FLOOR = [(*H, 8471)], [(*H, 8472), (*H, 8473)], [(*U, 8474), (*U, 8475)]
-BLOCKS = {"gate": GATE, "start": HARD, "floor_start": FLOOR, **{f"{x}{k}": HARD for x in ("day", "main", "spread") for k in (1, 2, 3)}, "floor_day": FLOOR, "floor_main": FLOOR, "floor_spread": FLOOR}
+BLOCKS = {"gate": GATE, "start": HARD, "floor_start": FLOOR, **{f"{x}{k}": HARD for x in ("day", "main", "spread") for k in (1, 2, 3)}, **{f"floor_day{k}": FLOOR for k in (1, 2, 3)}, "floor_main": FLOOR, "floor_spread": FLOOR}
 WHO = dict(day=("h24", "first"), main=("before", "random"), spread=("spread",))   # one kind of test in each block, so a block is complete or it is not
-READ = dict(day=("start", "day1", "day2", "day3", "floor_start", "floor_day"), e1=("start", *(b for b in BLOCKS if b.startswith(("main", "spread"))), "floor_start", "floor_main", "floor_spread"))
+READ = dict(day=("start", "floor_start", *(f"{x}{k}" for k in (1, 2, 3) for x in ("day", "floor_day"))), e1=("start", *(b for b in BLOCKS if b.startswith(("main", "spread"))), "floor_start", "floor_main", "floor_spread"))
 E1 = {7601: "e0546fd87394", 7602: "d0d31668f8e5", 7603: "58517dcc7021"}
 OLD = {7601: "46aa914f0e68", 7602: "189935b5c337", 7603: "7e5b20e83c1d"}       # practised in e1 on 27 December
 FALLS, USABLE = 20, {7601: 41, 7602: 28, 7603: 26}                             # own falls of the random arm that the trainer can use

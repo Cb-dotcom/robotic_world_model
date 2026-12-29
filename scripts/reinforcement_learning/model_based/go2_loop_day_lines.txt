@@ -1,7 +1,5 @@
-d_start | - | 8192 | 90 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | start
-d_pair1 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 1
-d_pair2 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 2
-d_pair3 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 3
-d_read_main | d_pair1,d_pair2,d_pair3 | 8192 | 30 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read day day_main
-d_floor | d_pair1,d_pair2,d_pair3 | 8192 | 150 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | floor day
-d_read | d_floor | 8192 | 30 | 4c985e306718 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read day day
+d_start | - | 8192 | 90 | cecd09551f33 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | start
+d_pair1 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | cecd09551f33 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 1
+d_pair2 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | cecd09551f33 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 2
+d_pair3 | d_start,f_fit1,f_fit2,f_fit3 | 8192 | 330 | cecd09551f33 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | day 3
+d_read | d_pair1,d_pair2,d_pair3 | 8192 | 30 | cecd09551f33 | wt/close-loop/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read day day
