@@ -96,6 +96,7 @@ def room(a):
             print(f"pair {s}: kept first day {v:.3f}, e5 {p['e5']:.3f}, room {diff[-1]:+.3f}")
     ok = len(diff) == 3 and has_room(diff)
     print(f"{'ROOM' if ok else 'NO ROOM'}: mean {np.mean(diff):+.3f} (at least {ROOM}), at least {BAR} in {sum(x >= BAR - 1e-9 for x in diff)} of 3 pairs (2 needed)" + ("" if ok else "; no fit of the other arms, the advisor decides"))
+    (Path(a.out).parent / "first_day_kept.json").write_text(json.dumps(dict(pairs=used, room=diff), indent=1))      # also without room: close the loop prints it beside its result
     if not ok:
         return 3
     with Path(a.out).open("x") as f:

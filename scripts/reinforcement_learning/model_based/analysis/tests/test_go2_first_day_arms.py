@@ -33,6 +33,7 @@ def test_room_job(tmp_path, monkeypatch, capsys, low, code):
     monkeypatch.setattr(g, "kept", lambda m, n, d: .2 if m == "H24" else low)
     out = tmp_path / "room.json"
     assert g.main(["room", "--fits", str(tmp_path), "--falls", str(tmp_path / "f.npz"), "--h24", "H24", "--norm", "n", "--out", str(out)]) == code
+    assert (tmp_path / "first_day_kept.json").is_file() and out.exists() == (code == 0)      # the kept shares are there with and without room
     assert out.exists() == (code == 0) and ("NO ROOM" in capsys.readouterr().out) == (code == 3)
     monkeypatch.setattr(g, "kept", lambda m, n, d: .3)
     assert g.main(["room", "--fits", str(tmp_path), "--falls", str(tmp_path / "f.npz"), "--h24", "H24", "--norm", "n", "--out", str(tmp_path / "b.json")]) == 1

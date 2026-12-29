@@ -5,10 +5,10 @@
 #   fit SEED    one fit fd and its stop calibration (7601, 7602, 7603)
 #   fit_fr SEED the same without the falling episodes
 #   pools - ARM, fit SEED ARM   the same with the recordings of another live arm (spread, rule), only fd, in first_day_ARM (RULE-first-day-arms.md); a fit starts only after "room"
-#   room        processor, after the three fits fd of wt/first-day: is there room above random? No room = ERROR on purpose: the six fits then do not run
+#   room        processor, after the three fits fd of wt/first-day: is there room above random? No room = exit 3 on purpose: the six fits then do not run
 #   check_arms  processor: files, hashes, tests of the lines above
 #   gap         processor, after e_read: does the gap open again? (RULE-gap-opens-again.md, go2_gap_again.py); a second start prints it again
-# Exit: 0 done; 1 error; 2 refused.
+# Exit: 0 done; 1 error; 2 refused; 3 no room.
 set -uo pipefail
 refuse() { echo "REFUSED: $*"; exit 2; }
 fail() { echo "ERROR: $*"; exit 1; }
@@ -80,7 +80,7 @@ check_arms)
 room)
   if [ ! -f "$ROOM" ]; then
     cpu "$AN/go2_first_day_arms.py" room --fits "$WS/wt/first-day/logs/p2/first_day/fits" --falls "$A/test_falls.npz" --h24 "$H24" --norm "$NORM" --out "$ROOM"; R=$?
-    [ $R != 3 ] || { echo "NO ROOM IS NOT AN ERROR: the rule stops here on purpose, the six fits do not run. Do not repair it, do not start it again"; exit 1; }
+    [ $R != 3 ] || { echo "NO ROOM IS NOT AN ERROR: the rule stops here on purpose, the six fits do not run. Do not repair it, do not start it again"; exit 3; }
     [ $R = 0 ] || fail "the room was not read"
   fi;;
 fit_fr) one fr "$ARG";;
