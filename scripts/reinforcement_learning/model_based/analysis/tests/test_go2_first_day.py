@@ -41,7 +41,8 @@ def made(tmp_path, monkeypatch):
 
 def test_pools(made):
     new = {a: json.loads((made / a / "new.json").read_text()) for a in g.SHARES}
-    assert new == dict(fd=dict(calm=[], tilted=["D7431_a", "D7431_b"]), fr=dict(calm=[], tilted=["D7431_b"]))
+    assert new == dict(fd=dict(calm=[], tilted=["D7431_a", "D7431_b"]), fr=dict(calm=[], tilted=["D7431_b"]), fo=dict(calm=[], tilted=[]))
+    assert not list((made / "fo/segments").glob("D7431*")) and "D7431" not in (made / "fo/manifest.json").read_text()
     assert not list((made / "fd/segments").glob("START*")) and len(list((made / "fd/segments").glob("*.csv"))) == 15 and "STARTs1" not in (made / "fd/manifest.json").read_text()
 
 
@@ -56,6 +57,8 @@ def test_shares_of_the_trainer():
     assert [w[kind == k].sum() for k in (0, 2, 3, 4)] == pytest.approx([.90, .05, 0, .05])
     w = np.diff(hp.new_share_cdf(np.array([0] * 50 + [2] * 5), None, [0.95, 0.0, 0.05]).numpy(), prepend=0)
     assert [w[:50].sum(), w[50:].sum()] == pytest.approx([.95, .05])
+    kind0 = np.zeros(50, int)                                                    # the control: no new window at all, every old one the same
+    assert np.diff(hp.new_share_cdf(kind0, None, [1.0, 0.0, 0.0]).numpy(), prepend=0) == pytest.approx(np.full(50, 1 / 50))
     with pytest.raises(SystemExit):                                              # calm windows are asked for and there are none, as before
         hp.new_share_cdf(kind, 0.05)
 

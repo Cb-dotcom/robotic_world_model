@@ -4,11 +4,12 @@
 arm  new data                                      old / calm / recoveries / falls, shares of the standard draws
 fd   the run's recoveries and falls                90 / 0 / 5 / 5
 fr   the run's recoveries, no falling episode      95 / 0 / 5 / 0
+fo   nothing: the refit alone (orders 17.88 C)     100 / 0 / 0 / 0
 The run holds one calm episode; it would be drawn thousands of times, so it is left out and its share stays with the old data (as orders 17.56).
 Old = the 2,660 files of T16, six walkers, none of them START. Nothing the own-falls family added is used.
 
   bundle --live DIR DIR DIR --out NEW.npz        laptop: the episodes of the three random arms, one file (P.read, as every pool)
-  pools  --bundle NPZ --old POOL --out NEW       NEW/s<seed>/{fd,fr}; POOL = a pool folder whose new.json names what is NOT old (e1 on the laptop, w6a on the workstation)
+  pools  --bundle NPZ --old POOL --out NEW       NEW/s<seed>/{fd,fr,fo}; POOL = a pool folder whose new.json names what is NOT old (e1 on the laptop, w6a on the workstation)
   check  --out NEW/s<seed>                       also run by step_c_fits.sh before every fit
   shares --fit DIR                               the draws of one fit are the planned ones
 Exit: 0 done, 1 a rule failed or an error.
@@ -28,7 +29,8 @@ need, sha, load = P.need, P.sha256, lambda f: json.loads(Path(f).read_text())
 
 RUNS = {7601: 7431, 7602: 7432, 7603: 7433}                                       # pair and fit seed: collection seed
 START, OLD = "c9602925006d", ("f030k", "f100k")
-SHARES = {"fd": (0.90, 0.0, 0.05, 0.05), "fr": (0.95, 0.0, 0.05, 0.0)}
+SHARES = {"fd": (0.90, 0.0, 0.05, 0.05), "fr": (0.95, 0.0, 0.05, 0.0), "fo": (1.0, 0.0, 0.0, 0.0)}
+KINDS = {"fd": ("recovery", "fall"), "fr": ("recovery",), "fo": ()}              # the new episodes of an arm
 STARTUP = "2c2365ee98be"                                                         # the trainer's startup rows in every fit of the own-falls family and of the live run; they follow the order of the old files
 OLD_DIGEST = "93be91c1fcf2"                                                               # names and bytes of the old files and of startup.json
 FILES = ("segments/manifest.csv", "startup.json", "new.json", "manifest.json")
@@ -85,7 +87,7 @@ def pools(a):
                 if k != "calm":
                     np.savetxt(top / "parts" / f"{n}.csv", z[n], delimiter=",", fmt="%.9g")
             for arm in SHARES:
-                mine = [n for n, k in sorted(x["episodes"].items()) if k == "recovery" or (k == "fall" and arm == "fd")]
+                mine = [n for n, k in sorted(x["episodes"].items()) if k in KINDS[arm]]
                 d = top / arm
                 (d / "segments").mkdir(parents=True)
                 for n, *_ in rows:
@@ -95,8 +97,8 @@ def pools(a):
                 (d / "segments/manifest.csv").write_text("\n".join(["name,steps,rows,num_envs", *(",".join(r) for r in rows), *(f"{n},{len(z[n])},{len(z[n])},1" for n in mine)]) + "\n")
                 (d / "startup.json").write_bytes((old / "startup.json").read_bytes())
                 (d / "new.json").write_text(json.dumps(dict(calm=[], tilted=mine)))
-                own = {k: v for k, v in x.items() if k != "episodes"}
-                (d / "manifest.json").write_text(json.dumps(dict(sources={**sources, f"D{x['seed']}": own}, split_check_ok=True, split_check="go2_first_day.py check"), indent=1))
+                own = {f"D{x['seed']}": {k: v for k, v in x.items() if k != "episodes"}} if mine else {}
+                (d / "manifest.json").write_text(json.dumps(dict(sources={**sources, **own}, split_check_ok=True, split_check="go2_first_day.py check"), indent=1))
             (top / "first_day.json").write_text(json.dumps(dict(pair=int(pair), bundle_sha256=sha(a.bundle), old=str(old), old_digest=digest, episodes=x["episodes"],
                                                                 files={str(f.relative_to(top)): sha(f) for f in [*(top / arm / f for arm in SHARES for f in FILES), *sorted((top / "parts").glob("*.csv"))]}), indent=1))
     for pair in meta:
@@ -111,7 +113,7 @@ def check(a):
     need(digest == p["old_digest"] == OLD_DIGEST, "the old files changed")
     for arm in SHARES:
         d, new = out / arm, load(out / arm / "new.json")
-        mine = [n for n, k in p["episodes"].items() if k == "recovery" or (k == "fall" and arm == "fd")]
+        mine = [n for n, k in p["episodes"].items() if k in KINDS[arm]]
         files = {f.stem: f.resolve() for f in (d / "segments").glob("*.csv") if f.name != "manifest.csv"}
         want = {**{r[0]: (Path(p["old"]) / "segments" / f"{r[0]}.csv").resolve() for r in rows}, **{n: (out / "parts" / f"{n}.csv").resolve() for n in mine}}
         need(new["calm"] == [] and sorted(new["tilted"]) == sorted(mine) and files == want and [r[0] for r in listing(d)] == [*(r[0] for r in rows), *sorted(mine)], f"{arm}: other files than planned")

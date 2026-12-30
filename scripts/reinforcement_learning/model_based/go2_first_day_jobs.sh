@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # First day (orders 17.69 B, RULE-first-day.md). Started by go2_queue.sh only, one job at a time; every job can start again and goes on where it was.
 #   check       processor: files, hashes, tests
-#   pools       processor: the pools of the three pairs, with (fd) and without falls (fr), and the real draws of all six fits
+#   pools [ARM] processor: the pools of the three pairs, and the real draws of the fits: with (fd) and without falls (fr), or of ARM alone
 #   fit SEED    one fit fd and its stop calibration (7601, 7602, 7603)
-#   fit_fr SEED the same without the falling episodes
+#   fit_fr SEED the same without the falling episodes;   fit_fo SEED the same recipe with no new data (orders 17.88 C)
 #   gap         processor, after e_read: does the gap open again? (RULE-gap-opens-again.md, go2_gap_again.py); a second start prints it again
 # Exit: 0 done; 1 error; 2 refused.
 set -uo pipefail
@@ -61,19 +61,20 @@ pools)
   [ -f "$F/pools/s7603/first_day.json" ] || { aside "$F/pools"; cpu "$MB/go2_first_day.py" pools --bundle "$BUNDLE" --old "$OLD" --out "$F/pools" || fail "no pools"; }
   for s in 7601 7602 7603; do
     [ ! -f "$F/draws_s$s.ok" ] || continue
-    for x in fd fr; do
+    for x in ${ARG:-fd fr}; do
       echo "== draws of $x, seed $s"; O=$(fits draws $x "$s") || { echo "$O"; fail "the draws of $x, seed $s"; }
       echo "$O"; D=$(sed -n 's/^STEP C DRAWS PASS -> \([^ ]*\).*/\1/p' <<< "$O"); cpu "$MB/go2_first_day.py" shares --fit "$D/${x}_s$s" || fail "$x $s drew other shares"
     done; touch "$F/draws_s$s.ok"
   done;;
 fit) one fd "$ARG";;
 fit_fr) one fr "$ARG";;
+fit_fo) one fo "$ARG";;
 gap)
   G=$WS/wt/ladder/logs/p2/exam31
   if [ ! -f "$F/gap_again.json" ]; then
     A=$(compgen -G "$WS/wt/twins/logs/p2/twin_8101_*/h24/wm.pt" | sort | tail -n 1) B=$(compgen -G "$WS/wt/twins-ws/logs/p2/twin_8102_*/h24/wm.pt" | sort | tail -n 1); [ -n "$A" ] && [ -n "$B" ] || fail "a twin is not there"
     cpu "$AN/go2_gap_again.py" read --exam "$G" --t34 "$WS/wt/t34" --h24 "$H24" --twin-a "$A" --twin-b "$B" --norm "$NORM" --out "$F/gap_again.json" || fail "no reading of the gap"
   else cpu -c "import json; print('\n'.join(json.load(open('$F/gap_again.json'))['text']))"; fi;;
-*) refuse "job '$JOB' (check | pools | fit SEED | fit_fr SEED | gap)";;
+*) refuse "job '$JOB' (check | pools | fit SEED | fit_fr SEED | fit_fo SEED | gap)";;
 esac
 echo "FIRST DAY JOB DONE: $JOB $ARG"

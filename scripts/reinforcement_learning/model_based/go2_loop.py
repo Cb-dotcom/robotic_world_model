@@ -8,12 +8,16 @@ e1        before  e1, the start model of the live run                           
           random  e1 and the 10.7 robot minutes with random commands                       from the laptop
           spread  e1 and the 10.7 robot minutes with commands by uncertainty               from the laptop
 
+old       old     H24 refitted with its old data only, in the first-day recipe (orders 17.88 C)       from the fits of the control; "first", "h24" and START are read from the main question's folder (--main)
+
   pack   --root DIR --out NEW            laptop: nine models, the three walkers that practised in e1, their hashes and the cost of the live arms
   plan   --question Q --files DIR --out DIR ...       list.json of one question, before its first training; day needs the finished first-day fits (--fits DIR) and has its own folder OUT/day
   jobs   --out DIR --pair K --arms A,B   name, run, training seed, model of these trainings
   same   --out DIR --pair K --arm A      A differs from the first arm of its question only in the model
   tests  --out DIR --what BLOCK --files DIR --start PT      the list of the recordings of one BLOCK (see BLOCKS)
   gate   --out DIR                       question e1: under 20 falls of the three e1 walkers together: exit 3, nothing after it starts
+  wanted --main DIR                      control: exit 3 if reading 1 of the main question is not "safer"
+  read_old --out DIR --main DIR --name N  control: first against old by the rule of reading 1
   read   --out DIR --question Q --files DIR --ramp JSON --exam JSON --kept JSON --name N      the reading of every block that is complete; what is missing is named
 
 READING, hard commands on x0.30. "safer" = at most half of the falls in total AND fewer in 3 of 3 pairs. Not decided: under 20 falls in the larger arm, or a missed guard. Else: not shown.
@@ -37,14 +41,14 @@ import go2_ladder as LA  # noqa: E402
 import go2_practice as gp  # noqa: E402
 need, sha, load = gp.need, gp.sha256, gp.load
 
-ARMS = dict(day=("h24", "first"), e1=("before", "random", "spread"))            # the first arm of each question is the one without the new data
-RUN = ("before", "random", "spread", "first", "h24")
+ARMS = dict(day=("h24", "first"), e1=("before", "random", "spread"), old=("old",))            # the first arm of each question is the one without the new data
+RUN = ("before", "random", "spread", "first", "h24", "old")
 FITS, PPO = (7601, 7602, 7603), {1: 8481, 2: 8482, 3: 8483}                    # pair K has fit FITS[K - 1]; the training seed is the same in all arms
 H, U = ("hard", E.SLIP), ("hard", E.NORMAL)
 GATE, HARD, FLOOR = [(*H, 8471)], [(*H, 8472), (*H, 8473)], [(*U, 8474), (*U, 8475)]
-BLOCKS = {"gate": GATE, "start": HARD, "floor_start": FLOOR, **{f"{x}{k}": HARD for x in ("day", "main", "spread") for k in (1, 2, 3)}, **{f"floor_day{k}": FLOOR for k in (1, 2, 3)}, "floor_main": FLOOR, "floor_spread": FLOOR}
-WHO = dict(day=("h24", "first"), main=("before", "random"), spread=("spread",))   # one kind of test in each block, so a block is complete or it is not
-READ = dict(day=("start", "floor_start", *(f"{x}{k}" for k in (1, 2, 3) for x in ("day", "floor_day"))), e1=("start", *(b for b in BLOCKS if b.startswith(("main", "spread"))), "floor_start", "floor_main", "floor_spread"))
+BLOCKS = {"gate": GATE, "start": HARD, "floor_start": FLOOR, **{f"{x}{k}": HARD for x in ("day", "main", "spread", "old") for k in (1, 2, 3)}, **{f"floor_{x}{k}": FLOOR for x in ("day", "old") for k in (1, 2, 3)}, "floor_main": FLOOR, "floor_spread": FLOOR}
+WHO = dict(day=("h24", "first"), main=("before", "random"), spread=("spread",), old=("old",))   # one kind of test in each block, so a block is complete or it is not
+READ = dict(day=("start", "floor_start", *(f"{x}{k}" for k in (1, 2, 3) for x in ("day", "floor_day"))), e1=("start", *(b for b in BLOCKS if b.startswith(("main", "spread"))), "floor_start", "floor_main", "floor_spread"), old=tuple(f"{x}{k}" for k in (1, 2, 3) for x in ("old", "floor_old")))
 E1 = {7601: "e0546fd87394", 7602: "d0d31668f8e5", 7603: "58517dcc7021"}
 OLD = {7601: "46aa914f0e68", 7602: "189935b5c337", 7603: "7e5b20e83c1d"}       # practised in e1 on 27 December
 FALLS, USABLE = 20, {7601: 41, 7602: 28, 7603: 26}                             # own falls of the random arm that the trainer can use
@@ -88,15 +92,15 @@ def plan(a):
             if arm == "h24":
                 f, h = h24, sha(h24)
                 need(h.startswith(gp.H24_SHA), f"{f} is not H24")
-            elif arm == "first":
-                d = Path(a.fits) / f"fd_s{s}/stop"
+            elif arm in ("first", "old"):
+                d = Path(a.fits) / f"{dict(first='fd', old='fo')[arm]}_s{s}/stop"
                 need((d / "reload_ok").is_file(), f"no finished first-day fit {s}")
                 f, h = d / "wm_stop.pt", load(d / "option1.json")["model_sha256"]
             else:
                 f, h = files / f"{arm}_s{s}.pt", m["models"][f"{arm}_s{s}"]
             need(sha(f) == h, f"{f} is another model")
             T.append(dict(name=f"{arm}_s{s}", arm=arm, pair=k, fit_seed=None if arm == "h24" else s, ppo_seed=PPO[k], run=PPO[k] * 10 + RUN.index(arm) + 1, model=str(f.resolve()), model_sha256=h))
-    need(len({t["model_sha256"] for t in T} | set(m["models"].values())) == 9 + 4 * day, "two arms hold the same model")
+    need(len({t["model_sha256"] for t in T} | set(m["models"].values())) == 9 + dict(day=4, e1=0, old=3)[a.question], "two arms hold the same model")
     new, f = json.dumps(dict(start=str(Path(a.start).resolve()), start_sha256=sha(a.start), h24_sha256=sha(h24), updates=gp.UPDATES, startup_share=gp.SHARE, trainings=T, tool_sha256=[sha(__file__), sha(gp.__file__)]), indent=1), out / "list.json"
     need(not f.exists() or f.read_text() == new, f"{f} holds another plan")
     f.write_text(new)
@@ -114,7 +118,8 @@ def trained(a):
 
 
 def same(a):
-    W, one = {w["arm"]: w for w in trained(a).values() if w["pair"] == int(a.pair)}, next(v[0] for v in ARMS.values() if a.arm in v)
+    W, one = {**trained(a), **(gp.walkers(Path(a.main) / "day") if a.arm == "old" else {})}, "first" if a.arm == "old" else next(v[0] for v in ARMS.values() if a.arm in v)
+    W = {w["arm"]: w for w in W.values() if w["pair"] == int(a.pair)}
     need({one, a.arm} <= set(W), f"pair {a.pair}: {sorted(W)}")
     only = {"created_utc", "run_num", "args.run_num", "resolved_config.model_architecture_config.resume_path", "world_model_checkpoint.path", "world_model_checkpoint.sha256"}      # as in the ladder
     x, y = (gp.flat(load(Path(W[g]["run_dir"]) / "run_args.json")) for g in (one, a.arm))
@@ -233,16 +238,61 @@ def read(a):
     E.finish(out, a.name, W, bad, dict(R, sentences=t, more_on_the_normal_floor=more, more_than_START_on_the_normal_floor=more_start, complete=there), L)
 
 
+def main_result(a):
+    """the main question's own result; the control has a meaning only after "safer" """
+    f = Path(a.main) / "day.json"
+    need(f.is_file(), f"{f} is not there: the main question is not read yet")
+    return load(f)["readings"]["first"]
+
+
+def wanted(a):
+    r = main_result(a)["result"]
+    print(f"READING 1 of the main question: {r}")
+    if r != "safer":
+        print("THE CONTROL IS NOT NEEDED: it runs only when reading 1 says safer")
+        return 3
+
+
+def read_old(a):
+    """first against old, by the rule of reading 1; first, h24 and START are the main question's own recordings"""
+    W = {}
+    for root, q in ((a.main, "day"), (a.out, "old")):
+        for b in READ[q]:
+            need(complete(Path(root) / "tests" / b), f"{b} is not complete: nothing is read")
+            for n, w in E.collect([Path(root) / "tests" / b], BLOCKS[b]).items():
+                W.setdefault(n, {}).update(w)
+    need({g: sum(w["group"] == g and {H, U} <= set(w) for w in W.values()) for g in ("START", "h24", "first", "old")} == dict(START=1, h24=3, first=3, old=3) and len(W) == 10, f"not the ten walkers: {sorted(W)}")
+    E.MIN_PAIRS[3] = 3                                                         # "fewer in 3 of 3 pairs"
+    bad = E.missed(W, [H, U], False)
+    x, o = "practice after the refit with 10.7 new robot minutes", "after the refit with old data only"
+    R, L = E.lines_of(W, bad, [("first_old", "first", "old", H, True, f"{x} against {o}"), ("first_h24", "first", "h24", H, False, "reading 1 of the main question again"), ("old_h24", "old", "h24", H, False, f"{o} against H24 as it is"),
+                               ("old_START", "old", "START", H, False, f"{o} against START"), ("first_old_normal", "first", "old", U, False, f"{x} against {o}"), ("old_h24_normal", "old", "h24", U, False, f"{o} against H24 as it is")])
+    one = main_result(a)
+    need((one["result"], one["numbers"]) == (R["first_h24"]["result"], R["first_h24"]["numbers"]), "the main question's recordings give another reading 1 than day.json")
+    R["sentence"] = "The new minutes made START safer, not the refit alone." if R["first_old"]["result"] == "safer" else "It is not shown that the new minutes are the reason."
+    L.append(f"SENTENCE | {R['sentence']}")
+    if R["old_h24"]["result"] == "safer":
+        L.append("ALSO SAFER, no vote | the refit with old data only had at most half of H24's falls too: say this in the same sentence")
+    L += [f"falls for each walker in two recordings, {' '.join(c)}: " + "; ".join(f"{g} {', '.join(str(w[c]['falls']) for w in W.values() if w['group'] == g)}" for g in ("START", "h24", "old", "first")) for c in (H, U)]
+    L += ["OTHER SEEDS AND ANOTHER REFIT RECIPE, no vote: in the exam practice after a refit with old data (B) gave 1,029 falls against 1,108 (A, H24 alone), six walkers each.",
+          "Which part of the new minutes helps stays open: they are falls and recoveries together, on the slippery floor with hard commands.",
+          "NOT SHOWN is not no effect: if the falls are really halved, three pairs give the word safer in only 38 to 48 % of such tests."]
+    E.finish(a.out, a.name, W, bad, R, L)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="mode", required=True)
     modes = dict(pack=(pack, ("root", "out")), plan=(plan, ("question", "files", "fits", "start", "t16-data", "start-data", "asset", "pose-ref", "out")), jobs=(jobs, ("out", "pair", "arms")), same=(same, ("out", "pair", "arm")),
-                 tests=(tests, ("out", "what", "files", "start")), gate=(gate, ("out",)), read=(read, ("out", "question", "files", "ramp", "exam", "kept", "name")))
+                 tests=(tests, ("out", "what", "files", "start")), gate=(gate, ("out",)), read=(read, ("out", "question", "files", "ramp", "exam", "kept", "name")),
+                 wanted=(wanted, ("main",)), read_old=(read_old, ("out", "main", "name")))
     choice = dict(what=tuple(BLOCKS), question=tuple(ARMS))
     for mode, (_, names) in modes.items():
         s = sub.add_parser(mode)
         for n in names:
             s.add_argument(f"--{n}", required=True, choices=choice.get(n))
+        if mode == "same":
+            s.add_argument("--main")
     a = p.parse_args(argv)
     try:
         return modes[a.mode][0](a) or 0

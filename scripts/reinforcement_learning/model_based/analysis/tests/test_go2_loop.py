@@ -15,7 +15,7 @@ def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 
     W = {"START": ("START", 0, *start), **{f"{x}_{k}": (x, k, falls[x][k - 1], floor.get(x, [20, 20, 20])[k - 1]) for x in falls for k in (1, 2, 3)}}
     for n, (x, k, slip, normal) in W.items():
         base = next((b for b, w in g.WHO.items() if x in w), "start")
-        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}{k}" if base == "day" else f"floor_{base}"):
+        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}{k}" if base in ("day", "old") else f"floor_{base}"):
             if b in without:
                 continue
             d = tmp / "tests" / b
@@ -33,6 +33,8 @@ def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 
     both = lambda x, a, b: {"group": x, "hard x0.30": dict(falls=a), "hard x1.0": dict(falls=b)}
     (tmp / "exam.json").write_text(json.dumps(dict(walkers=dict(START=both("START", 314, 67), A9401=both("A", 185, 120), C9401=both("C", 25, 69), ON3701=both("ON", 40, 58)))))
     (tmp / "kept.json").write_text(json.dumps(dict(pairs={"7601": dict(kept=.7)})))
+    if question == "old":
+        return None
     code = g.main(["read", "--out", str(tmp), "--question", question, "--files", str(tmp), "--ramp", str(tmp / "ramp.json"), "--exam", str(tmp / "exam.json"), "--kept", str(tmp / "kept.json"), "--name", name])
     return (code, None) if code else (json.loads((tmp / f"{name}.json").read_text())["readings"], (tmp / f"{name}.txt").read_text())
 
@@ -103,6 +105,40 @@ def test_a_missing_arm_changes_nothing_else(tmp_path, without, spread):
 
 def test_without_the_main_question_nothing_is_read(tmp_path):
     assert made(tmp_path, ALL, without=("main3",))[0] == 1 and not (tmp_path / "loop.json").exists()
+
+
+def control(tmp, old, h24=(100,) * 3, first=(10,) * 3, slow=(), change=False, without=()):
+    main, out = tmp / "main", tmp / "old"
+    main.mkdir(), out.mkdir()
+    R, _ = made(main, dict(h24=list(h24), first=list(first)), question="day", name="day")
+    made(out, dict(old=list(old)), question="old", slow=slow, without=without)
+    if change:
+        f = next((main / "tests/day1").glob("first_1*s8472/summary.json"))
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), falls=11)))
+    code = g.main(["read_old", "--out", str(out), "--main", str(main), "--name", "old"])
+    return (code, None, R) if code else (json.loads((out / "old.json").read_text())["readings"], (out / "old.txt").read_text(), R)
+
+
+@pytest.mark.parametrize("old, first, word, also", [([100] * 3, [10] * 3, "safer", False), ([20] * 3, [10] * 3, "safer", True), ([19, 20, 20], [10] * 3, "not shown", True), ([90, 90, 10], [10] * 3, "not shown", False),
+                                                    ([3] * 3, [3] * 3, "not decided", True), ([5] * 3, [10] * 3, "less safe", True)])
+def test_control_words(tmp_path, old, first, word, also):
+    R, t, _ = control(tmp_path, old, first=first)
+    assert R["first_old"]["result"] == word and R["sentence"].startswith("The new minutes made" if word == "safer" else "It is not shown") and ("ALSO SAFER" in t) == also and t.count("READING |") == t.count("SENTENCE |") == 1
+
+
+def test_control_guard_and_inputs(tmp_path):
+    for x in "abcd":
+        (tmp_path / x).mkdir()
+    R, t, _ = control(tmp_path / "a", [100] * 3, slow=("old_2",))
+    assert R["first_old"]["result"] == "not decided" and "GUARD MISSED: old_2" in t and "It is not shown" in R["sentence"]
+    assert control(tmp_path / "b", [100] * 3, change=True)[0] == 1                       # another reading 1 than the one that was read
+    assert control(tmp_path / "c", [100] * 3, without=("floor_old3",))[0] == 1
+
+
+@pytest.mark.parametrize("first, code", [([10] * 3, 0), ([90] * 3, 3)])
+def test_control_only_after_safer(tmp_path, first, code):
+    control(tmp_path, [100] * 3, first=first)
+    assert g.main(["wanted", "--main", str(tmp_path / "main")]) == code and g.main(["wanted", "--main", str(tmp_path)]) == 1
 
 
 @pytest.mark.parametrize("falls, code", [([7, 6, 6], 3), ([7, 7, 6], 0)])
