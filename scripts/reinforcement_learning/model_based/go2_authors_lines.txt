@@ -1,0 +1,5 @@
+u_prep | - | 8192 | 30 | f9e7aea0c4ba | wt/authors-recipe/scripts/reinforcement_learning/model_based/go2_authors_jobs.sh | prep
+u_fit1 | u_prep | 8192 | 420 | f9e7aea0c4ba | wt/authors-recipe/scripts/reinforcement_learning/model_based/go2_authors_jobs.sh | fit 8521
+u_fit2 | u_prep,u_fit1 | 8192 | 420 | f9e7aea0c4ba | wt/authors-recipe/scripts/reinforcement_learning/model_based/go2_authors_jobs.sh | fit 8522
+u_fit3 | u_prep,u_fit2 | 8192 | 420 | f9e7aea0c4ba | wt/authors-recipe/scripts/reinforcement_learning/model_based/go2_authors_jobs.sh | fit 8523
+u_back | - | 8192 | 10 | 052a30fa304e | wt/authors-recipe/scripts/reinforcement_learning/model_based/go2_aside.sh | back authors_recipe
