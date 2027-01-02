@@ -10,6 +10,9 @@
 #   start            START's 8 recordings; they stay whole
 #   pair K           START practises 300 updates in each of the four arms, then the 32 recordings of these walkers. The time of the very first training
 #                    fixes the number of pairs: under 20 minutes nine, else six; then the pairs 7 to 9 end at once
+#   ramp_check       processor: the finished exam in wt/ladder is there, the tests pass (orders 17.79 D, RULE-start-with-ramp.md)
+#   ramp             START with the command ramp, the exam's four hard recordings; they stay whole
+#   ramp_read        processor: against T34's six C walkers of the exam
 #   ladder_read      processor: the readings, and kept and calm tips of the ten models
 # Exit: 0 done; 1 error; 2 refused.
 set -uo pipefail
@@ -20,7 +23,7 @@ WS=${WS:-/workspace} PY=${PY:-/isaac-sim/python.sh} JOB=${1:-} ARG=${2:-} TICK=$
 CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd); MB=$CODE/scripts/reinforcement_learning/model_based RL=$CODE/scripts/reinforcement_learning/rsl_rl AN=$CODE/scripts/reinforcement_learning/model_based/analysis
 UP=$WS/Uncertainty-Aware-Robotic-World-Model-Go2/upstream; RSL=$UP/rsl_rl_rwm P2=$UP/robotic_world_model/logs/p2 T16=$UP/robotic_world_model/logs/p2/t16_1203/prepare/data
 H24=$P2/t16_horizon_1205_1533/h24/wm.pt NORM=$T16/go2_norm.npz CAL=$P2/a4_d1_cal3/probe.npz ASSET=$P2/v6w2_rest_1118/e16_s2_check.npz DATA=$T16/start_data W6=$WS/wt/w6/logs/p2
-EXAM=$CODE/logs/p2/exam31 L=$CODE/logs/p2/ladder SHARE=0.39049834759605767
+EXAM=$CODE/logs/p2/exam31 L=$CODE/logs/p2/ladder OLD=$WS/wt/ladder/logs/p2/exam31 RAMP=$CODE/logs/p2/exam_ramp SHARE=0.39049834759605767
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] && [ -z "$(git -C "$RSL" status --porcelain --untracked-files=no)" ] || refuse "rsl_rl_rwm is not a clean 6b4eaf6ed352"
 [ "$(git -C "$UP/IsaacLab" rev-parse --short=12 HEAD)" = 3c6e67bb5c7a ] || refuse "IsaacLab is not 3c6e67bb5c7a"
 START=""; for f in {"$WS/wt/t16h","$UP/robotic_world_model"}/logs/offline/go2_flat/2026-12-05_21-09-17_5011/policy_4298.pt; do [ -n "$START" ] || [ ! -f "$f" ] || START=$f; done
@@ -44,13 +47,14 @@ gpu() {   # gpu LOG SECONDS arguments...: ends the program after SECONDS or afte
 }
 disk() { local g; g=$(df -BG --output=avail "$CODE" | tr -dc 0-9); [ "${g:-0}" -ge "${DISK:-60}" ] || fail "only ${g:-0} GB of disk free, ${DISK:-60} needed"; }
 record() {   # record FOLDER FILTER [--whole]: the recordings of FOLDER/jobs.txt whose name fits FILTER
-  local dir=$1 name kind floor seed policy
+  local dir=$1 name kind floor seed policy ramp
   while read -r name kind floor seed policy <&7; do
     [[ $name =~ $2 ]] && [ ! -f "$dir/$name/summary.json" ] || continue
     disk; aside "$dir/$name" "$dir/$name.log"; echo "== recording $name"
-    if [ "$kind" = hard ]; then
+    if [ "$kind" != usual ]; then
+      ramp=(); [ "$kind" != ramp ] || ramp=(--command-ramp 2.0)
       mkdir "$dir/$name"
-      gpu "$dir/$name.log" "${ONE:-1800}" "$RL/go2_live_collector.py" --arm random --commands hard --model "$H24" --normalizer "$NORM" --task Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0 \
+      gpu "$dir/$name.log" "${ONE:-1800}" "$RL/go2_live_collector.py" --arm random --commands hard "${ramp[@]}" --model "$H24" --normalizer "$NORM" --task Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0 \
         --checkpoint "$policy" --num_envs 256 --num_steps 2000 --seed "$seed" --friction-scale "$floor" --headless --out "$dir/$name/trace.npz"
       grep -q '^\[live\] done$' "$dir/$name.log" || { tail -n 8 "$dir/$name.log" | cut -c1-300; fail "the recording $name did not finish"; }
     else
@@ -73,6 +77,11 @@ check)
 exam)
   case $ARG in 1) S=hard_x0.30_s8301;; 2) S=hard_x1.0_s8303;; 3) S=hard_x0.30_s8302;; 4) S=hard_x1.0_s8304;; *) refuse "round '$ARG' (1 to 4)";; esac
   [ -f "$EXAM/jobs.txt" ] || fail "no list"; record "$EXAM" "_$S\$";;
+ramp_check)
+  disk; [ -f "$OLD/exam31.json" ] || fail "the exam is not read"; for f in "$H24" "$NORM"; do [ -f "$f" ] || fail "$f is not there"; done
+  cpu -m pytest -q -p no:cacheprovider "$AN/tests/test_go2_exam.py" "$AN/tests/test_go2_live_arms.py" || fail "a test failed";;
+ramp) cpu "$AN/go2_exam.py" ramp_list --start "$START" --out "$RAMP" || fail "no list"; record "$RAMP" . ;;
+ramp_read) cpu "$AN/go2_exam.py" ramp_read --exam "$OLD" --out "$RAMP" || fail "no reading";;
 exam_read) cpu "$AN/go2_exam.py" read31 --out "$EXAM" || fail "no reading";;
 pools)
   [ -f "$L/pools/ladder.json" ] || { aside "$L/pools"; cpu "$MB/go2_ladder.py" pools --w6 "$W6/w6_pools" --out "$L/pools" || fail "no pools"; }
@@ -120,6 +129,6 @@ pair)
 ladder_read)
   [ -f "$L/models.json" ] || cpu "$MB/go2_ladder.py" models --out "$L" --norm "$NORM" --new "$L/models.json" | tee "$L/models.txt"
   cpu "$AN/go2_exam.py" ladder --run "$L" && [ -f "$L/models.json" ] || fail "no reading"; cat "$L/models.txt";;
-*) refuse "job '$JOB' (check | exam ROUND | exam_read | pools | stops | fit SEED | start | pair K | ladder_read)";;
+*) refuse "job '$JOB' (check | exam ROUND | exam_read | pools | stops | fit SEED | start | pair K | ladder_read | ramp_check | ramp | ramp_read)";;
 esac
 echo "== $JOB $ARG done"

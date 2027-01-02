@@ -429,6 +429,7 @@ def check_trace(path, header, end, c, action, signals):
     with np.load(path, allow_pickle=False) as z:
         meta = validate_trace(z)
         tr = {k: z[k] for k in ("next_state", "action", "command", "done", "time_out")}
+        tr["command"] = z["sim_asked_command"] if "sim_asked_command" in z.files else tr["command"]      # with --command-ramp the log holds the asked command
     if meta["checkpoint_sha256"] != header["policy_sha256"] or meta["seed"] != header["seed"]:
         p.append("policy or seed of the recording differ from the log")
     f, t, n, C = c["fired"].astype(bool), c["t"], c["env"].astype(int), LISTS[name_of(header["plan"]["schedule"])]
@@ -451,6 +452,38 @@ def check_trace(path, header, end, c, action, signals):
 
 
 # ----------------------------------------------------------------------------- live adapter (torch, no simulator import)
+
+class Ramp:
+    """Around a Collector: the robot gets a forward and sideways command that moves to the asked one by at most `rate` m/s in each second and starts every episode at zero.
+    The turn command comes at once, as in go2_branch_lib.command_ramp(from_start). The draws are the collector's own: the same seed asks for the same commands until the first difference in a reset."""
+
+    def __init__(self, collector, rate, dt, steps):
+        need(rate > 0 and collector.arm == "random", "the ramp is only for the arm random")
+        self.c, self.step, self.given = collector, rate * dt, np.zeros((collector.N, 2))
+        self.asked = np.full((steps, collector.N, 3), np.nan, np.float32)
+
+    def __getattr__(self, name):
+        return getattr(self.c, name)
+
+    @property
+    def command(self):
+        return np.concatenate([self.given, self.c.command[:, 2:]], 1).astype(np.float32)
+
+    def observe(self, state, action, done):
+        self.c.observe(state, action, done)
+        self.given[np.asarray(done).astype(bool)] = 0
+
+    def decide(self, action):
+        self.c.decide(action)
+        self.asked[self.c.t] = self.c.command
+        self.given = ramp_step(self.given, self.c.command[:, :2], self.step)
+        return np.arange(self.c.N)                                            # every command is written again
+
+
+def ramp_step(given, goal, step):
+    d = goal - given
+    return given + d * np.minimum(1, step / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9))
+
 
 def live_env(Base, collector, steps):
     """Base = the RSL-RL wrapper. The subclass sets every command and gives back observations that already hold it, so the

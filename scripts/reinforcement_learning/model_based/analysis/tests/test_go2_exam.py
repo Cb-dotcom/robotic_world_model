@@ -63,3 +63,24 @@ def test_readings_and_guard(tmp_path, monkeypatch, capsys):
 def test_a_missing_recording_stops_the_reading(tmp_path, capsys):
     (tmp_path / "list.json").write_text(json.dumps(dict(recordings=[dict(name="x", walker="x")])))
     assert ex.main(["read31", "--out", str(tmp_path)]) == 1 and "missing: nothing is read" in capsys.readouterr().out
+
+
+def test_ramp_rule_and_reading(tmp_path, monkeypatch, capsys):
+    c = [25, 29, 29, 15, 16, 33]                                                 # known from the exam, mean 24.5
+    word = lambda r, x=c, guard=False: ex.ramp_rule(x, r, guard)[0]
+    assert [word(r) for r in (54, 53, 49, 48, 44, 43, 18, 17, 13, 12, 8, 7)] == [
+        "safer than the simple ramp", *["safer than the simple ramp, close to the limit"] * 2, *["not shown, close to the limit"] * 2, "not shown", "not shown",
+        *["not shown, close to the limit"] * 2, *["the simple ramp is safer, close to the limit"] * 2, "the simple ramp is safer"]
+    assert word(49, guard=True) == "not decided" and word(19, [19] * 6) == "not decided" and word(60, [0, 0, 0, 0, 61, 61]) == "not shown"
+    W = walkers(ex.EXAM, dict(START=1, A=6, C=6), dict(START=314, A=100, C=24))
+    r = {"START": {("ramp", f): W["START"]["hard", f] | dict(falls=50, speed_error=.5, speed_error_given=.3) for f in (ex.SLIP, ex.NORMAL)}}
+    monkeypatch.setattr(ex, "collect", lambda folders, plan: r if plan is ex.RAMP else W)
+    monkeypatch.setattr(ex, "reached", lambda folder: {"0": .2, "0.5": .5, "1": .8, "changes": 10})
+    assert ex.main(["ramp_read", "--exam", str(tmp_path), "--out", str(tmp_path)]) == 0
+    assert "READING | T34's C walkers against START with the ramp, hard x0.30: SAFER THAN THE SIMPLE RAMP" in capsys.readouterr().out
+    r["START"]["ramp", ex.SLIP]["falls"] = 5                                     # late against the asked command: no guard, but it is said
+    assert ex.main(["ramp_read", "--exam", str(tmp_path), "--out", str(tmp_path)]) == 0
+    said = capsys.readouterr().out
+    assert "hard x0.30: THE SIMPLE RAMP IS SAFER AND FOLLOWS THE ASKED COMMAND CLEARLY LATER (" in said and "ramp / START / C: x0.30 0.500 / 0.300 / 0.300 m/s" in said and "GUARD" not in said
+    r["START"]["ramp", ex.NORMAL]["speed_error_given"] = .5                      # does not follow what it is told: no verdict
+    assert ex.main(["ramp_read", "--exam", str(tmp_path), "--out", str(tmp_path)]) == 0 and "hard x0.30: NOT DECIDED" in capsys.readouterr().out
