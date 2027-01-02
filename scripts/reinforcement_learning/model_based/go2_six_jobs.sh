@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Six start walkers, each with its own first minutes (RULE-six-start-walkers.md, go2_six.py). Only go2_queue.sh starts these jobs: it holds the approval and all guards.
 # Every part that is finished stays, so a second start goes on where the first one ended.
-#   check      processor: T20's six sisters with their optimizers, the old files, the collector that recorded START (wt/live-collector, unchanged), the tests
+#   check      processor: T20's six sisters with their optimizers, the old files, the collector (wt/live-collector, a pinned public version with the random arm that recorded START), the tests
 #   minutes    six short recordings, 16 robots x 40 s, hard random commands, x0.30
 #   pools      processor: the pools of the six fits and their real draws
 #   fit K      H24 refitted with the minutes of sister K, and its stop calibration
@@ -23,7 +23,7 @@ H24=$P2/t16_horizon_1205_1533/h24/wm.pt NORM=$T16/go2_norm.npz CAL=$P2/a4_d1_cal
 L=$CODE/logs/p2/six OLD=$WS/wt/w6/logs/p2/w6_pools/w6a COL=$WS/wt/live-collector SHARE=0.39049834759605767
 [ "$(git -C "$RSL" rev-parse --short=12 HEAD)" = 6b4eaf6ed352 ] && [ -z "$(git -C "$RSL" status --porcelain --untracked-files=no)" ] || refuse "rsl_rl_rwm is not a clean 6b4eaf6ed352"
 [ "$(git -C "$UP/IsaacLab" rev-parse --short=12 HEAD)" = 3c6e67bb5c7a ] || refuse "IsaacLab is not 3c6e67bb5c7a"
-[[ $(git -C "$COL" rev-parse HEAD) == 231836a5cb25* ]] && [ -z "$(git -C "$COL" status --porcelain --untracked-files=no)" ] || refuse "the collector is not a clean 231836a5cb25"
+[[ $(git -C "$COL" rev-parse HEAD) == 8ef21b15b653* ]] && [ -z "$(git -C "$COL" status --porcelain --untracked-files=no)" ] || refuse "the collector is not a clean 8ef21b15b653"
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 WANDB_MODE=offline ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES PRIVACY_CONSENT=Y PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH="/isaac-sim/kit/extscore/omni.client.lib:$RSL:$CODE/source/mbrl"
 W=$(CUDA_VISIBLE_DEVICES="" "$PY" -c 'import importlib.util as u; print("mbrl=" + u.find_spec("mbrl").origin)' 2>/dev/null | sed -n 's/^mbrl=//p'); [[ $W == "$CODE"/* ]] || refuse "mbrl is '$W', not the one of $CODE"

@@ -40,7 +40,7 @@ T20 = "logs/p2/t20_penalty_1207_1954"
 SISTERS = {f"{arm}{2000 + k}": dict(run=base + k, seed=2000 + k, penalty_weight=lam) for arm, base, lam in (("ON", 5200, -1.0), ("OFF", 5210, 0.0)) for k in (1, 2, 3)}      # as go2_sisters.py
 PAIR = {k: dict(tag=t, collect=7730 + k, fit=8550 + k, ppo=8530 + k) for k, t in enumerate(SISTERS, 1)}
 ROBOTS, STEPS, TIMES = 16, 2000, [100, 300, 500, 700, 900]                      # the random arm of START's first day (live run, seeds 7431 to 7433)
-COLLECTOR, CHOOSER = "231836a5cb25", "cb217744cb41"                            # the commit and the chooser file that recorded START
+COLLECTOR, CHOOSER = "8ef21b15b653", "89d03dba3b9c"                            # public version; its random arm draws the same commands as the one that recorded START (checked on all changes of 7431 to 7433)
 H, U = ("hard", E.SLIP), ("hard", E.NORMAL)
 PLAN = [(*H, 8541), (*H, 8542), (*U, 8543), (*U, 8544)]
 ARMS = ("h24", "own")

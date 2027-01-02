@@ -57,7 +57,7 @@ def test_her_minutes(tmp_path, monkeypatch):
     assert code == 0 and (x["falls"], x["usable_falls"], x["near_falls"], x["calm"]) == (1, 1, 2, 1) and x["robot_minutes"] == pytest.approx(10.67, abs=.01)
 
 
-@pytest.mark.parametrize("change", [dict(seed=7732), dict(arm="spread"), dict(code_sha256="89d03dba3b9c"), dict(num_envs=256), dict(policy_sha256="x"), dict(plan=dict(schedule=dict(commands="gentle", times=g.TIMES))), dict(condition=dict(friction_scale=1., side_load=None))])
+@pytest.mark.parametrize("change", [dict(seed=7732), dict(arm="spread"), dict(code_sha256="cb217744cb41"), dict(num_envs=256), dict(policy_sha256="x"), dict(plan=dict(schedule=dict(commands="gentle", times=g.TIMES))), dict(condition=dict(friction_scale=1., side_load=None))])
 def test_other_minutes_do_not_count(tmp_path, monkeypatch, change):
     code, d = minute(tmp_path, monkeypatch, **change)
     assert code == 1 and not (d / "summary.json").exists()
