@@ -43,10 +43,10 @@ MIN_FALLS, MIN_PAIRS, TRACK, RATIO, RATIO_FIXED, ERROR = 20, {6: 5, 9: 7}, 0.030
 
 
 # ------------------------------------------------------------------------------------------------------ lists
-def write(out, walkers, plan):
-    """walkers {name: (group, pair, file, sha256)}"""
+def write(out, walkers, plan, rate=None):
+    """walkers {name: (group, pair, file, sha256)}; rate = another rate of the command ramp, m/s in each second"""
     need(len({w[3] for w in walkers.values()}) == len(walkers), "two walkers are the same file")
-    rec = [dict(name=f"{n}_{kind}_{floor}_s{s}", walker=n, group=g, pair=k, kind=kind, floor=floor, seed=s, checkpoint=str(f), sha256=h)
+    rec = [dict(name=f"{n}_{kind}_{floor}_s{s}", walker=n, group=g, pair=k, kind=kind, floor=floor, seed=s, checkpoint=str(f), sha256=h, **({} if rate is None else dict(rate=rate)))
            for kind, floor, s in plan for n, (g, k, f, h) in walkers.items()]
     out, new = Path(out), json.dumps(dict(use="test only", recordings=rec, tool_sha256=sha(__file__)), indent=1)
     out.mkdir(parents=True, exist_ok=True)
@@ -104,20 +104,20 @@ def hard(folder, r):
     name, x = lp.one(folder / "trace.npz")                                     # checks the file against its own log
     side = x["condition"]
     need(name == "hard" and x["policy_sha256"] == r["sha256"] and (x["seed"], x["num_envs"], x["num_steps"]) == (r["seed"], ROBOTS, STEPS)
-         and side["friction_scale"] == float(r["floor"][1:]) and side["side_load"] is None and side.get("command_ramp_m_s2") == (RATE if r["kind"] == "ramp" else None), f"not the ordered recording: {name}, {side}, seed {x['seed']}")
+         and side["friction_scale"] == float(r["floor"][1:]) and side["side_load"] is None and side.get("command_ramp_m_s2") == (r.get("rate", RATE) if r["kind"] == "ramp" else None), f"not the ordered recording: {name}, {side}, seed {x['seed']}")
     with np.load(folder / "trace.npz", allow_pickle=False) as z:
         if r["kind"] == "ramp":
-            need(ramped(z["command"].astype(float), z["sim_asked_command"].astype(float), z["done"]), "the given command is not the ramp of the asked one")
+            need(ramped(z["command"].astype(float), z["sim_asked_command"].astype(float), z["done"], r.get("rate", RATE)), "the given command is not the ramp of the asked one")
             v, ok = z["next_state"][..., :2].astype(float), ~z["done"]
             x["speed_error_given"] = float(np.linalg.norm(z["command"][..., :2] - v, axis=-1)[ok].mean())      # follows what it is told? For the guard only
         return json.loads(str(z["metadata"])), x
 
 
-def ramped(given, asked, done):
-    """Every given command again from the asked ones: zero before the first step of an episode, then at most RATE x 0.02 m/s in each step; the turn at once."""
+def ramped(given, asked, done, rate=RATE):
+    """Every given command again from the asked ones: zero before the first step of an episode, then at most rate x 0.02 m/s in each step; the turn at once."""
     g = np.zeros((given.shape[1], 2))
     for t in range(len(given)):
-        g = lp.L.ramp_step(g, asked[t, :, :2], RATE * 0.02)
+        g = lp.L.ramp_step(g, asked[t, :, :2], rate * 0.02)
         if np.abs(given[t, :, :2] - g).max() > 1e-4 or not np.array_equal(given[t, :, 2], asked[t, :, 2]):
             return False
         g[done[t]] = 0

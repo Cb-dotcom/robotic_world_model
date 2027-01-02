@@ -1,0 +1,6 @@
+rate_check | - | 8192 | 30 | faf980f48d5c | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_rates_jobs.sh | check
+rate_2 | rate_check | 8192 | 90 | faf980f48d5c | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_rates_jobs.sh | record 2
+rate_4 | rate_check | 8192 | 90 | faf980f48d5c | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_rates_jobs.sh | record 4
+rate_8 | rate_check | 8192 | 90 | faf980f48d5c | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_rates_jobs.sh | record 8
+rate_read | rate_2,rate_4,rate_8 | 8192 | 30 | faf980f48d5c | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_rates_jobs.sh | read
+rate_back | - | 8192 | 10 | 052a30fa304e | wt/ramp-rates/scripts/reinforcement_learning/model_based/go2_aside.sh | back ramp_rates
