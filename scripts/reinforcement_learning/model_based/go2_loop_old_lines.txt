@@ -2,8 +2,12 @@ o_pools | d_read | 8192 | 90 | 6c72c47c0683 | wt/loop-old/scripts/reinforcement_
 o_fit1 | o_pools | 8192 | 240 | 6c72c47c0683 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit_fo 7601
 o_fit2 | o_pools | 8192 | 240 | 6c72c47c0683 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit_fo 7602
 o_fit3 | o_pools | 8192 | 240 | 6c72c47c0683 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_first_day_jobs.sh | fit_fo 7603
-o_pair1 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | bc0ee5245146 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 1
-o_pair2 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | bc0ee5245146 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 2
-o_pair3 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | bc0ee5245146 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 3
-o_read | o_pair1,o_pair2,o_pair3 | 8192 | 30 | bc0ee5245146 | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read_old old
+o_pair1 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 1
+o_pair2 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 2
+o_pair3 | o_fit1,o_fit2,o_fit3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | old 3
+o_read | o_pair1,o_pair2,o_pair3 | 8192 | 30 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read_old old
+nf_pair1 | d_read,f_fit_fr1,f_fit_fr2,f_fit_fr3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | nofalls 1
+nf_pair2 | d_read,f_fit_fr1,f_fit_fr2,f_fit_fr3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | nofalls 2
+nf_pair3 | d_read,f_fit_fr1,f_fit_fr2,f_fit_fr3 | 8192 | 220 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | nofalls 3
+nf_read | nf_pair1,nf_pair2,nf_pair3 | 8192 | 30 | de709d93f1aa | wt/loop-old/scripts/reinforcement_learning/model_based/go2_loop_jobs.sh | read_nofalls nofalls
 o_back | - | 8192 | 10 | 052a30fa304e | wt/loop-old/scripts/reinforcement_learning/model_based/go2_aside.sh | back old_control

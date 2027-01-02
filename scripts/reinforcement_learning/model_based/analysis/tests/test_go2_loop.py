@@ -15,7 +15,7 @@ def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 
     W = {"START": ("START", 0, *start), **{f"{x}_{k}": (x, k, falls[x][k - 1], floor.get(x, [20, 20, 20])[k - 1]) for x in falls for k in (1, 2, 3)}}
     for n, (x, k, slip, normal) in W.items():
         base = next((b for b, w in g.WHO.items() if x in w), "start")
-        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}{k}" if base in ("day", "old") else f"floor_{base}"):
+        for b in (base if x == "START" else f"{base}{k}", f"floor_{base}{k}" if base in ("day", "old", "nofalls") else f"floor_{base}"):
             if b in without:
                 continue
             d = tmp / "tests" / b
@@ -33,7 +33,7 @@ def made(tmp, falls, floor=None, slow=(), without=(), question="e1", start=(60, 
     both = lambda x, a, b: {"group": x, "hard x0.30": dict(falls=a), "hard x1.0": dict(falls=b)}
     (tmp / "exam.json").write_text(json.dumps(dict(walkers=dict(START=both("START", 314, 67), A9401=both("A", 185, 120), C9401=both("C", 25, 69), ON3701=both("ON", 40, 58)))))
     (tmp / "kept.json").write_text(json.dumps(dict(pairs={"7601": dict(kept=.7)})))
-    if question == "old":
+    if question in ("old", "nofalls"):
         return None
     code = g.main(["read", "--out", str(tmp), "--question", question, "--files", str(tmp), "--ramp", str(tmp / "ramp.json"), "--exam", str(tmp / "exam.json"), "--kept", str(tmp / "kept.json"), "--name", name])
     return (code, None) if code else (json.loads((tmp / f"{name}.json").read_text())["readings"], (tmp / f"{name}.txt").read_text())
@@ -139,6 +139,49 @@ def test_control_guard_and_inputs(tmp_path):
 def test_control_only_after_safer(tmp_path, first, code):
     control(tmp_path, [100] * 3, first=first)
     assert g.main(["wanted", "--main", str(tmp_path / "main")]) == code and g.main(["wanted", "--main", str(tmp_path)]) == 1
+
+
+def nofalls(tmp, arm, old=None, first=(10,) * 3, floor=None, slow=()):
+    main, out, con = (tmp / x for x in ("main", "nf", "old"))
+    main.mkdir(), out.mkdir(), con.mkdir()
+    made(main, dict(h24=[100] * 3, first=list(first)), question="day", name="day")
+    made(out, dict(nofalls=list(arm)), dict(nofalls=floor or [20] * 3), question="nofalls", slow=slow)
+    if old:
+        made(con, dict(old=list(old)), question="old")
+    code = g.main(["read_nofalls", "--out", str(out), "--main", str(main), "--control", str(con), "--exam", str(main / "exam.json"), "--ramp", str(main / "ramp.json"), "--name", "nofalls"])
+    return (code, None) if code else (json.loads((out / "nofalls.json").read_text())["readings"], (out / "nofalls.txt").read_text())
+
+
+@pytest.mark.parametrize("arm, old, word, also", [([50] * 3, None, "safer", None), ([50] * 3, [100] * 3, "safer", False), ([50] * 3, [20] * 3, "safer", True), ([50, 50, 51], None, "not shown", None), ([10, 10, 100], None, "not shown", None), ([200] * 3, None, "less safe", None)])
+def test_nofalls_words(tmp_path, arm, old, word, also):
+    R, t = nofalls(tmp_path, arm, old)
+    assert R["nofalls_h24"]["result"] == word and ("sentence" in R) == (word == "safer") and t.count("READING |") == 1 and ("NOT THERE: old" in t) == (old is None) and "41, 28 and 26" in t and "START with the ramp 50" in t and "C 25" in t
+    if "sentence" in R:
+        assert R["sentence"] == "START had at most half the falls after practice in the model refitted with the 10.7 robot minutes, also when the episodes with a fall were left out of the data, compared with practice in H24 alone" + ("; the refit alone also lowered the falls." if also else ".")
+
+
+def test_nofalls_floor_and_guard(tmp_path):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    R, _ = nofalls(tmp_path / "a", [10] * 3, floor=[26] * 3)                            # 156 falls, both limits are 153
+    assert R["sentence"].endswith("H24 alone, and more often on the normal floor, and more often than START on the normal floor.")
+    R, t = nofalls(tmp_path / "b", [10] * 3, slow=("nofalls_2",))
+    assert R["nofalls_h24"]["result"] == "not decided" and "sentence" not in R and "GUARD MISSED: nofalls_2" in t
+
+
+@pytest.mark.parametrize("new, one", [("old", "first"), ("nofalls", "h24"), ("first", "h24")])
+@pytest.mark.parametrize("change, good", [({}, True), ({"git": dict(commit="b", dirty=False, status=[])}, None), ({"git": dict(commit="a", dirty=True, status=[])}, False), ({"git": dict(commit="a", dirty=None, error="x")}, False),
+                                          ({"task": "other"}, False), ({"runtime": dict(rsl_rl=dict(git=dict(commit="d", dirty=False)))}, False)])
+def test_same(tmp_path, new, one, change, good):
+    """only the control and nofalls may come from another commit of this repository, and never with changed code"""
+    main, out = tmp_path / "main", tmp_path / "out"
+    for root, arm, more in ((main / "day", one, {}), (main / "day" if new == "first" else out, new, change)):
+        d = root / f"run_{arm}"
+        d.mkdir(parents=True), (root / "trained").mkdir(exist_ok=True)
+        (d / "p.pt").write_text(arm)
+        (d / "run_args.json").write_text(json.dumps({"task": "go2_flat", "git": dict(commit="a", dirty=False, status=[]), "runtime": dict(rsl_rl=dict(git=dict(commit="c", dirty=False))), "run_num": arm, "world_model_checkpoint": dict(sha256=arm), **more}))
+        (root / f"trained/{arm}_s7601.json").write_text(json.dumps(dict(arm=arm, pair=1, policy=str(d / "p.pt"), policy_sha256=g.sha(d / "p.pt"), run_dir=str(d))))
+    code = g.main(["same", "--out", str(main if new == "first" else out), "--pair", "1", "--arm", new, "--main", str(main)])
+    assert code == (0 if (new != "first" if good is None else good) else 1)
 
 
 @pytest.mark.parametrize("falls, code", [([7, 6, 6], 3), ([7, 7, 6], 0)])
