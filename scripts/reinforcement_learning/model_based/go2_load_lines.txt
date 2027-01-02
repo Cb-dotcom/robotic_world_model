@@ -1,0 +1,6 @@
+v_check | - | 8192 | 30 | 2f854ac7641a | wt/load-test/scripts/reinforcement_learning/model_based/go2_load_jobs.sh | check
+v_react | v_check | 8192 | 30 | 2f854ac7641a | wt/load-test/scripts/reinforcement_learning/model_based/go2_load_jobs.sh | react
+v_R1 | v_check | 8192 | 180 | 2f854ac7641a | wt/load-test/scripts/reinforcement_learning/model_based/go2_load_jobs.sh | record R1
+v_L2 | v_check | 8192 | 180 | 2f854ac7641a | wt/load-test/scripts/reinforcement_learning/model_based/go2_load_jobs.sh | record L2
+v_read | v_R1,v_L2 | 8192 | 30 | 2f854ac7641a | wt/load-test/scripts/reinforcement_learning/model_based/go2_load_jobs.sh | read
+v_back | - | 8192 | 10 | 052a30fa304e | wt/load-test/scripts/reinforcement_learning/model_based/go2_aside.sh | back load_test
