@@ -3,7 +3,7 @@
 # A second start sends only what is missing. SENT.txt on the branch holds size and sha256 of every file. Nothing of the running c_ jobs, nothing of the locked walkers.
 set -euo pipefail
 WS=${WS:-/workspace}; R=$WS/Uncertainty-Aware-Robotic-World-Model-Go2 D=approvals/results_0102 LOOP=$WS/wt/close-loop/logs/p2/loop MOST=${MOST:-15000000}
-stop() { echo "SEND STOP: $*"; exit 1; }
+stop() { echo "SEND STOP: $*" >&2; exit 1; }
 case "$(git -C "$R" remote get-url origin)" in *Uncertainty-Aware-Robotic-World-Model-Go2*) ;; *) stop "origin is not the private superrepo";; esac
 X=$(mktemp -d); trap 'rm -rf "$X"' EXIT; L=() late=0
 take() { if [ -f "$2" ]; then L+=("$1|$2"); else echo "NOT THERE: $1"; late=1; fi; }
@@ -36,6 +36,9 @@ for x in "${L[@]}" "SENT.txt|$X/SENT.txt"; do
   n=${x%%|*} f=${x#*|}; b=$(git hash-object -w --no-filters "$f"); [ "$(git ls-files -s -- "$D/$n" | cut -d' ' -f2)" != "$b" ] || continue
   git update-index --add --cacheinfo "100644,$b,$D/$n"; new=$((new + 1)); echo "sent $n $(stat -Lc %s "$f") bytes $(sha256sum < "$f" | cut -c1-12)"
 done
-[ $new = 0 ] || git -c http.postBuffer=157286400 push -q origin "$(git commit-tree -p "$P" -m "Results of 1 and 2 January" "$(git write-tree)"):refs/heads/approvals" || stop "push failed; run it again"
+if [ $new != 0 ]; then                                                         # tree and commit first: an empty name in the push would delete the branch
+  T=$(git write-tree); C=$(git commit-tree -p "$P" -m "Results of 1 and 2 January" "$T"); [[ $C =~ ^[0-9a-f]{40}$ ]] || stop "no commit was made"
+  git -c http.postBuffer=157286400 push -q origin "$C:refs/heads/approvals" || stop "push failed; run it again"
+fi
 echo "$new files new, $(awk '{s += $1} END {printf "%.1f", s / 1e6}' "$X/SENT.txt") MB together"
 [ $late = 0 ] && echo "SEND OK" || echo "SENT, but not everything was there"
