@@ -1,17 +1,17 @@
-six_check | - | 8192 | 30 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | check
-six_minutes | six_check | 8192 | 60 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | minutes
-six_pools | six_minutes | 8192 | 90 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pools
-six_fit1 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 1
-six_pair1 | six_fit1 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 1
-six_fit2 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 2
-six_pair2 | six_fit2 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 2
-six_fit3 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 3
-six_pair3 | six_fit3 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 3
-six_fit4 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 4
-six_pair4 | six_fit4 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 4
-six_fit5 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 5
-six_pair5 | six_fit5 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 5
-six_fit6 | six_pools | 8192 | 120 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 6
-six_pair6 | six_fit6 | 8192 | 240 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 6
-six_read | six_pair1,six_pair2,six_pair3,six_pair4,six_pair5,six_pair6 | 8192 | 30 | 7ea84f90c357 | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | read
+six_check | - | 8192 | 30 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | check
+six_minutes | six_check | 8192 | 60 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | minutes
+six_pools | six_minutes | 8192 | 90 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pools
+six_fit1 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 1
+six_pair1 | six_fit1 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 1
+six_fit2 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 2
+six_pair2 | six_fit2 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 2
+six_fit3 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 3
+six_pair3 | six_fit3 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 3
+six_fit4 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 4
+six_pair4 | six_fit4 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 4
+six_fit5 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 5
+six_pair5 | six_fit5 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 5
+six_fit6 | six_pools | 8192 | 120 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 6
+six_pair6 | six_fit6 | 8192 | 240 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 6
+six_read | six_pair1,six_pair2,six_pair3,six_pair4,six_pair5,six_pair6 | 8192 | 30 | d110de0a3ddf | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | read
 six_back | - | 8192 | 10 | 052a30fa304e | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_aside.sh | back six_walkers

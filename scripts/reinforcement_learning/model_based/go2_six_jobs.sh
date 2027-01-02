@@ -72,8 +72,9 @@ minutes)
     d=$L/minutes/$N; [ ! -f "$d/summary.json" ] || { echo "$N: kept"; continue; }
     disk; aside "$d" "$d.log"; mkdir -p "$d"; echo "== her own minutes: $N"
     # the random arm asks no model; the collector only writes what H24 would have said into its log
-    PYTHONPATH="/isaac-sim/kit/extscore/omni.client.lib:$RSL:$COL/source/mbrl" gpu "$d.log" "${ONE:-1800}" "$COL/scripts/reinforcement_learning/rsl_rl/go2_live_collector.py" --choose random --model "$H24" --normalizer "$NORM" --task Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0 \
-      --checkpoint "$WALKER" --num_envs 16 --num_steps 2000 --seed "$SEED" --friction-scale 0.3 --headless --out "$d/trace.npz"
+    # from the collector's folder: the recorder writes the commit of the folder it is started in
+    (cd "$COL" && PYTHONPATH="/isaac-sim/kit/extscore/omni.client.lib:$RSL:$COL/source/mbrl" gpu "$d.log" "${ONE:-1800}" "$COL/scripts/reinforcement_learning/rsl_rl/go2_live_collector.py" --choose random --model "$H24" --normalizer "$NORM" --task Template-Isaac-Velocity-Flat-Unitree-Go2-Start-v0 \
+      --checkpoint "$WALKER" --num_envs 16 --num_steps 2000 --seed "$SEED" --friction-scale 0.3 --headless --out "$d/trace.npz")
     grep -q '^\[live\] done$' "$d.log" || { tail -n 8 "$d.log" | cut -c1-300; fail "the recording of $N did not finish"; }
     six minute --name "$N" && [ -f "$d/summary.json" ] || fail "the recording of $N does not count"
   done 6< "$L/minutes.txt";;
@@ -81,13 +82,13 @@ pools)
   [ -f "$L/pools/s8556/first_day.json" ] || { aside "$L/pools" "$L/bundle.npz"; six pools --old "$OLD" || fail "no pools"; }
   for k in 1 2 3 4 5 6; do
     s=$((8550 + k)); [ ! -f "$L/draws_s$s.ok" ] || continue
-    x=$(six arm --pair $k | tail -n 1); [[ $x =~ ^f[dro]$ ]] || fail "sister $k: $x"
+    A=$(six arm --pair $k); x=$(tail -n 1 <<< "$A"); [[ $x =~ ^f[dro]$ ]] || { echo "$A"; fail "sister $k: no recipe"; }
     echo "== draws of $x, seed $s"; O=$(fits draws "$x" "$s") || { echo "$O"; fail "the draws of seed $s"; }
     echo "$O"; d=$(sed -n 's/^STEP C DRAWS PASS -> \([^ ]*\).*/\1/p' <<< "$O"); cpu "$MB/go2_first_day.py" shares --fit "$d/${x}_s$s" || fail "$x $s drew other shares"; touch "$L/draws_s$s.ok"
   done;;
 fit)
   [ -f "$L/draws_s$S.ok" ] || fail "the draws of seed $S were not checked"
-  x=$(six arm --pair "$ARG" | tail -n 1); [[ $x =~ ^f[dro]$ ]] || fail "sister $ARG: $x"; d=$L/fits/${x}_s$S t=$(date -u +%m%d_%H%M%S); mkdir -p "$L/cut"
+  A=$(six arm --pair "$ARG"); x=$(tail -n 1 <<< "$A"); [[ $x =~ ^f[dro]$ ]] || { echo "$A"; fail "sister $ARG: no recipe"; }; d=$L/fits/${x}_s$S t=$(date -u +%m%d_%H%M%S); mkdir -p "$L/cut"
   if [ ! -f "$d/stop/reload_ok" ]; then
     if [ -f "$d/wm.pt.pilot.json" ]; then [ ! -e "$d/stop" ] || mv "$d/stop" "$L/cut/stop_${x}_${S}_$t"; elif [ -e "$d" ]; then mv "$d" "$L/cut/${x}_${S}_$t"; fi
     echo "== fit $x seed $S"; fits fit "$x" "$S"
