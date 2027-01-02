@@ -1,0 +1,17 @@
+z_check | - | 8192 | 30 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | check
+z_minutes | z_check | 8192 | 60 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | minutes
+z_pools | z_minutes | 8192 | 90 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pools
+z_fit1 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 1
+z_pair1 | z_fit1 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 1
+z_fit2 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 2
+z_pair2 | z_fit2 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 2
+z_fit3 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 3
+z_pair3 | z_fit3 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 3
+z_fit4 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 4
+z_pair4 | z_fit4 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 4
+z_fit5 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 5
+z_pair5 | z_fit5 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 5
+z_fit6 | z_pools | 8192 | 120 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | fit 6
+z_pair6 | z_fit6 | 8192 | 240 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | pair 6
+z_read | z_pair1,z_pair2,z_pair3,z_pair4,z_pair5,z_pair6 | 8192 | 30 | e2f48ad9c71f | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_six_jobs.sh | read
+z_back | - | 8192 | 10 | 052a30fa304e | wt/six-walkers/scripts/reinforcement_learning/model_based/go2_aside.sh | back six_walkers
